@@ -11,7 +11,7 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 # Репозиторий GitHub для самообновления (замените на ваш username/repo перед релизом)
-ANGUM_REPO="${ANGUM_REPO:Cloudsvin/angum}"
+ANGUM_REPO="${ANGUM_REPO:-Cloudsvin/angum}"
 if [ -f /etc/angum-repo.conf ]; then
     # shellcheck source=/dev/null
     source /etc/angum-repo.conf 2>/dev/null || true
