@@ -14,7 +14,7 @@ YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-ANGUM_REPO="${ANGUM_REPO:Cloudsvin/angum}"
+ANGUM_REPO="${ANGUM_REPO:-Cloudsvin/angum}"
 ANGUM_TAG="${ANGUM_TAG:-}"
 ANGUM_INSTALL_BASE="/usr/local/lib/angum"
 ANGUM_RELEASES_DIR="${ANGUM_INSTALL_BASE}/releases"
