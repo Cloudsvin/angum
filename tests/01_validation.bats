@@ -1,0 +1,80 @@
+load test_helper
+
+setup() {
+    setup_angum_env
+}
+
+_set_valid_awg_params() {
+    S1=17; S2=17; S3=17; S4=17
+    H1=1; H2=2; H3=3; H4=4
+    JC=6; JMIN=15; JMAX=60
+    CONTENT_PADDING="4-16"
+    PERSISTENT_KEEPALIVE="20-29"
+    REKEY_AFTER_TIME="95-110"
+    REKEY_TIMEOUT="3-6"
+    REJECT_AFTER_TIME="150-170"
+    KEEPALIVE_TIMEOUT="5-12"
+    MAX_HANDSHAKE_ATTEMPTS="15-20"
+    RANDOM_TRAILERS="on"
+    DISABLE_COOKIES="on"
+    I1="<b 0x000100082112a442><r 12>"
+    I2=""; I3=""; I4=""; I5=""
+}
+
+@test "validate_obfuscation_params accepts valid AWG 3.1 profile" {
+    _set_valid_awg_params
+    run validate_obfuscation_params "1"
+    [ "$status" -eq 0 ]
+}
+
+@test "validate_obfuscation_params rejects Jc > 122 (amneziawg-go#111)" {
+    _set_valid_awg_params
+    JC=123
+    I1=""
+    run validate_obfuscation_params "0"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"amneziawg-go#111"* ]]
+}
+
+@test "validate_obfuscation_params accepts boundary Jc=122 with 5 CPS signatures (122+5+1=128)" {
+    _set_valid_awg_params
+    JC=122
+    I1="<b 0x0102>"
+    I2="<b 0x0304>"
+    I3="<b 0x0506>"
+    I4="<b 0x0708>"
+    I5="<b 0x090a>"
+    run validate_obfuscation_params "1"
+    [ "$status" -eq 0 ]
+}
+
+@test "validate_obfuscation_params rejects S1 + 56 == S2 and S2 + 28 == S3 collisions" {
+    _set_valid_awg_params
+    S1=20; S2=76; S3=20; S4=17
+    run validate_obfuscation_params "0"
+    [ "$status" -ne 0 ]
+
+    _set_valid_awg_params
+    S1=17; S2=20; S3=48; S4=17
+    run validate_obfuscation_params "0"
+    [ "$status" -ne 0 ]
+}
+
+@test "check_h_overlap and validate_cps_safety enforce protocol constraints" {
+    run check_h_overlap "10-50" "45-100" "200" "300"
+    [ "$status" -ne 0 ]
+    run check_h_overlap "1" "2" "3" "4"
+    [ "$status" -eq 0 ]
+
+    I1="<b 0x16feff><c><r 12>"; I2=""; I3=""; I4=""; I5=""
+    run validate_cps_safety
+    [ "$status" -ne 0 ]
+}
+
+@test "_vps_validate_single_port and _vps_validate_ufw_port_spec enforce bounds" {
+    run _vps_validate_single_port "22";                [ "$status" -eq 0 ]
+    run _vps_validate_single_port "70000";             [ "$status" -ne 0 ]
+    run _vps_validate_ufw_port_spec "443/tcp";         [ "$status" -eq 0 ]
+    run _vps_validate_ufw_port_spec "10000:20000/udp"; [ "$status" -eq 0 ]
+    run _vps_validate_ufw_port_spec "20000:10000/tcp"; [ "$status" -ne 0 ]
+}

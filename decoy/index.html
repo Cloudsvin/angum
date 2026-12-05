@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cloud Angum — Distributed NVMe Object Gateway</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="manifest" href="/site.webmanifest">
+  <link rel="stylesheet" href="/assets/css/cloud.css">
+</head>
+<body>
+  <div class="ambient-glow"></div>
+  <div class="ambient-grid"></div>
+
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-logo" src="/assets/svg/logo.svg" alt="Cloud Angum">
+        <span>Cloud Angum</span>
+      </div>
+      <span class="pill-tag">v4.2.0-Gold · nginx/1.26.2</span>
+    </header>
+
+    <section class="hero-grid">
+      <div class="glass-card">
+        <span class="hero-badge">S3-Compatible Object Gateway · angum.cloud</span>
+        <h1>Distributed NVMe Storage Cluster</h1>
+        <p class="muted">
+          High-availability private storage node backed by <strong>nvme-raidz2-gold</strong>
+          (Kioxia CM6) with real-time RAFT consensus across eu-west-1 (Frankfurt),
+          eu-north-1 (Stockholm), and eu-central-1 (Zurich).
+        </p>
+        <div class="cli-box">$ s3ctl --endpoint https://angum.cloud status --pool nvme-raidz2-gold</div>
+      </div>
+
+      <div class="auth-card">
+        <h2>Gateway Console Access</h2>
+        <p class="muted">Restricted to provisioned cluster operators.</p>
+        <form id="gw-auth-form">
+          <input class="input" type="text" placeholder="Operator ID (ops@angum.cloud)" required>
+          <input class="input" type="password" placeholder="Access Token" required>
+          <button class="btn btn-gold" type="submit" style="width:100%">Authenticate</button>
+        </form>
+        <div id="gw-auth-msg" class="auth-msg"></div>
+      </div>
+    </section>
+
+    <!-- SEC:METRICS -->
+    <section class="stats-grid">
+      <div class="glass-card stat-card">
+        <div class="muted">Storage Pool Usage</div>
+        <div class="val">18.4 TB / 48.0 TB</div>
+        <div class="muted">Free: 29.6 TB (38.3% allocated)</div>
+        <div class="progress"><span style="width:38.3%;"></span></div>
+      </div>
+      <div class="glass-card stat-card">
+        <div class="muted">Indexed Objects</div>
+        <div class="val">1,294,810</div>
+        <div class="muted">Pool: nvme-raidz2-gold</div>
+      </div>
+      <div class="glass-card stat-card">
+        <div class="muted">Sustained IOPS</div>
+        <div class="val">84,210</div>
+        <div class="muted">Drives: Kioxia CM6</div>
+      </div>
+      <div class="glass-card stat-card">
+        <div class="muted">Fabric Throughput</div>
+        <div class="val">14.8 Gbps</div>
+        <div class="muted">Edge: eu-west-1 (Frankfurt)</div>
+      </div>
+    </section>
+    <!-- /SEC:METRICS -->
+
+    <!-- SEC:GALLERY -->
+    <section class="gallery-grid">
+      <div class="glass-card">
+        <img src="/assets/svg/topology.svg" alt="Cluster Topology">
+        <h3>Multi-Region Topology</h3>
+        <p class="muted">Active replication across eu-west-1 (Frankfurt) and eu-north-1 (Stockholm).</p>
+      </div>
+      <div class="glass-card">
+        <img src="/assets/svg/rack-42u.svg" alt="NVMe Array">
+        <h3>NVMe Array Telemetry</h3>
+        <p class="muted">Hardware-accelerated scrubbing on Kioxia CM6 enterprise drives.</p>
+      </div>
+      <div class="glass-card">
+        <img src="/assets/svg/kms-vault.svg" alt="KMS Encryption">
+        <h3>Zero-Trust KMS</h3>
+        <p class="muted">Per-object AES-256-GCM envelope encryption with automatic key rotation.</p>
+      </div>
+      <div class="glass-card">
+        <img src="/assets/svg/geo-raft.svg" alt="RAFT Quorum">
+        <h3>RAFT Quorum State</h3>
+        <p class="muted">Sub-millisecond metadata consensus with eu-central-1 (Zurich) witness.</p>
+      </div>
+    </section>
+    <!-- /SEC:GALLERY -->
+
+    <!-- SEC:CAPABILITIES -->
+    <section class="glass-card">
+      <h2>Node Capabilities</h2>
+      <p class="muted">
+        Cloud Angum v4.2.0-Gold exposes immutable object versioning, TLS 1.3 strict transport,
+        and automated snapshot replication for internal workloads on angum.cloud.
+      </p>
+    </section>
+    <!-- /SEC:CAPABILITIES -->
+
+    <footer>
+      <span>© Cloud Angum · angum.cloud</span>
+      <span>Release v4.2.0-Gold · Primary: eu-west-1 (Frankfurt)</span>
+    </footer>
+  </div>
+
+  <script src="/assets/js/cloud-data.js"></script>
+  <script src="/assets/js/cloud-app.js"></script>
+</body>
+</html>

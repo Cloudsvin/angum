@@ -1,0 +1,8 @@
+{
+  "name": "Cloud Angum Storage Gateway",
+  "short_name": "Cloud Angum",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090706",
+  "theme_color": "#f59e0b"
+}

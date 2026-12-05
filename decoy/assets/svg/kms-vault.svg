@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 220" fill="none">
+  <rect width="480" height="220" rx="12" fill="#090706" stroke="#27201c"/>
+  <circle cx="240" cy="110" r="64" fill="#1a1512" stroke="#fbbf24" stroke-width="2"/>
+  <circle cx="240" cy="110" r="36" fill="#27201c" stroke="#f59e0b" stroke-width="1.8"/>
+  <text x="240" y="114" fill="#fef08a" font-family="monospace" font-size="13" text-anchor="middle">AES-256-GCM</text>
+</svg>
