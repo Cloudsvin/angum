@@ -20,6 +20,9 @@ PKG_DIR="${STAGE_DIR}/angum-${TAG}"
 mkdir -p "$PKG_DIR"
 
 cp -a "$ROOT_DIR/VERSION" "$ROOT_DIR/angum.sh" "$ROOT_DIR/lib" "$ROOT_DIR/py" "$ROOT_DIR/decoy" "$PKG_DIR/"
+for _doc in README.md INSTALL.md USAGE.md; do
+    [ -f "$ROOT_DIR/$_doc" ] && cp -a "$ROOT_DIR/$_doc" "$PKG_DIR/"
+done
 find "$PKG_DIR" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 chmod 755 "$PKG_DIR/angum.sh"
 chmod 700 "$PKG_DIR"/py/*.py

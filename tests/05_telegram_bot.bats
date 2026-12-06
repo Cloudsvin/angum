@@ -356,15 +356,43 @@ assert qr_mid in bot.ephemeral_msgs.get(111, [])
 bot.handle_callback({"id": "cb_h", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "m:home"})
 assert (111, qr_mid) in deleted, f"QR message {qr_mid} was not deleted on refresh!"
 
-# 5. Routing constructor draft toggle + apply (and no engineering menu)
+# 5. Routing constructor v4.8.1: 3-column colored grid, noop headers, channel popup, draft toggle + apply
 edited.clear()
 bot.handle_callback({"id": "cb_rt", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:show"})
 rt_txt, rt_kb = edited[-1][2], edited[-1][3]["reply_markup"]["inline_keyboard"]
 assert "Конструктор маршрутизации Sing-box" in rt_txt
+assert len(rt_kb) == 9 and all(len(row) == 3 for row in rt_kb), f"Expected 9x3 grid, got {[len(r) for r in rt_kb]}"
+
+# Row 0: blue noop headers
+assert [b["text"] for b in rt_kb[0]] == ["Канал", "Основной IP", "IP Сайтов"]
+assert all(b.get("style") == "primary" and b["callback_data"] == "noop" for b in rt_kb[0])
+
+# Rows 1..6: blue channel buttons + grey toggle buttons
+assert [rt_kb[i][0]["text"] for i in range(1, 7)] == ["Opera", "Psiphon", "WARP CF", "WG 1", "WG 2", "Direct"]
+assert all(rt_kb[i][0].get("style") == "primary" for i in range(1, 7))
+assert rt_kb[1][2]["text"] == "⭐" and rt_kb[4][1]["text"] == "⭐"
+
+# Rows 7..8: action rows with green Применить
+assert [b["text"] for b in rt_kb[7]] == ["🔄 Обновить", "🔧 Туннели", "Применить"]
+assert rt_kb[7][2].get("style") == "success"
+assert [b["text"] for b in rt_kb[8]] == ["↩️ Сброс", "🎯 Сайты", "🏠 Меню"]
+
 rt_cbs = [b["callback_data"] for row in rt_kb for b in row]
-assert "rt:tm:opera" in rt_cbs and "rt:ts:opera" in rt_cbs and "tun:menu" in rt_cbs and "st:menu" in rt_cbs
 assert not any("eng" in c or "dns" in c or "watchdog" in c for c in rt_cbs)
 
+# Test noop does not edit message
+edited_before = len(edited)
+alerts.clear()
+bot.handle_callback({"id": "cb_noop", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "noop"})
+assert len(edited) == edited_before and alerts[-1] == ("cb_noop", "", False)
+
+# Test channel status popup (rt:info:opera)
+alerts.clear()
+bot.handle_callback({"id": "cb_info", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:info:opera"})
+assert len(edited) == edited_before
+assert alerts[-1][2] is True and "Opera Proxy (EU)" in alerts[-1][1] and "48 мс" in alerts[-1][1]
+
+# Test toggle + apply
 bot.handle_callback({"id": "cb_tm", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:tm:opera"})
 bot.handle_callback({"id": "cb_ap", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:apply"})
 assert applied_pools == [("opera,wg1", "opera")], f"Unexpected applied pools: {applied_pools}"

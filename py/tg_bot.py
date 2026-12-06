@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.0)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.1)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -217,6 +217,18 @@ class TelegramAPI:
             params["offset"] = offset
         return self.call("getUpdates", params, timeout=timeout + 10)
 
+    @staticmethod
+    def _strip_button_styles(reply_markup: dict) -> dict:
+        if not isinstance(reply_markup, dict) or "inline_keyboard" not in reply_markup:
+            return reply_markup
+        return {
+            **reply_markup,
+            "inline_keyboard": [
+                [{k: v for k, v in btn.items() if k != "style"} for btn in row]
+                for row in reply_markup["inline_keyboard"]
+            ],
+        }
+
     def send_message(self, chat_id: int, text: str, reply_markup: dict = None, parse_mode: str = "HTML") -> dict:
         params = {
             "chat_id": chat_id,
@@ -227,7 +239,11 @@ class TelegramAPI:
             params["parse_mode"] = parse_mode
         if reply_markup:
             params["reply_markup"] = reply_markup
-        return self.call("sendMessage", params)
+        res = self.call("sendMessage", params)
+        if not res.get("ok") and reply_markup and "style" in str(res.get("description", "")).lower():
+            params["reply_markup"] = self._strip_button_styles(reply_markup)
+            res = self.call("sendMessage", params)
+        return res
 
     def edit_message(self, chat_id: int, message_id: int, text: str, reply_markup: dict = None, parse_mode: str = "HTML") -> dict:
         params = {
@@ -241,6 +257,9 @@ class TelegramAPI:
         if reply_markup:
             params["reply_markup"] = reply_markup
         res = self.call("editMessageText", params)
+        if not res.get("ok") and reply_markup and "style" in str(res.get("description", "")).lower():
+            params["reply_markup"] = self._strip_button_styles(reply_markup)
+            res = self.call("editMessageText", params)
         if not res.get("ok") and "message is not modified" not in str(res.get("description", "")).lower():
             return self.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
         return res
@@ -599,7 +618,7 @@ class AngumBot:
                 f"⚠️ Не удалось получить статус сервера:\n<code>{html.escape(err)}</code>"
             )
 
-        ver = html.escape(str(d.get("version") or "v4.8.0"))
+        ver = html.escape(str(d.get("version") or "v4.8.1"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -935,6 +954,33 @@ class AngumBot:
             }
         return self.rt_drafts[uid]
 
+    def format_channel_popup(self, uid: int, key: str) -> str:
+        st = self._load_rt_draft(uid)
+        if not st.get("ok"):
+            return "Не удалось получить статус канала."
+        d = st["data"]
+        tuns = d.get("tunnels", {})
+        if key == "direct":
+            return "Direct (Открытый IP VPS)\nСтатус: 🟢 Готов\nВыход напрямую с IP вашего сервера."
+        names = {
+            "opera": "Opera Proxy",
+            "psiphon": "Psiphon VPN",
+            "warp": "Cloudflare WARP",
+            "wg1": "Внешний WG 1",
+            "wg2": "Внешний WG 2",
+        }
+        info = tuns.get(key, {})
+        title = names.get(key, key)
+        extra = info.get("country") or info.get("profile") or ""
+        if extra:
+            title = f"{title} ({extra})"
+        if info.get("active"):
+            p_ms = int(info.get("ping_ms", 0) or 0)
+            ping_s = f"{p_ms} мс" if p_ms > 0 else "измеряется..."
+            tr_s = strip_ansi(str(info.get("traffic") or "")) or "0 B"
+            return f"{title}\nСтатус: 🟢 ВКЛ\nПинг: {ping_s}\nТрафик: {tr_s}"
+        return f"{title}\nСтатус: ⚪ ВЫКЛ\nВключите канал в разделе «🔧 Туннели»."
+
     def render_routing_constructor(self, uid: int, fresh_data: dict = None):
         st = self._load_rt_draft(uid, fresh_data=fresh_data)
         if not st.get("ok"):
@@ -953,70 +999,61 @@ class AngumBot:
             ("opera",   "Opera",   tuns.get("opera", {})),
             ("psiphon", "Psiphon", tuns.get("psiphon", {})),
             ("warp",    "WARP CF", tuns.get("warp", {})),
-            ("wg1",     "WG1",     tuns.get("wg1", {})),
-            ("wg2",     "WG2",     tuns.get("wg2", {})),
+            ("wg1",     "WG 1",    tuns.get("wg1", {})),
+            ("wg2",     "WG 2",    tuns.get("wg2", {})),
             ("direct",  "Direct",  {"active": True}),
         ]
 
-        tbl_lines = ["Туннель   Статус     Пинг"]
-        for key, label, info in rows_def:
-            if key == "direct":
-                st_txt = "готов"
-                ping_txt = "—"
-            elif info.get("active"):
-                extra = info.get("country") or info.get("profile") or ""
-                st_txt = f"ВКЛ({extra[:4]})" if extra else "ВКЛ"
-                p_ms = int(info.get("ping_ms", 0) or 0)
-                ping_txt = f"{p_ms} мс" if p_ms > 0 else "—"
-            else:
-                st_txt = "выкл"
-                ping_txt = "—"
-            tbl_lines.append(f"{label:<9} {st_txt:<10} {ping_txt}")
-
         ip1 = strip_ansi(str(d.get("exit_ip") or "Н/Д"))
-        ip2 = strip_ansi(str(d.get("sites_exit_ip") or "")) or "как IP 1"
+        ip2 = strip_ansi(str(d.get("sites_exit_ip") or "")) or "как Основной IP"
         p_cnt = int(d.get("sites_presets_count", 0) or 0)
         c_cnt = int(d.get("sites_custom_count", 0) or 0)
 
         lines = [
             "🔀 <b>Конструктор маршрутизации Sing-box</b>\n",
-            f"<pre>{html.escape(chr(10).join(tbl_lines))}</pre>",
-            f"<b>IP 1 (Осн.):</b> <code>{html.escape(ip1)}</code>",
-            f"<b>IP 2 (Сайты):</b> <code>{html.escape(ip2)}</code>",
+            f"<b>Основной IP:</b> <code>{html.escape(ip1)}</code>",
+            f"<b>IP Сайтов:</b> <code>{html.escape(ip2)}</code>",
+            f"<b>Списки сайтов:</b> {p_cnt} кат. + {c_cnt} дом.",
         ]
         if dirty:
             lines.append("\n🟡 <i>Есть несохранённые изменения — нажмите «Применить»</i>")
         else:
-            lines.append("\n<i>★ активный · ● в пуле · ○ выкл</i>")
+            lines.append("\n<i>⭐ активный · 🟢 в пуле · ⚪ выкл (нажмите на канал для пинга)</i>")
 
         def mark(pool: set, key: str, winner: str, active: bool) -> str:
             if key in pool:
                 if not active and key != "direct":
                     return "🟡"
-                return "★" if (winner == key and not dirty) else "●"
-            return "○"
+                return "⭐" if (winner == key and not dirty) else "🟢"
+            return "⚪"
 
-        kb = []
+        kb = [
+            [
+                {"text": "Канал",       "callback_data": "noop", "style": "primary"},
+                {"text": "Основной IP", "callback_data": "noop", "style": "primary"},
+                {"text": "IP Сайтов",   "callback_data": "noop", "style": "primary"},
+            ]
+        ]
+
         for key, label, info in rows_def:
             is_act = bool(info.get("active"))
             m_sym = mark(mp, key, wm, is_act)
             s_sym = mark(sp, key, ws, is_act)
             kb.append([
-                {"text": f"{label} · Осн: {m_sym}", "callback_data": f"rt:tm:{key}"},
-                {"text": f"Сайты: {s_sym}", "callback_data": f"rt:ts:{key}"},
+                {"text": label, "callback_data": f"rt:info:{key}", "style": "primary"},
+                {"text": m_sym, "callback_data": f"rt:tm:{key}"},
+                {"text": s_sym, "callback_data": f"rt:ts:{key}"},
             ])
 
         kb.append([
-            {"text": "✅ Применить" if dirty else "Применить", "callback_data": "rt:apply"},
-            {"text": "↩️ Сброс", "callback_data": "rt:reset"},
-        ])
-        kb.append([
-            {"text": "🔧 Туннели (страны / WG)", "callback_data": "tun:menu"},
-            {"text": f"🎯 Сайты ({p_cnt}+{c_cnt})", "callback_data": "st:menu"},
-        ])
-        kb.append([
             {"text": "🔄 Обновить", "callback_data": "rt:show"},
-            {"text": "🏠 Меню", "callback_data": "m:home"},
+            {"text": "🔧 Туннели",  "callback_data": "tun:menu"},
+            {"text": "Применить",   "callback_data": "rt:apply", "style": "success"},
+        ])
+        kb.append([
+            {"text": "↩️ Сброс", "callback_data": "rt:reset"},
+            {"text": "🎯 Сайты", "callback_data": "st:menu"},
+            {"text": "🏠 Меню",  "callback_data": "m:home"},
         ])
         return "\n".join(lines), {"inline_keyboard": kb}
 
@@ -1482,6 +1519,11 @@ class AngumBot:
         msg_id = int(msg.get("message_id", 0) or 0)
         data = str(cb.get("data", ""))
 
+        # Static header buttons (non-interactive labels)
+        if data == "noop":
+            self.tg.answer_callback(cb_id)
+            return
+
         # Close single ephemeral message (QR / links / conf)
         if data == "ep:del":
             self.tg.answer_callback(cb_id)
@@ -1537,6 +1579,12 @@ class AngumBot:
             if not self.is_owner(uid):
                 self.tg.answer_callback(cb_id, "⛔ Доступно только Владельцу (Owner)", show_alert=True)
                 return
+
+        # Channel status/ping popup on blue channel buttons
+        if data.startswith("rt:info:"):
+            ch_key = data.split(":", 2)[2]
+            self.tg.answer_callback(cb_id, self.format_channel_popup(uid, ch_key), show_alert=True)
+            return
 
         self.tg.answer_callback(cb_id)
         self.states.pop(uid, None)
