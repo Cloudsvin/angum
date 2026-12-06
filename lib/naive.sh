@@ -1196,7 +1196,7 @@ get_naive_cert_status() {
     elif (( days_left <= 14 )); then
         echo "WARN|Истекает ${exp_date} (осталось ${days_left} дн.)"
     else
-        echo "OK|${GREEN}Валиден до ${exp_date}${NC} (осталось ${days_left} дн.)"
+        echo "OK|Валиден до ${exp_date} (осталось ${days_left} дн.)"
     fi
 }
 
@@ -1224,7 +1224,7 @@ naive_server_menu() {
         local cert_code cert_msg cert_st
         IFS='|' read -r cert_code cert_msg <<< "$(get_naive_cert_status "$NAIVE_DOMAIN")"
         case "$cert_code" in
-            OK)          cert_st="${cert_msg}" ;;
+            OK)          cert_st="${GREEN}${cert_msg}${NC}" ;;
             WARN)        cert_st="${YELLOW}${cert_msg}${NC}" ;;
             EXPIRED|ERR) cert_st="${RED}${cert_msg}${NC}" ;;
             *)           cert_st="${YELLOW}${cert_msg}${NC}" ;;

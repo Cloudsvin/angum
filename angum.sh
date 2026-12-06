@@ -34,13 +34,26 @@ check_ubuntu_os
 CLI_MODE=0
 [ $# -gt 0 ] && CLI_MODE=1
 
-acquire_lock
+_angum_skip_lock=0
+if [ "${1:-}" = "api" ]; then
+    case "${2:-}" in
+        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info)
+            _angum_skip_lock=1
+            ;;
+    esac
+fi
+
+if [ "$_angum_skip_lock" -eq 0 ]; then
+    acquire_lock
+fi
 SESSION_TMP=$(mktemp -d "/tmp/angum.$$.XXXXXX")
 chmod 700 "$SESSION_TMP"
 trap cleanup EXIT INT TERM
 
-install_shortcut
-ensure_kernel_dkms_sync "quick"
+if [ "$_angum_skip_lock" -eq 0 ]; then
+    install_shortcut
+    ensure_kernel_dkms_sync "quick"
+fi
 
 handle_cli_args "$@"
 

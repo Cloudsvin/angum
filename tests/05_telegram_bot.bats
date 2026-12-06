@@ -211,3 +211,162 @@ ids = sorted(m["chat_id"] for m in delivered)
 assert ids == [111, 222, 555], f"Expected [111, 222, 555], got {ids}"
 PY_TEST_NOTIFY
 }
+
+@test "v4.8.0 bot: role ACLs (Admin gets Restart only), concise /start status, ephemeral QR/links cleanup, ANSI strip, and routing constructor" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V480'
+import importlib.util, json, sys, time
+
+bot_py, bot_conf = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# Test ANSI stripping
+assert mod.strip_ansi("\x1b[0;31mОшибка: Angum занят\x1b[0m") == "Ошибка: Angum занят"
+assert mod.strip_ansi(r"\033[0;32mВалиден до 05.03.2027\033[0m") == "Валиден до 05.03.2027"
+assert mod.strip_ansi("[0;31mОшибка[0m") == "Ошибка"
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V480_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111, 222],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}, "222": {"name": "Admin", "role": "admin"}},
+    notifications=True, invites={},
+)
+mod.save_bot_config(bot_conf, cfg)
+
+bot = mod.AngumBot(bot_conf)
+sent = []
+edited = []
+deleted = []
+alerts = []
+msg_counter = [10]
+
+def fake_send(cid, txt, **kw):
+    msg_counter[0] += 1
+    mid = msg_counter[0]
+    sent.append((cid, mid, txt, kw))
+    return {"ok": True, "result": {"message_id": mid}}
+
+def fake_edit(cid, mid, txt, **kw):
+    edited.append((cid, mid, txt, kw))
+    return {"ok": True, "result": {"message_id": mid}}
+
+def fake_del(cid, mid):
+    deleted.append((cid, mid))
+    return {"ok": True, "result": True}
+
+def fake_ans(cb_id, text="", show_alert=False):
+    alerts.append((cb_id, text, show_alert))
+    return {"ok": True}
+
+def fake_photo(cid, png, **kw):
+    msg_counter[0] += 1
+    mid = msg_counter[0]
+    sent.append((cid, mid, "PHOTO:" + kw.get("caption", ""), kw))
+    return {"ok": True, "result": {"message_id": mid}}
+
+bot.tg.send_message = fake_send
+bot.tg.edit_message = fake_edit
+bot.tg.delete_message = fake_del
+bot.tg.answer_callback = fake_ans
+bot.tg.send_photo_bytes = fake_photo
+bot.angum.make_qr_png = lambda payload: b"\x89PNG\r\n\x1a\nMOCK"
+
+applied_pools = []
+def fake_api(*args, **kw):
+    cmd = args[0]
+    if cmd == "status":
+        return dict(
+            ok=True, version="v4.8.0", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
+            clients_unique_total=5,
+            traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
+            protocols=dict(
+                awg=dict(installed=True, active=True, clients_total=5),
+                naive=dict(installed=True, active=True, decoy_active=True, clients_total=5),
+                openflux=dict(installed=False),
+                singbox=dict(active=True, main_pool=["wg1"], sites_pool=["opera"]),
+            ),
+        )
+    if cmd == "client-info":
+        return dict(ok=True, client=dict(
+            name="ivan", paused=False, auto_paused_reason="", online=True, last_seen=int(time.time()),
+            protocols=dict(awg=True, naive=True, openflux=False), limit_gb=0, expire_date="", tg_id="", note="",
+            sub_token="tok1", sub_url="https://angum.top/s/tok1", portal_url="https://angum.top/s/tok1/portal",
+            awg_conf_path="", awg_vpn_uri="vpn://abc", naive_uri="naive+https://ivan:pw@angum.top:443", openflux_uri="",
+            traffic=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
+        ))
+    if cmd == "routing-status":
+        return dict(
+            ok=True, main_pool=["wg1"], sites_pool=["opera"], winner_main="wg1", winner_sites="opera",
+            exit_ip="185.107.56.152 (NL)", sites_exit_ip="45.134.12.88 (DE)",
+            sites_presets_count=7, sites_custom_count=2, wg_saved_configs=["proton"],
+            tunnels=dict(
+                opera=dict(active=True, country="EU", ping_ms=48, traffic="10 MiB"),
+                psiphon=dict(active=False, country="CZ", ping_ms=0, traffic="0 B"),
+                warp=dict(active=False, ping_ms=0, traffic="0 B"),
+                wg1=dict(active=True, profile="proton", ping_ms=31, traffic="50 MiB"),
+                wg2=dict(active=False, profile="", ping_ms=0, traffic="0 B"),
+            ),
+        )
+    if cmd == "routing-set":
+        applied_pools.append((args[1], args[2]))
+        d = fake_api("routing-status")
+        d["main_pool"] = [x for x in args[1].split(",") if x]
+        d["sites_pool"] = [x for x in args[2].split(",") if x]
+        return d
+    if cmd == "restart":
+        return dict(ok=True, restarted=args[1])
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+# 1. Owner /start -> concise status + all Owner buttons + NO standalone "Создать клиента"
+bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
+_, _, o_txt, o_kw = sent[-1]
+assert "Angum Control Panel" in o_txt and "v4.8.0" in o_txt
+assert "AWG:" in o_txt and "Naive:" in o_txt and "Заглушка:" in o_txt
+assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
+o_cbs = [b["callback_data"] for row in o_kw["reply_markup"]["inline_keyboard"] for b in row]
+assert "new:start" not in o_cbs
+for must in ("cl:0", "m:home", "awg:menu", "nv:menu", "rt:show", "bkp:menu", "m:diag", "rst:menu", "adm:menu"):
+    assert must in o_cbs, f"Missing Owner button {must}"
+
+# 2. Admin /start -> ONLY Clients, Refresh, Restart
+sent.clear()
+bot.handle_message({"chat": {"id": 222, "type": "private"}, "from": {"id": 222}, "text": "/start"})
+_, _, a_txt, a_kw = sent[-1]
+a_cbs = [b["callback_data"] for row in a_kw["reply_markup"]["inline_keyboard"] for b in row]
+assert a_cbs == ["cl:0", "m:home", "rst:menu"], f"Unexpected Admin buttons: {a_cbs}"
+
+# 3. Admin blocked from Owner-only sections, allowed to Restart
+for forbidden in ("awg:menu", "nv:menu", "rt:show", "tun:menu", "st:menu", "bkp:menu", "m:diag", "adm:menu"):
+    alerts.clear()
+    bot.handle_callback({"id": "cb_f", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": forbidden})
+    assert alerts and alerts[-1][2] is True and "Владельцу" in alerts[-1][1], f"Admin not blocked on {forbidden}"
+
+edited.clear()
+bot.handle_callback({"id": "cb_r", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": "rst:go:all"})
+assert any("выполнен" in txt for _, _, txt, _ in edited)
+
+# 4. Bug 1 fix: QR & links messages are tracked and deleted on menu refresh/navigation
+sent.clear(); deleted.clear()
+bot.handle_callback({"id": "cb_q", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "c:qr:ivan:sub"})
+qr_mid = sent[-1][1]
+assert qr_mid in bot.ephemeral_msgs.get(111, [])
+bot.handle_callback({"id": "cb_h", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "m:home"})
+assert (111, qr_mid) in deleted, f"QR message {qr_mid} was not deleted on refresh!"
+
+# 5. Routing constructor draft toggle + apply (and no engineering menu)
+edited.clear()
+bot.handle_callback({"id": "cb_rt", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:show"})
+rt_txt, rt_kb = edited[-1][2], edited[-1][3]["reply_markup"]["inline_keyboard"]
+assert "Конструктор маршрутизации Sing-box" in rt_txt
+rt_cbs = [b["callback_data"] for row in rt_kb for b in row]
+assert "rt:tm:opera" in rt_cbs and "rt:ts:opera" in rt_cbs and "tun:menu" in rt_cbs and "st:menu" in rt_cbs
+assert not any("eng" in c or "dns" in c or "watchdog" in c for c in rt_cbs)
+
+bot.handle_callback({"id": "cb_tm", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:tm:opera"})
+bot.handle_callback({"id": "cb_ap", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:apply"})
+assert applied_pools == [("opera,wg1", "opera")], f"Unexpected applied pools: {applied_pools}"
+PY_TEST_V480
+}
