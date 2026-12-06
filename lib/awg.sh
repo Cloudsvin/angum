@@ -768,9 +768,7 @@ install_awg_ppa() {
         rm -rf /usr/src/amneziawg-* /var/lib/dkms/amneziawg 2>/dev/null || true
     fi
 
-    if _install_amnezia_ppa_key; then
-        echo -e " ${GREEN}[OK]${NC}   GPG-ключ PPA Amnezia проверен по полному отпечатку (${AMNEZIA_PPA_FPR:0:8}...${AMNEZIA_PPA_FPR: -8})"
-    else
+    if ! _install_amnezia_ppa_key; then
         echo -e " ${YELLOW}Не удалось получить ключ напрямую с keyserver, пробуем add-apt-repository...${NC}"
         if ! add-apt-repository -y ppa:amnezia/ppa >> "$LOG_FILE" 2>&1; then
             echo -e " ${RED}Ошибка подключения репозитория ppa:amnezia/ppa!${NC}"
@@ -1116,7 +1114,8 @@ configure_params() {
     mv -f "$tmp_conf" "$WG_CONF"
 
     echo -e " ${GREEN}Параметры сервера обновлены.${NC}"
-    echo -e " ${YELLOW}ВАЖНО: Для работы туннеля клиенты должны использовать эти же параметры.${NC}"
+    echo -e " ${YELLOW}ВАЖНО: Для работы туннеля клиенты должны${NC}"
+    echo -e " ${YELLOW}       использовать эти же параметры.${NC}"
     echo " 1. Автоматически обновить параметры во всех"
 	echo "    существующих конфигурациях клиентов (Рекомендуется)"
     echo " 2. Удалить всех клиентов"
@@ -1268,7 +1267,7 @@ for c_path in sorted(glob.glob(os.path.join(clients_dir, "*.conf"))):
 PY_EOF
 
     rebuild_client_subscriptions >/dev/null 2>&1 || true
-    echo -e "${GREEN}Все клиентские файлы успешно синхронизированы!${NC}"
+    echo -e " ${GREEN}Все клиентские файлы успешно синхронизированы!${NC}"
 }
 
 change_port() {

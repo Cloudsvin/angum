@@ -69,9 +69,12 @@ _bot_run_interactive_pairing() {
     fi
 
     local paired_id="" paired_name="" paired_user="" paired_role="" bot_uname="" pair_code="" pair_link=""
-    local rc=0
+    local pair_fd="" pair_pid=0 rc=0
 
-    while IFS= read -r line; do
+    exec {pair_fd}< <(python3 -u "$bot_py" --pair --token "$token" --mode "$mode" --timeout 180 --config "$BOT_CONF")
+    pair_pid=$!
+
+    while IFS= read -r line <&"$pair_fd"; do
         case "$line" in
             BOT_USERNAME=*)
                 bot_uname="${line#BOT_USERNAME=}"
@@ -95,7 +98,7 @@ _bot_run_interactive_pairing() {
                 echo -e " Одноразовый код:  ${YELLOW}${pair_code}${NC}"
                 [ -n "$pair_link" ] && echo -e " Ссылка (1 клик):  ${CYAN}${pair_link}${NC}"
                 echo -e "${CYAN}=========================================================${NC}"
-                echo -e " 1. Перейдите по ссылке выше (или откройте ${GREEN}${bot_uname}${NC})"
+                echo -e " 1. Откройте ${GREEN}${bot_uname}${NC} или перейдите по ссылке выше"
                 echo -e " 2. Нажмите ${YELLOW}Start${NC} (или отправьте код ${YELLOW}${pair_code}${NC})"
                 echo -e " Ожидание сообщения (до ${w_sec} сек, Ctrl+C — отмена)..."
                 ;;
@@ -104,8 +107,9 @@ _bot_run_interactive_pairing() {
             PAIRED_USERNAME=*) paired_user="${line#PAIRED_USERNAME=}" ;;
             PAIRED_ROLE=*)     paired_role="${line#PAIRED_ROLE=}" ;;
         esac
-    done < <(python3 -u "$bot_py" --pair --token "$token" --mode "$mode" --timeout 180 --config "$BOT_CONF")
-    rc=${PIPESTATUS[0]}
+    done
+    exec {pair_fd}<&-
+    wait "$pair_pid" || rc=$?
 
     if [ "$rc" -eq 0 ] && [ -n "$paired_id" ]; then
         local u_sfx=""

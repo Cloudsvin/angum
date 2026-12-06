@@ -1,3 +1,5 @@
 User-agent: *
+Allow: /
 Disallow: /api/
-Disallow: /s/
+Disallow: /dav/
+Sitemap: https://angum.cloud/sitemap.xml

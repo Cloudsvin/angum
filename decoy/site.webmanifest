@@ -1,8 +1,15 @@
 {
-  "name": "Cloud Angum Storage Gateway",
+  "name": "Cloud Angum Enterprise Storage",
   "short_name": "Cloud Angum",
-  "start_url": "/",
+  "start_url": "/index.html",
   "display": "standalone",
   "background_color": "#090706",
-  "theme_color": "#f59e0b"
+  "theme_color": "#f59e0b",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
 }

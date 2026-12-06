@@ -2397,16 +2397,16 @@ external_resources_menu() {
         echo -e " ${CYAN}Пакеты ОС Ubuntu/Ядро${NC} $st_apt\n Установлено [${YELLOW}${cur_k}${NC}]\n В системе   [${GREEN}${latest_k} (обновлений: ${upg_count})${NC}]"
         echo -e "${CYAN}=========================================================${NC}"
         echo " 1. Обновить ВСЕ установленные компоненты и пакеты"
-        echo " 2. Обновить Angum (скрипт, модули и встроенную заглушку)"
+        echo " 2. Обновить Angum скрипт"
         echo " 3. Обновить модуль ядра и утилиты AWG 3.1"
-        echo " 4. Скачать / Обновить сервер NaiveProxy (angum-naive)"
-        echo " 5. Скачать / Обновить Opera Proxy (Alexey71/opera-proxy)"
-        echo " 6. Скачать / Обновить Psiphon Core и psiphon.config"
+        echo " 4. Скачать / Обновить сервер NaiveProxy"
+        echo " 5. Скачать / Обновить Opera Proxy"
+        echo " 6. Скачать / Обновить PsiphonVPN"
         echo " 7. Скачать / Обновить ядро маршрутизации Sing-box"
-        echo " 8. Скачать / Обновить сканер WARP (vernette/warpscout)"
+        echo " 8. Скачать / Обновить сканер WARP"
         echo " 9. Установить / Переустановить Ookla Speedtest CLI"
-        echo " 10. Обновить системные пакеты Ubuntu + синхронизация DKMS"
-        echo " 11. Скачать / Обновить OpenFlux (p1neappleXpress/OpenFlux)"
+        echo " 10. Обновить системные пакеты Ubuntu и ядра"
+        echo " 11. Скачать / Обновить OpenFlux"
         [ -n "$prev_angum_rel" ] && echo " R. Откатить Angum на предыдущую версию (${prev_angum_rel})"
         echo " 0. Назад"
         echo -e "${CYAN}=========================================================${NC}"
@@ -2984,7 +2984,7 @@ run_server_diagnostics() {
     echo ""
 
     # 6. Учет трафика, квоты и диск
-    echo -e " ${YELLOW}[6/8] Проверка учета трафика, квот и дискового пространства:${NC}"
+    echo -e " ${YELLOW}[6/8] Проверка учета трафика, квот и диска SSD:${NC}"
     if [ -x "$WORKDIR/traffic_flush.sh" ] && systemctl is-active --quiet angum-traffic.timer 2>/dev/null; then
         echo -e "  ${GREEN}[OK]${NC}   Модуль учета трафика и таймер квот активны"
     elif [ -x "$WORKDIR/traffic_flush.sh" ]; then
@@ -3006,7 +3006,7 @@ run_server_diagnostics() {
     echo ""
 
     # 7. Проверка NaiveProxy, Nginx-заглушки (anti-FOUC / кэш) и единых подписок
-    echo -e " ${YELLOW}[7/8] Проверка NaiveProxy, заглушки Nginx и единых подписок:${NC}"
+    echo -e " ${YELLOW}[7/8] Проверка NaiveProxy, заглушки Nginx и подписок:${NC}"
     if [ "${NAIVE_ENABLED:-off}" = "on" ] || [ -f "$NAIVE_CADDYFILE" ]; then
         if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
             echo -e "  ${GREEN}[OK]${NC}   Синтаксис конфигурации Nginx корректен (nginx -t)"
@@ -3095,7 +3095,7 @@ run_server_diagnostics() {
     echo ""
 
     # 8. Базовая защита VPS, SSH-харденинг и Fail2Ban
-    echo -e " ${YELLOW}[8/8] Проверка базовой защиты VPS, SSH-харденинга и Fail2Ban:${NC}"
+    echo -e " ${YELLOW}[8/8] Проверка базовой защиты VPS, SSH и Fail2Ban:${NC}"
     local d_ssh_port d_ssh_user d_ssh_home d_ssh_keys d_pw_auth
     d_ssh_port=$(_vps_detect_current_ssh_port)
     IFS='|' read -r d_ssh_user d_ssh_home <<< "$(_vps_get_ssh_target_user)"
@@ -3965,7 +3965,7 @@ maintenance_menu() {
         echo -e "${CYAN}=========================================================${NC}"
         echo " 1. Полная диагностика сервера и автоисправление"
         echo " 2. Резервное копирование и восстановление (Бэкап)"
-        echo " 3. Обновление компонентов (AWG/Naive/OpenFlux/Sing-box/APT)"
+        echo " 3. Обновление компонентов"
         echo " 4. Просмотр логов установки и работы"
         if [ ! -f "$WG_CONF" ]; then
             echo -e " 5. ${GREEN}Доустановить второй протокол AmneziaWG 3.1${NC}"

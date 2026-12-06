@@ -6,13 +6,13 @@ setup() {
     export ANGUM_CLIENT_META="$CLIENT_META"
 }
 
-@test "tg_bot.py --pair automatically captures Owner ID via one-time code and rejects unauthenticated strangers" {
-    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_PAIR'
+@test "tg_bot.py --pair accepts plain /start and rejects invalid codes, and Bash _bot_run_interactive_pairing returns 0" {
+    python3 - "${ANGUM_ROOT}/angum.sh" "$BOT_CONF" "$BATS_TEST_TMPDIR" << 'PY_TEST_PAIR'
 import http.server, json, os, subprocess, sys, threading
 
-bot_py, bot_conf = sys.argv[1], sys.argv[2]
+angum_sh, bot_conf, tmpdir = sys.argv[1:4]
 sent_msgs = []
-state = {"pair_code": "", "sent_updates": False}
+state = dict(sent_updates=False)
 
 class MockTG(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -31,7 +31,7 @@ class MockTG(http.server.BaseHTTPRequestHandler):
         elif method == "getUpdates":
             if body.get("timeout", 0) == 0:
                 resp = {"ok": True, "result": []}
-            elif not state["sent_updates"] and state["pair_code"]:
+            elif not state["sent_updates"]:
                 state["sent_updates"] = True
                 resp = {
                     "ok": True,
@@ -40,16 +40,16 @@ class MockTG(http.server.BaseHTTPRequestHandler):
                             "update_id": 100,
                             "message": {
                                 "chat": {"id": 777777, "type": "private"},
-                                "from": {"id": 777777, "first_name": "Stranger"},
-                                "text": "/start"
+                                "from": {"id": 777777, "first_name": "WrongCode"},
+                                "text": "/start BADCODE"
                             }
                         },
                         {
                             "update_id": 101,
                             "message": {
-                                "chat": {"id": 111222, "type": "private"},
-                                "from": {"id": 111222, "first_name": "Mikhail", "username": "mikhail_dev"},
-                                "text": f"/start {state['pair_code']}"
+                                "chat": {"id": 219347995, "type": "private"},
+                                "from": {"id": 219347995, "first_name": "Owner", "username": "owner_u"},
+                                "text": "/start"
                             }
                         }
                     ]
@@ -70,24 +70,24 @@ port = srv.server_address[1]
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 
-env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{port}")
-proc = subprocess.Popen(
-    [sys.executable, "-u", bot_py, "--pair", "--token", "12345:TEST_TOKEN_ABCDEF0123456789", "--mode", "owner", "--timeout", "15", "--config", bot_conf],
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+env = dict(os.environ, ANGUM_TESTING="1", ANGUM_TG_API_BASE=f"http://127.0.0.1:{port}", BOT_CONF=bot_conf)
+bash_cmd = (
+    f'source "{angum_sh}"; '
+    f'BOT_CONF="{bot_conf}"; '
+    f'systemctl() {{ return 1; }}; '
+    f'_bot_run_interactive_pairing "12345:TEST_TOKEN_ABCDEF0123456789" "owner"'
 )
-for ln in proc.stdout:
-    if ln.startswith("PAIR_CODE="):
-        state["pair_code"] = ln.split("=", 1)[1].strip()
-proc.wait(timeout=15)
+r = subprocess.run(["bash", "-c", bash_cmd], capture_output=True, text=True, env=env, timeout=20)
 srv.shutdown()
 
-assert proc.returncode == 0, f"pair failed: rc={proc.returncode}, stderr={proc.stderr.read()}"
+assert r.returncode == 0, f"Bash _bot_run_interactive_pairing failed! rc={r.returncode}\nOUT={r.stdout}\nERR={r.stderr}"
+assert "Пользователь подтверждён" in r.stdout
+assert "219347995" in r.stdout
 cfg = json.load(open(bot_conf, "r", encoding="utf-8"))
-assert cfg["owner_id"] == 111222
-assert cfg["admins"] == [111222]
+assert cfg["owner_id"] == 219347995
+assert cfg["admins"] == [219347995]
 assert 777777 not in cfg["admins"]
-assert cfg["bot_username"] == "angum_test_bot"
-assert any(m["chat_id"] == 111222 and "Владельцем" in m["text"] for m in sent_msgs)
+assert any(m["chat_id"] == 219347995 and "Владельцем" in m["text"] for m in sent_msgs)
 assert any(m["chat_id"] == 777777 and "ожидает подтверждения" in m["text"] for m in sent_msgs)
 PY_TEST_PAIR
 }

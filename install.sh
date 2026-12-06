@@ -2,9 +2,9 @@
 # =============================================================================
 # Angum Installer & Updater (Ubuntu)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/angum/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/Cloudsvin/angum/main/install.sh | sudo bash
 # Optional env overrides:
-#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.6.0" sudo -E bash install.sh
+#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.7.5" sudo -E bash install.sh
 # =============================================================================
 set -euo pipefail
 
@@ -154,11 +154,11 @@ while IFS= read -r d_rel; do
     fi
 done < <(find "$ANGUM_RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
 
-echo -e "\n${GREEN}=========================================================${NC}"
-echo -e "${GREEN} Angum ${ANGUM_TAG} успешно установлен!${NC}"
-echo -e "${GREEN}=========================================================${NC}"
-echo -e " Запуск меню:         ${YELLOW}angum${NC}"
-echo -e " Проверка обновлений: ${YELLOW}angum --check-update${NC}"
-echo -e " Обновление:          ${YELLOW}angum --self-update${NC}"
-echo -e " Откат версии:        ${YELLOW}angum --rollback${NC}"
-echo -e "${GREEN}=========================================================${NC}"
+rm -rf "$TMP_DIR"
+trap - EXIT
+
+if [ "${ANGUM_NO_LAUNCH:-0}" != "1" ] && [ -r /dev/tty ]; then
+    exec "$SHORTCUT_BIN" </dev/tty
+else
+    echo -e "${GREEN}Angum ${ANGUM_TAG} установлен. Запустите командой: ${YELLOW}angum${NC}"
+fi

@@ -14,6 +14,10 @@ setup() {
     grep -q "Cloud Nordi" "$NGINX_DECOY_DIR/index.html"
     ! grep -q "angum.cloud" "$NGINX_DECOY_DIR/index.html"
     compgen -G "$NGINX_DECOY_DIR/assets/css/cloud.*.css" >/dev/null
+    [ -f "$NGINX_DECOY_DIR/status.html" ]
+    [ -f "$NGINX_DECOY_DIR/api.html" ]
+    [ -f "$NGINX_DECOY_DIR/telemetry.html" ]
+    grep -q "nordic-edge.example.com" "$NGINX_DECOY_DIR/status.html"
 }
 
 @test "rebuild_client_subscriptions builds SVG QR portal without singbox.json" {

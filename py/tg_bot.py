@@ -348,8 +348,9 @@ def run_pairing(config_path: str, token: str, mode: str = "owner", timeout_sec: 
 
             text = (msg.get("text") or "").strip()
             parts = text.split()
+            cmd0 = parts[0].split("@")[0].lower() if parts else ""
             matched = False
-            if len(parts) >= 2 and parts[0].split("@")[0].lower() == "/start" and parts[1].upper() == code:
+            if cmd0 == "/start" and (len(parts) == 1 or parts[1].upper() == code):
                 matched = True
             elif text.upper() == code:
                 matched = True
@@ -358,7 +359,7 @@ def run_pairing(config_path: str, token: str, mode: str = "owner", timeout_sec: 
                 tg.send_message(
                     uid,
                     "⏳ Бот ожидает подтверждения из консоли сервера.\n"
-                    "Перейдите по одноразовой ссылке из терминала или отправьте 6-значный код.",
+                    "Нажмите /start, перейдите по ссылке из терминала или отправьте 6-значный код.",
                 )
                 continue
 
@@ -374,7 +375,7 @@ def run_pairing(config_path: str, token: str, mode: str = "owner", timeout_sec: 
                     f"✅ <b>Привязка выполнена!</b>\n\n"
                     f"Вы назначены <b>Владельцем (Owner)</b> Angum.\n"
                     f"Ваш Telegram ID: <code>{uid}</code>\n\n"
-                    f"После запуска службы отправьте /start для открытия панели управления."
+                    f"Служба бота запускается — через 2–3 секунды отправьте /start для открытия панели управления."
                 )
             else:
                 role_label = "admin"

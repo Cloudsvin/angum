@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>API & Protocols — Cloud Angum</title>
+  <meta name="description" content="Interactive OpenAPI, S3 REST, WebDAV, and SFTP endpoint reference for Cloud Angum.">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="manifest" href="/site.webmanifest">
+  <link rel="stylesheet" href="/assets/css/cloud.css">
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <div id="toast-container"></div>
+
+  <!-- Top System Telemetry Bar -->
+  <div class="telemetry-bar">
+    <div class="wrap telemetry-inner">
+      <div class="telemetry-group">
+        <span class="accent" style="display:inline-flex;align-items:center;gap:6px;font-weight:700;">
+          <span class="pulse-dot"></span>ANGUM-CORE-v4.2.0
+        </span>
+        <span class="sep hide-sm">|</span>
+        <span class="hide-sm">NGINX/1.26.2 (EDGE-TLS1.3)</span>
+        <span class="sep hide-sm">|</span>
+        <span class="hide-sm">POOL: <strong class="accent-soft">nvme-raidz2-gold</strong> (ONLINE)</span>
+      </div>
+      <div class="telemetry-group">
+        <span>IOPS: <strong id="top-iops" class="accent-soft">84,210</strong></span>
+        <span class="sep">&bull;</span>
+        <span>PING: <strong id="top-ping" class="ok">1.1 ms</strong></span>
+        <span class="sep">&bull;</span>
+        <span>UTC: <strong id="live-clock" class="accent">00:00:00</strong></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Header -->
+  <header class="site-header glass-panel">
+    <div class="wrap">
+      <div class="header-row">
+        <a href="/index.html" class="brand-box">
+          <div class="brand-logo"><img src="/assets/svg/logo.svg" alt="Cloud Angum Logo" width="44" height="44"></div>
+          <div>
+            <div class="brand-title-row">
+              <span class="brand-title gold-gradient-text">Cloud Angum</span>
+              <span class="pill-tag">Enterprise</span>
+            </div>
+            <div class="brand-sub"><span class="dot-ok"></span>gw-01.angum.cloud &bull; Hardened Node</div>
+          </div>
+        </a>
+
+        <nav class="nav-pills" aria-label="Primary Navigation">
+          <a href="/index.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg><span>Overview</span></a>
+          <a href="/pub.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>Index /pub/</span><span class="nav-mini-badge">OPEN</span></a>
+          <a href="/telemetry.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Telemetry</span></a>
+          <a href="/api.html" class="nav-link active"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span>API &amp; Protocols</span></a>
+          <a href="/security.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg><span>Security</span></a>
+          <a href="/status.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Status</span></a>
+        </nav>
+
+        <div class="header-actions">
+          <a href="/pub.html" class="btn btn-dark btn-sm hide-sm"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>/pub/ Index</span></a>
+          <button type="button" onclick="openLoginModal()" class="btn btn-gold btn-sm"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg><span>Sign In</span></button>
+        </div>
+      </div>
+
+      <nav class="mobile-nav" aria-label="Mobile Navigation">
+        <a href="/index.html" class="nav-link">Overview</a>
+        <a href="/pub.html" class="nav-link">Index /pub/</a>
+        <a href="/telemetry.html" class="nav-link">Telemetry</a>
+        <a href="/api.html" class="nav-link active">API &amp; Protocols</a>
+        <a href="/security.html" class="nav-link">Security</a>
+        <a href="/status.html" class="nav-link">Status</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="wrap">
+      <div class="stack-md">
+        <div class="page-head">
+          <div>
+            <div class="mono accent" style="font-size:11px;">OPENAPI 3.1.0 &bull; S3 REST &bull; WEBDAV PROPFIND</div>
+            <h1 class="page-h1">API Sandbox &amp; Storage Protocols</h1>
+            <p class="sec-sub">Dispatch live test probes to the Cloud Angum gateway and inspect HTTP/2 response headers.</p>
+          </div>
+        </div>
+
+        <div class="grid-api">
+          <div class="glass-panel" style="padding:22px;border-radius:18px;">
+            <h3 style="font-size:15px;font-weight:700;margin-bottom:16px;">HTTP Request Builder</h3>
+            <div class="field">
+              <label for="api-endpoint">Gateway Endpoint</label>
+              <select id="api-endpoint" onchange="executeApiSandbox(false)" class="select">
+                <option value="cluster_health">GET /api/v2/cluster/health (200 OK)</option>
+                <option value="pub_list">GET /api/v2/pub/manifest (200 OK)</option>
+                <option value="webdav_propfind">PROPFIND /dav/pub/releases/ (207 Multi-Status)</option>
+                <option value="s3_buckets">GET /s3/buckets?region=eu-west-1 (401 Unauthorized)</option>
+                <option value="admin_mount">POST /api/v2/volumes/mount (403 Forbidden)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="api-token-input">Authorization Header (Bearer / AWS4)</label>
+              <input id="api-token-input" type="text" class="input" value="Bearer angum_anon_public_probe_token">
+            </div>
+            <div class="field">
+              <label for="api-headers-input">Custom Request Headers</label>
+              <textarea id="api-headers-input" rows="3" class="textarea">Accept: application/json
+X-Angum-Client: WebProbe/4.2.0
+X-Forwarded-Proto: https</textarea>
+            </div>
+            <button type="button" onclick="executeApiSandbox(true)" class="btn btn-gold btn-full">Execute Gateway Request</button>
+          </div>
+
+          <div class="glass-panel" style="padding:22px;border-radius:18px;display:flex;flex-direction:column;gap:14px;">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--bg-700);padding-bottom:12px;">
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span class="mono muted" style="font-size:11px;">RESPONSE:</span>
+                <span id="api-status-badge" class="pill-tag pill-ok">HTTP/2 200 OK</span>
+              </div>
+              <div class="mono muted" style="font-size:12px;display:flex;align-items:center;gap:14px;">
+                <span>Latency: <strong id="api-latency" class="accent-soft">12 ms</strong></span>
+                <button type="button" onclick="copyApiResponse()" class="accent">Copy</button>
+              </div>
+            </div>
+            <div>
+              <div class="mono muted" style="font-size:11px;margin-bottom:6px;">HTTP HEADERS (nginx/1.26.2)</div>
+              <pre id="api-res-headers" class="code-pre" style="color:var(--accent-200);"></pre>
+            </div>
+            <div style="flex:1;">
+              <div class="mono muted" style="font-size:11px;margin-bottom:6px;">RESPONSE PAYLOAD</div>
+              <pre id="api-res-body" class="code-pre"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="glass-card feat-card">
+            <div>
+              <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
+                <span class="mono accent" style="font-size:12px;font-weight:700;">WEBDAV TLS</span>
+                <span class="pill-tag">Port 443</span>
+              </div>
+              <p style="margin-bottom:12px;">Network drive endpoint for Windows Explorer, macOS Finder, and Linux davfs2.</p>
+              <div class="cli-box" style="font-size:11px;"><span class="truncate">https://gw-01.angum.cloud/dav/</span></div>
+            </div>
+            <button type="button" onclick="copyText('https://gw-01.angum.cloud/dav/','WebDAV URL copied')" class="btn btn-dark btn-sm btn-full" style="margin-top:14px;">Copy Endpoint</button>
+          </div>
+
+          <div class="glass-card feat-card">
+            <div>
+              <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
+                <span class="mono accent-2" style="font-size:12px;font-weight:700;">S3 OBJECT API</span>
+                <span class="pill-tag">Port 9000</span>
+              </div>
+              <p style="margin-bottom:12px;">AWS4-compatible object endpoint for AWS CLI, Terraform state, Veeam, and Rclone.</p>
+              <div class="cli-box" style="font-size:11px;"><span class="truncate">https://s3.angum.cloud:9000</span></div>
+            </div>
+            <button type="button" onclick="copyText('https://s3.angum.cloud:9000','S3 Endpoint copied')" class="btn btn-dark btn-sm btn-full" style="margin-top:14px;">Copy Endpoint</button>
+          </div>
+
+          <div class="glass-card feat-card">
+            <div>
+              <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
+                <span class="mono accent-soft" style="font-size:12px;font-weight:700;">SFTP / RSYNC</span>
+                <span class="pill-tag">Port 2222</span>
+              </div>
+              <p style="margin-bottom:12px;">Chrooted Ed25519 key-only transfer gateway with shell execution disabled.</p>
+              <div class="cli-box" style="font-size:11px;"><span class="truncate">sftp://storage@gw-01.angum.cloud:2222</span></div>
+            </div>
+            <button type="button" onclick="copyText('sftp://storage@gw-01.angum.cloud:2222','SFTP address copied')" class="btn btn-dark btn-sm btn-full" style="margin-top:14px;">Copy Endpoint</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer glass-panel">
+    <div class="wrap footer-row">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <img src="/assets/svg/logo.svg" alt="" width="24" height="24" style="border-radius:6px;">
+        <strong style="color:var(--text-200);">Cloud Angum Enterprise Storage</strong>
+        <span class="sep">&bull;</span>
+        <span class="mono accent-soft" style="font-size:11px;">v4.2.0-Gold (nginx/1.26.2)</span>
+      </div>
+      <div class="footer-links">
+        <a href="/pub.html">/pub/ Index</a>
+        <a href="/telemetry.html">Node Telemetry</a>
+        <a href="/api.html">API Spec</a>
+        <a href="/status.html">System Status</a>
+        <a href="/security.html">Security Audit</a>
+        <button type="button" onclick="openLoginModal()" class="accent" style="font-weight:700;">Admin Console</button>
+      </div>
+    </div>
+  </footer>
+
+
+  <!-- Auth Modal -->
+  <div id="login-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div id="modal-card" class="glass-panel modal-box">
+      <button type="button" class="modal-close" onclick="closeLoginModal()" aria-label="Close">&times;</button>
+      <div class="card-head-row">
+        <div class="icon-pill"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+        <div>
+          <h3 style="font-size:1.15rem;font-weight:800;">Cloud Angum Gateway</h3>
+          <p class="muted" style="font-size:12px;">Authenticate to restricted storage perimeter</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs">
+        <button type="button" id="tab-pass" onclick="setAuthTab('pass')" class="auth-tab active">IAM Account</button>
+        <button type="button" id="tab-token" onclick="setAuthTab('token')" class="auth-tab">API Token</button>
+        <button type="button" id="tab-sso" onclick="setAuthTab('sso')" class="auth-tab">Corp SSO</button>
+      </div>
+
+      <div id="modal-error-box" class="err-banner hidden">
+        <span><strong>Access Denied:</strong> Invalid IAM credentials or session blocked by node security policy (Code: 0x80040115).</span>
+      </div>
+
+      <form onsubmit="handleModalSubmit(event)">
+        <div id="field-user-group" class="field">
+          <label for="modal-user">Username or Corporate Email</label>
+          <div class="input-wrap"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><input id="modal-user" type="text" class="input input-ic" placeholder="operator@angum.cloud"></div>
+        </div>
+        <div id="field-pass-group" class="field">
+          <label for="modal-pass">Vault Passphrase</label>
+          <div class="input-wrap"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><input id="modal-pass" type="password" class="input input-ic" placeholder="Enter vault password"></div>
+        </div>
+        <div id="field-token-group" class="field hidden">
+          <label for="modal-token">Personal Access Token (PAT)</label>
+          <div class="input-wrap"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg><input id="modal-token" type="password" class="input input-ic" placeholder="angum_pat_v4_xxxxxxxx..."></div>
+        </div>
+        <div id="field-sso-group" class="field hidden" style="text-align:center;padding:18px;border-radius:12px;background:rgba(9,7,6,0.85);border:1px solid var(--bg-700);font-size:12px;color:var(--text-300);">
+          Redirecting to Enterprise Identity Provider (Keycloak / ADFS) over SAML 2.0 + WebAuthn.
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" checked><span>Bind session to client IP</span></label>
+          <a href="/pub.html" class="accent" style="font-weight:600;">Browse /pub/ as guest</a>
+        </div>
+        <button type="submit" id="modal-submit-btn" class="btn btn-gold btn-full">Authenticate Session</button>
+        <p class="subtle" style="text-align:center;font-size:11px;margin-top:12px;">Protected by Cloud Angum Hardware SecOps Perimeter.</p>
+      </form>
+    </div>
+  </div>
+
+  <script src="/assets/js/cloud-data.js"></script>
+  <script src="/assets/js/cloud-app.js"></script>
+</body>
+</html>

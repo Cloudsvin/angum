@@ -1,14 +1,35 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 220" fill="none">
-  <rect width="480" height="220" rx="12" fill="#090706" stroke="#27201c"/>
-  <rect x="24" y="70" width="120" height="80" rx="10" fill="#1a1512" stroke="#fbbf24" stroke-width="1.5"/>
-  <text x="84" y="106" fill="#fef08a" font-family="monospace" font-size="12" text-anchor="middle">eu-west-1</text>
-  <text x="84" y="126" fill="#fde68a" font-family="monospace" font-size="10" text-anchor="middle">Primary Edge</text>
-  <rect x="180" y="70" width="120" height="80" rx="10" fill="#1a1512" stroke="#f59e0b" stroke-width="1.5"/>
-  <text x="240" y="106" fill="#fef08a" font-family="monospace" font-size="12" text-anchor="middle">eu-north-1</text>
-  <text x="240" y="126" fill="#fde68a" font-family="monospace" font-size="10" text-anchor="middle">RAFT Quorum</text>
-  <rect x="336" y="70" width="120" height="80" rx="10" fill="#1a1512" stroke="#ea580c" stroke-width="1.5"/>
-  <text x="396" y="106" fill="#fef08a" font-family="monospace" font-size="12" text-anchor="middle">eu-central-1</text>
-  <text x="396" y="126" fill="#fde68a" font-family="monospace" font-size="10" text-anchor="middle">Cold Replica</text>
-  <line x1="144" y1="110" x2="180" y2="110" stroke="#fbbf24" stroke-width="2" stroke-dasharray="4 3"/>
-  <line x1="300" y1="110" x2="336" y2="110" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4 3"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 120" fill="none">
+  <defs>
+    <linearGradient id="gradLine1" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#fbbf24" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#ea580c" stop-opacity="0.45"/>
+    </linearGradient>
+  </defs>
+  <path d="M118 60 H255" stroke="url(#gradLine1)" stroke-width="2" stroke-dasharray="4 4"/>
+  <path d="M395 40 L495 26" stroke="url(#gradLine1)" stroke-width="2"/>
+  <path d="M395 60 L495 60" stroke="url(#gradLine1)" stroke-width="2"/>
+  <path d="M395 80 L495 94" stroke="url(#gradLine1)" stroke-width="2"/>
+  <circle r="3.5" fill="#fbbf24"><animateMotion dur="2.2s" repeatCount="indefinite" path="M118 60 H255"/></circle>
+  <circle r="3" fill="#ea580c"><animateMotion dur="1.8s" repeatCount="indefinite" path="M395 40 L495 26"/></circle>
+  <circle r="3" fill="#fbbf24"><animateMotion dur="1.5s" repeatCount="indefinite" path="M395 60 L495 60"/></circle>
+  <circle r="3" fill="#fde68a"><animateMotion dur="2.1s" repeatCount="indefinite" path="M395 80 L495 94"/></circle>
+
+  <rect x="10" y="30" width="108" height="60" rx="10" fill="#1a1512" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="64" y="55" text-anchor="middle" fill="#fde68a" font-family="monospace" font-size="10" font-weight="bold">HTTPS / S3</text>
+  <text x="64" y="72" text-anchor="middle" fill="#a8a29e" font-family="monospace" font-size="8.5">TLS 1.3 HTTP/2</text>
+
+  <rect x="255" y="22" width="140" height="76" rx="12" fill="#27201c" stroke="#fbbf24" stroke-width="2"/>
+  <text x="325" y="48" text-anchor="middle" fill="#fef08a" font-family="sans-serif" font-size="11" font-weight="bold">ANGUM GATEWAY</text>
+  <text x="325" y="65" text-anchor="middle" fill="#f59e0b" font-family="monospace" font-size="9">nginx/1.26 + LuaJIT</text>
+  <text x="325" y="82" text-anchor="middle" fill="#84cc16" font-family="monospace" font-size="8.5">AES-NI • Zero-Copy</text>
+
+  <rect x="495" y="12" width="175" height="28" rx="6" fill="#1a1512" stroke="#ea580c" stroke-width="1.2"/>
+  <text x="582" y="30" text-anchor="middle" fill="#fde68a" font-family="monospace" font-size="9">nvme-pool-01 (RAID-Z2)</text>
+
+  <rect x="495" y="46" width="175" height="28" rx="6" fill="#1a1512" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="582" y="64" text-anchor="middle" fill="#fde68a" font-family="monospace" font-size="9">nvme-pool-02 (S3 Hot)</text>
+
+  <rect x="495" y="80" width="175" height="28" rx="6" fill="#1a1512" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="582" y="98" text-anchor="middle" fill="#fef08a" font-family="monospace" font-size="9">glacier-vault (WORM)</text>
 </svg>

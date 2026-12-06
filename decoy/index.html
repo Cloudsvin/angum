@@ -3,113 +3,357 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Cloud Angum — Distributed NVMe Object Gateway</title>
+  <title>Cloud Angum — Enterprise Cloud Storage & File Gateway</title>
+  <meta name="description" content="Cloud Angum Enterprise Storage Gateway — high-performance NVMe-oF, S3, WebDAV cluster and public artifact repository.">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="manifest" href="/site.webmanifest">
   <link rel="stylesheet" href="/assets/css/cloud.css">
 </head>
 <body>
-  <div class="ambient-glow"></div>
-  <div class="ambient-grid"></div>
+  <div class="ambient-glow" aria-hidden="true"></div>
+  <div class="ambient-grid" aria-hidden="true"></div>
+  <div id="toast-container"></div>
 
-  <div class="container">
-    <header class="topbar">
-      <div class="brand">
-        <img class="brand-logo" src="/assets/svg/logo.svg" alt="Cloud Angum">
-        <span>Cloud Angum</span>
+  <!-- Top System Telemetry Bar -->
+  <div class="telemetry-bar">
+    <div class="wrap telemetry-inner">
+      <div class="telemetry-group">
+        <span class="accent" style="display:inline-flex;align-items:center;gap:6px;font-weight:700;">
+          <span class="pulse-dot"></span>ANGUM-CORE-v4.2.0
+        </span>
+        <span class="sep hide-sm">|</span>
+        <span class="hide-sm">NGINX/1.26.2 (EDGE-TLS1.3)</span>
+        <span class="sep hide-sm">|</span>
+        <span class="hide-sm">POOL: <strong class="accent-soft">nvme-raidz2-gold</strong> (ONLINE)</span>
       </div>
-      <span class="pill-tag">v4.2.0-Gold · nginx/1.26.2</span>
-    </header>
+      <div class="telemetry-group">
+        <span>IOPS: <strong id="top-iops" class="accent-soft">84,210</strong></span>
+        <span class="sep">&bull;</span>
+        <span>PING: <strong id="top-ping" class="ok">1.1 ms</strong></span>
+        <span class="sep">&bull;</span>
+        <span>UTC: <strong id="live-clock" class="accent">00:00:00</strong></span>
+      </div>
+    </div>
+  </div>
 
-    <section class="hero-grid">
-      <div class="glass-card">
-        <span class="hero-badge">S3-Compatible Object Gateway · angum.cloud</span>
-        <h1>Distributed NVMe Storage Cluster</h1>
-        <p class="muted">
-          High-availability private storage node backed by <strong>nvme-raidz2-gold</strong>
-          (Kioxia CM6) with real-time RAFT consensus across eu-west-1 (Frankfurt),
-          eu-north-1 (Stockholm), and eu-central-1 (Zurich).
-        </p>
-        <div class="cli-box">$ s3ctl --endpoint https://angum.cloud status --pool nvme-raidz2-gold</div>
+  <!-- Header -->
+  <header class="site-header glass-panel">
+    <div class="wrap">
+      <div class="header-row">
+        <a href="/index.html" class="brand-box">
+          <div class="brand-logo"><img src="/assets/svg/logo.svg" alt="Cloud Angum Logo" width="44" height="44"></div>
+          <div>
+            <div class="brand-title-row">
+              <span class="brand-title gold-gradient-text">Cloud Angum</span>
+              <span class="pill-tag">Enterprise</span>
+            </div>
+            <div class="brand-sub"><span class="dot-ok"></span>gw-01.angum.cloud &bull; Hardened Node</div>
+          </div>
+        </a>
+
+        <nav class="nav-pills" aria-label="Primary Navigation">
+          <a href="/index.html" class="nav-link active"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg><span>Overview</span></a>
+          <a href="/pub.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>Index /pub/</span><span class="nav-mini-badge">OPEN</span></a>
+          <a href="/telemetry.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg><span>Telemetry</span></a>
+          <a href="/api.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span>API &amp; Protocols</span></a>
+          <a href="/security.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg><span>Security</span></a>
+          <a href="/status.html" class="nav-link"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Status</span></a>
+        </nav>
+
+        <div class="header-actions">
+          <a href="/pub.html" class="btn btn-dark btn-sm hide-sm"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>/pub/ Index</span></a>
+          <button type="button" onclick="openLoginModal()" class="btn btn-gold btn-sm"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg><span>Sign In</span></button>
+        </div>
       </div>
 
-      <div class="auth-card">
-        <h2>Gateway Console Access</h2>
-        <p class="muted">Restricted to provisioned cluster operators.</p>
-        <form id="gw-auth-form">
-          <input class="input" type="text" placeholder="Operator ID (ops@angum.cloud)" required>
-          <input class="input" type="password" placeholder="Access Token" required>
-          <button class="btn btn-gold" type="submit" style="width:100%">Authenticate</button>
-        </form>
-        <div id="gw-auth-msg" class="auth-msg"></div>
-      </div>
-    </section>
+      <nav class="mobile-nav" aria-label="Mobile Navigation">
+        <a href="/index.html" class="nav-link active">Overview</a>
+        <a href="/pub.html" class="nav-link">Index /pub/</a>
+        <a href="/telemetry.html" class="nav-link">Telemetry</a>
+        <a href="/api.html" class="nav-link">API &amp; Protocols</a>
+        <a href="/security.html" class="nav-link">Security</a>
+        <a href="/status.html" class="nav-link">Status</a>
+      </nav>
+    </div>
+  </header>
 
-    <!-- SEC:METRICS -->
-    <section class="stats-grid">
-      <div class="glass-card stat-card">
-        <div class="muted">Storage Pool Usage</div>
-        <div class="val">18.4 TB / 48.0 TB</div>
-        <div class="muted">Free: 29.6 TB (38.3% allocated)</div>
-        <div class="progress"><span style="width:38.3%;"></span></div>
-      </div>
-      <div class="glass-card stat-card">
-        <div class="muted">Indexed Objects</div>
-        <div class="val">1,294,810</div>
-        <div class="muted">Pool: nvme-raidz2-gold</div>
-      </div>
-      <div class="glass-card stat-card">
-        <div class="muted">Sustained IOPS</div>
-        <div class="val">84,210</div>
-        <div class="muted">Drives: Kioxia CM6</div>
-      </div>
-      <div class="glass-card stat-card">
-        <div class="muted">Fabric Throughput</div>
-        <div class="val">14.8 Gbps</div>
-        <div class="muted">Edge: eu-west-1 (Frankfurt)</div>
-      </div>
-    </section>
-    <!-- /SEC:METRICS -->
+  <main>
+    <div class="wrap">
+      <div class="stack-lg">
+        <!-- HERO SECTION -->
+        <section class="hero-grid">
+          <div>
+            <div class="hero-badge"><span class="pulse-dot"></span>Cloud Angum Cluster Synchronized &bull; v4.2.0-Gold</div>
+            <h1 class="hero-h1">Enterprise Core for <br><span class="gold-gradient-text">Cloud Storage &amp; S3</span></h1>
+            <p class="hero-p">High-throughput distributed storage gateway powered by <strong class="accent-soft">Cloud Angum</strong>. Instant access to NVMe-oF object pools, public artifact index <code>/pub/</code>, hardware AES-256-GCM encryption, and native S3/WebDAV routing.</p>
 
-    <!-- SEC:GALLERY -->
-    <section class="gallery-grid">
-      <div class="glass-card">
-        <img src="/assets/svg/topology.svg" alt="Cluster Topology">
-        <h3>Multi-Region Topology</h3>
-        <p class="muted">Active replication across eu-west-1 (Frankfurt) and eu-north-1 (Stockholm).</p>
-      </div>
-      <div class="glass-card">
-        <img src="/assets/svg/rack-42u.svg" alt="NVMe Array">
-        <h3>NVMe Array Telemetry</h3>
-        <p class="muted">Hardware-accelerated scrubbing on Kioxia CM6 enterprise drives.</p>
-      </div>
-      <div class="glass-card">
-        <img src="/assets/svg/kms-vault.svg" alt="KMS Encryption">
-        <h3>Zero-Trust KMS</h3>
-        <p class="muted">Per-object AES-256-GCM envelope encryption with automatic key rotation.</p>
-      </div>
-      <div class="glass-card">
-        <img src="/assets/svg/geo-raft.svg" alt="RAFT Quorum">
-        <h3>RAFT Quorum State</h3>
-        <p class="muted">Sub-millisecond metadata consensus with eu-central-1 (Zurich) witness.</p>
-      </div>
-    </section>
-    <!-- /SEC:GALLERY -->
+            <div class="cta-row">
+              <button type="button" onclick="openLoginModal()" class="btn btn-gold btn-lg"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>Private Explorer &rarr;</span></button>
+              <a href="/pub.html" class="btn btn-dark btn-lg"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>Open Public /pub/</span></a>
+              <button type="button" onclick="copyWebDavUrl()" class="btn btn-muted btn-lg mono"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>WebDAV URL</span></button>
+            </div>
 
-    <!-- SEC:CAPABILITIES -->
-    <section class="glass-card">
-      <h2>Node Capabilities</h2>
-      <p class="muted">
-        Cloud Angum v4.2.0-Gold exposes immutable object versioning, TLS 1.3 strict transport,
-        and automated snapshot replication for internal workloads on angum.cloud.
-      </p>
-    </section>
-    <!-- /SEC:CAPABILITIES -->
+            <div class="glass-card topo-card">
+              <div class="topo-head">
+                <span class="accent">EDGE TRAFFIC TOPOLOGY &bull; CLOUD ANGUM</span>
+                <span class="ok">&#9679; 100GbE RDMA Active</span>
+              </div>
+              <img src="/assets/svg/topology.svg" alt="Edge Traffic Topology" class="topo-img">
+            </div>
+          </div>
 
-    <footer>
-      <span>© Cloud Angum · angum.cloud</span>
-      <span>Release v4.2.0-Gold · Primary: eu-west-1 (Frankfurt)</span>
-    </footer>
+          <div>
+            <div id="quick-login-card" class="glass-panel auth-card">
+              <div class="port-badge"><span class="pulse-dot"></span>PORT 443 ACTIVE</div>
+              <div class="card-head-row">
+                <div class="icon-pill"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+                <div>
+                  <h3 style="font-size:1rem;font-weight:700;">Cloud Angum Sign-In</h3>
+                  <p class="muted" style="font-size:12px;">Access private volumes &amp; cluster console</p>
+                </div>
+              </div>
+
+              <div id="quick-error-box" class="err-banner hidden">
+                <div>
+                  <strong>Authentication Failed (Code: 0x80040115)</strong>
+                  <div style="font-size:11px;margin-top:3px;">Credentials rejected by LDAP/PAM node. Event recorded in security audit log.</div>
+                </div>
+              </div>
+
+              <form onsubmit="handleQuickLogin(event)">
+                <div class="field">
+                  <label for="quick-username">User Identity / IAM Token</label>
+                  <div class="input-wrap"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><input id="quick-username" type="text" required class="input input-ic" placeholder="admin@angum.cloud or IAM ID"></div>
+                </div>
+                <div class="field">
+                  <div class="field-top">
+                    <label for="quick-password">Private Key / Password</label>
+                    <button type="button" onclick="showToast('Contact SecOps or attach a YubiKey hardware token to rotate IAM keys.','info')" class="accent-soft" style="font-size:11px;">Reset policy</button>
+                  </div>
+                  <div class="input-wrap"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg><input id="quick-password" type="password" required class="input input-ic" placeholder="••••••••••••••••"></div>
+                </div>
+                <div class="check-row">
+                  <label><input type="checkbox" checked><span>Hardware Session (mTLS)</span></label>
+                  <span class="mono accent-soft" style="font-size:11px;">SHA-384 / TLS 1.3</span>
+                </div>
+                <button type="submit" id="quick-login-btn" class="btn btn-gold btn-full"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><span>Mount Private Volume</span></button>
+              </form>
+
+              <div style="margin-top:10px;">
+                <a href="/pub.html" class="btn btn-dark btn-full btn-sm"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>Browse Public /pub/ Index (No Auth)</span></a>
+              </div>
+
+              <div class="divider-line"><span>CLI / cURL Probing</span></div>
+              <div class="cli-box">
+                <span class="truncate">$ curl -I https://gw-01.angum.cloud/pub/</span>
+                <button type="button" onclick="copyCliCommand()" title="Copy command" class="accent"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SEC:METRICS -->
+        <section class="stack-sm">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title">Cloud Angum Live Storage Pool Summary</h2>
+              <p class="sec-sub">Real-time telemetry from ZFS NVMe arrays and S3 object buckets</p>
+            </div>
+            <a href="/telemetry.html" class="mono accent" style="font-size:12px;">Open live telemetry charts &rarr;</a>
+          </div>
+          <div class="grid-4">
+            <div class="glass-card stat-card">
+              <div class="stat-top"><span>Usable Cluster Capacity</span><span class="accent"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg></span></div>
+              <div class="stat-val">18.4 TB <small>/ 48.0 TB</small></div>
+              <div class="progress-track"><div class="progress-fill" style="width:38.3%;"></div></div>
+              <div class="stat-meta"><span>38.3% Used</span><span class="accent-soft">29.6 TB Free</span></div>
+            </div>
+            <div class="glass-card stat-card">
+              <div class="stat-top"><span>S3 / FS Object Index</span><span class="accent-2"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span></div>
+              <div class="stat-val" id="metric-objects">1,294,810</div>
+              <div class="stat-meta"><span class="ok">+4,890 (24h)</span><span>LZ4 Dedup: 1.48x</span></div>
+            </div>
+            <div class="glass-card stat-card">
+              <div class="stat-top"><span>Gateway Throughput</span><span class="accent"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span></div>
+              <div class="stat-val accent-soft" id="metric-bandwidth">14.8 Gbps</div>
+              <div class="stat-meta"><span class="ok">NVMe Lat: 0.42 ms</span><span>2x 100GbE RDMA</span></div>
+            </div>
+            <div class="glass-card stat-card">
+              <div class="stat-top"><span>Active Data Sessions</span><span class="ok"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span></div>
+              <div class="stat-val">64 tunnels</div>
+              <div class="stat-meta"><span class="accent-soft">41 S3 &bull; 15 DAV &bull; 8 SFTP</span><span>WAF: 0 threats</span></div>
+            </div>
+          </div>
+        </section>
+        <!-- /SEC:METRICS -->
+
+        <!-- SEC:GALLERY -->
+        <section class="stack-sm">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title">Hardware Architecture &amp; Node Blueprints</h2>
+              <p class="sec-sub">Embedded storage rack CAD specs, envelope encryption flow, and Raft topology</p>
+            </div>
+            <a href="/pub.html?dir=/pub/media" class="mono accent" style="font-size:12px;">All diagrams in /pub/media/ &rarr;</a>
+          </div>
+          <div class="grid-3">
+            <div class="glass-card media-card" onclick="openMediaPreview('rack')">
+              <div class="media-preview">
+                <img src="/assets/svg/rack-42u.svg" alt="Angum Rack 42U Blueprint">
+                <span class="media-tag">SVG CAD</span>
+              </div>
+              <div class="media-body">
+                <h3>Angum Rack 42U Topology</h3>
+                <p>Physical placement of 24x U.3 Kioxia CM6 NVMe bays and dual 100GbE Mellanox switches.</p>
+              </div>
+            </div>
+            <div class="glass-card media-card" onclick="openMediaPreview('crypto')">
+              <div class="media-preview">
+                <img src="/assets/svg/kms-vault.svg" alt="KMS Envelope Encryption Flow">
+                <span class="media-tag">SEC-SPEC</span>
+              </div>
+              <div class="media-body">
+                <h3>KMS Vault Encryption Pipeline</h3>
+                <p>Envelope key separation architecture backed by FIPS 140-3 Level 3 hardware modules.</p>
+              </div>
+            </div>
+            <div class="glass-card media-card" onclick="openMediaPreview('mesh')">
+              <div class="media-preview">
+                <img src="/assets/svg/geo-raft.svg" alt="Geo-Raft Replication Mesh">
+                <span class="media-tag">GEO-RAFT</span>
+              </div>
+              <div class="media-body">
+                <h3>Multi-DC Raft Consensus Mesh</h3>
+                <p>Synchronous metadata mirroring across regional availability zones with zero RPO.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+        <!-- /SEC:GALLERY -->
+
+        <!-- SEC:CAPABILITIES -->
+        <section class="stack-sm">
+          <div style="text-align:center;max-width:680px;margin:0 auto 10px;">
+            <h2 style="font-size:1.7rem;font-weight:800;margin-bottom:8px;">Engineering Advantage of <span class="gold-gradient-text">Cloud Angum</span></h2>
+            <p class="muted" style="font-size:0.92rem;">Industrial-grade architecture for petabyte datasets, container registries, media masters, and immutable backups.</p>
+          </div>
+          <div class="grid-3">
+            <div class="glass-card feat-card">
+              <div>
+                <div class="icon-pill icon-pill-lg"><svg class="ic ic-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></div>
+                <h3>Browser Artifact Inspector</h3>
+                <p>Inspect vector schematics, JSON manifests, NGINX/ZFS configs, and verify SHA-256 digests directly inside your browser.</p>
+              </div>
+              <a href="/pub.html" class="feat-foot">Explore /pub/ sandbox &rarr;</a>
+            </div>
+            <div class="glass-card feat-card">
+              <div>
+                <div class="icon-pill icon-pill-lg"><svg class="ic ic-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></div>
+                <h3>Native S3 &amp; WebDAV Gateway</h3>
+                <p>Full compatibility with AWS SDK v4, rclone, Terraform state, Cyberduck, and native OS network drive mounting.</p>
+              </div>
+              <a href="/api.html" class="feat-foot">Open API Sandbox &rarr;</a>
+            </div>
+            <div class="glass-card feat-card">
+              <div>
+                <div class="icon-pill icon-pill-lg"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+                <h3>Immutable WORM Snapshots</h3>
+                <p>Ransomware immunity via cryptographically locked filesystem snapshots taken every 15 minutes across isolated pools.</p>
+              </div>
+              <a href="/security.html" class="feat-foot">View Security Audit &rarr;</a>
+            </div>
+          </div>
+        </section>
+        <!-- /SEC:CAPABILITIES -->
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer glass-panel">
+    <div class="wrap footer-row">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <img src="/assets/svg/logo.svg" alt="" width="24" height="24" style="border-radius:6px;">
+        <strong style="color:var(--text-200);">Cloud Angum Enterprise Storage</strong>
+        <span class="sep">&bull;</span>
+        <span class="mono accent-soft" style="font-size:11px;">v4.2.0-Gold (nginx/1.26.2)</span>
+      </div>
+      <div class="footer-links">
+        <a href="/pub.html">/pub/ Index</a>
+        <a href="/telemetry.html">Node Telemetry</a>
+        <a href="/api.html">API Spec</a>
+        <a href="/status.html">System Status</a>
+        <a href="/security.html">Security Audit</a>
+        <button type="button" onclick="openLoginModal()" class="accent" style="font-weight:700;">Admin Console</button>
+      </div>
+    </div>
+  </footer>
+
+  <div id="file-preview-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div id="file-preview-card" class="glass-panel modal-box modal-wide">
+      <div class="panel-bar" style="padding:16px 22px;">
+        <div class="truncate" style="padding-right:36px;">
+          <h3 id="preview-title" class="mono" style="font-size:15px;font-weight:700;">filename.ext</h3>
+          <p id="preview-meta" class="mono muted" style="font-size:11px;margin-top:3px;">Size • SHA-256</p>
+        </div>
+        <button type="button" class="modal-close" onclick="closeFilePreview()" aria-label="Close">&times;</button>
+      </div>
+      <div id="preview-body" style="padding:20px 22px;max-height:62vh;overflow-y:auto;background:rgba(9,7,6,0.92);"></div>
+      <div class="panel-foot" style="padding:14px 22px;">
+        <span id="preview-checksum" class="truncate" style="max-width:440px;">SHA256: —</span>
+        <div style="display:flex;gap:8px;margin-left:auto;">
+          <button type="button" class="btn btn-muted btn-sm" onclick="closeFilePreview()">Close</button>
+          <button type="button" id="preview-download-btn" class="btn btn-gold btn-sm">Download file</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auth Modal -->
+  <div id="login-modal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div id="modal-card" class="glass-panel modal-box">
+      <button type="button" class="modal-close" onclick="closeLoginModal()" aria-label="Close">&times;</button>
+      <div class="card-head-row">
+        <div class="icon-pill"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+        <div>
+          <h3 style="font-size:1.15rem;font-weight:800;">Cloud Angum Gateway</h3>
+          <p class="muted" style="font-size:12px;">Authenticate to restricted storage perimeter</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs">
+        <button type="button" id="tab-pass" onclick="setAuthTab('pass')" class="auth-tab active">IAM Account</button>
+        <button type="button" id="tab-token" onclick="setAuthTab('token')" class="auth-tab">API Token</button>
+        <button type="button" id="tab-sso" onclick="setAuthTab('sso')" class="auth-tab">Corp SSO</button>
+      </div>
+
+      <div id="modal-error-box" class="err-banner hidden">
+        <span><strong>Access Denied:</strong> Invalid IAM credentials or session blocked by node security policy (Code: 0x80040115).</span>
+      </div>
+
+      <form onsubmit="handleModalSubmit(event)">
+        <div id="field-user-group" class="field">
+          <label for="modal-user">Username or Corporate Email</label>
+          <div class="input-wrap"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><input id="modal-user" type="text" class="input input-ic" placeholder="operator@angum.cloud"></div>
+        </div>
+        <div id="field-pass-group" class="field">
+          <label for="modal-pass">Vault Passphrase</label>
+          <div class="input-wrap"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><input id="modal-pass" type="password" class="input input-ic" placeholder="Enter vault password"></div>
+        </div>
+        <div id="field-token-group" class="field hidden">
+          <label for="modal-token">Personal Access Token (PAT)</label>
+          <div class="input-wrap"><svg class="ic ic-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg><input id="modal-token" type="password" class="input input-ic" placeholder="angum_pat_v4_xxxxxxxx..."></div>
+        </div>
+        <div id="field-sso-group" class="field hidden" style="text-align:center;padding:18px;border-radius:12px;background:rgba(9,7,6,0.85);border:1px solid var(--bg-700);font-size:12px;color:var(--text-300);">
+          Redirecting to Enterprise Identity Provider (Keycloak / ADFS) over SAML 2.0 + WebAuthn.
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" checked><span>Bind session to client IP</span></label>
+          <a href="/pub.html" class="accent" style="font-weight:600;">Browse /pub/ as guest</a>
+        </div>
+        <button type="submit" id="modal-submit-btn" class="btn btn-gold btn-full">Authenticate Session</button>
+        <p class="subtle" style="text-align:center;font-size:11px;margin-top:12px;">Protected by Cloud Angum Hardware SecOps Perimeter.</p>
+      </form>
+    </div>
   </div>
 
   <script src="/assets/js/cloud-data.js"></script>
