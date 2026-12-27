@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Cloudsvin/angum/main/install.sh | sudo bash
 # Optional env overrides:
-#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.8.1" sudo -E bash install.sh
+#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.8.7" sudo -E bash install.sh
 # =============================================================================
 set -euo pipefail
 
@@ -79,6 +79,7 @@ DL_BASE="https://github.com/${ANGUM_REPO}/releases/download/${ANGUM_TAG}"
 echo -e "${CYAN}Загрузка ${YELLOW}${ARCHIVE_NAME}${CYAN}...${NC}"
 curl -fsSL --connect-timeout 10 --max-time 120 "${DL_BASE}/${ARCHIVE_NAME}" -o "${TMP_DIR}/${ARCHIVE_NAME}"
 
+SHA_VERIFIED=0
 if curl -fsSL --connect-timeout 8 --max-time 20 "${DL_BASE}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
     EXPECTED_SHA=$(awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == ("*" f) {print $1; exit}' "${TMP_DIR}/SHA256SUMS")
     if [ -n "$EXPECTED_SHA" ]; then
@@ -87,7 +88,17 @@ if curl -fsSL --connect-timeout 8 --max-time 20 "${DL_BASE}/SHA256SUMS" -o "${TM
             echo -e "${RED}[SECURITY] Контрольная сумма SHA-256 не совпала! Установка прервана.${NC}" >&2
             exit 1
         fi
+        SHA_VERIFIED=1
         echo -e "${GREEN}[OK]${NC} Контрольная сумма SHA-256 подтверждена"
+    fi
+fi
+if [ "$SHA_VERIFIED" -ne 1 ]; then
+    if [ "${ANGUM_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+        echo -e "${YELLOW}[WARN]${NC} SHA256SUMS недоступен — продолжено по ANGUM_ALLOW_UNVERIFIED=1"
+    else
+        echo -e "${RED}[SECURITY] Файл SHA256SUMS отсутствует или не содержит хэш для ${ARCHIVE_NAME}! Установка прервана.${NC}" >&2
+        echo -e "${YELLOW}Для принудительного обхода задайте ANGUM_ALLOW_UNVERIFIED=1.${NC}" >&2
+        exit 1
     fi
 fi
 
