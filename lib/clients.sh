@@ -367,14 +367,27 @@ with open(tmp_st, "w", encoding="utf-8") as sf:
 os.chmod(tmp_st, 0o600)
 os.replace(tmp_st, state_conf)
 
-# Enforce per-client monthly traffic quotas and expiration dates
+# Enforce per-client monthly traffic quotas and expiration dates (skipped on worker nodes when ANGUM_LOCAL_QUOTA_ENFORCE=off)
 meta_path = os.path.join(os.path.dirname(db_path), "client_meta.json")
+settings_path = os.path.join(os.path.dirname(db_path), "settings.conf")
+local_quota_enforce = True
+if os.path.exists(settings_path):
+    try:
+        with open(settings_path, "r", encoding="utf-8", errors="ignore") as sf_q:
+            for ln in sf_q:
+                if ln.strip().startswith("ANGUM_LOCAL_QUOTA_ENFORCE="):
+                    qv = ln.split("=", 1)[1].strip().strip('"').lower()
+                    if qv in ("off", "0", "false", "no"):
+                        local_quota_enforce = False
+                    break
+    except Exception:
+        pass
 actions_path = "/run/angum-limit-actions.tmp"
 today_str = datetime.datetime.now().strftime("%Y-%m-%d")
 actions = []
 meta_changed = False
 
-if os.path.exists(meta_path):
+if local_quota_enforce and os.path.exists(meta_path):
     try:
         with open(meta_path, "r", encoding="utf-8") as mf:
             meta = json.load(mf)
@@ -748,9 +761,38 @@ regenerate_client_sub_token() {
     sleep 2
 }
 
+ensure_client_routing_rules() {
+    local force="${1:-0}"
+    mkdir -p "$CLIENT_ROUTING_DIR" && chmod 700 "$CLIENT_ROUTING_DIR"
+    local bundled_dir="${ANGUM_ROOT}/client-routing"
+
+    if [ "$force" != "1" ] && [ -f "$CLIENT_ROUTING_DIR/throne/rules.json" ] && [ -f "$CLIENT_ROUTING_DIR/incy/rules.json" ]; then
+        return 0
+    fi
+
+    if [ "$force" = "1" ]; then
+        python3 "${ANGUM_ROOT}/py/angum/routing_rules.py" --sync \
+            --repo "${ANGUM_REPO:-Cloudsvin/angum}" \
+            --dst "$CLIENT_ROUTING_DIR" \
+            --bundled "$bundled_dir" >/dev/null 2>&1 || true
+    fi
+
+    # Seed from bundled templates if still missing (offline / tests)
+    local rel
+    for rel in "manifest.json" "throne/rules.json" "incy/rules.json"; do
+        if [ ! -f "$CLIENT_ROUTING_DIR/$rel" ] && [ -f "$bundled_dir/$rel" ]; then
+            mkdir -p "$(dirname "$CLIENT_ROUTING_DIR/$rel")"
+            cp -f "$bundled_dir/$rel" "$CLIENT_ROUTING_DIR/$rel"
+            chmod 600 "$CLIENT_ROUTING_DIR/$rel"
+        fi
+    done
+    return 0
+}
+
 rebuild_client_subscriptions() {
     load_settings 2>/dev/null || true
     ensure_vpn_gen
+    ensure_client_routing_rules "0"
 
     mkdir -p "$SUBS_DIR"
     chown root:www-data "$SUBS_DIR" 2>/dev/null || true
@@ -767,387 +809,28 @@ rebuild_client_subscriptions() {
         [ -n "$_c" ] && ensure_client_meta_record "$_c" "0" >/dev/null
     done
 
-    python3 - "$WORKDIR" "$WG_CONF" "$CLIENTS_DIR" "$NAIVE_USERS" "$OPENFLUX_CLIENTS_DIR"         "$CLIENT_META" "$WORKDIR/client_traffic.json" "$SUBS_DIR" "$NGINX_SUBS_INC"         "${NAIVE_DOMAIN}" "${NAIVE_PORT:-443}" << 'PY_SUBS_GEN'
-import sys, os, re, json, html, base64, shutil, datetime, subprocess, urllib.parse
-
-(workdir, wg_conf, clients_dir, naive_users, of_dir,
- meta_path, traffic_path, subs_dir, nginx_inc, domain, nport) = sys.argv[1:12]
-
-sys.path.insert(0, workdir)
-try:
-    from vpn_gen import parse_and_generate_link
-except Exception:
-    parse_and_generate_link = None
-
-meta = {}
-if os.path.exists(meta_path):
-    try:
-        with open(meta_path, "r", encoding="utf-8") as f:
-            meta = json.load(f).get("clients", {})
-    except Exception:
-        pass
-
-tr_db = {}
-if os.path.exists(traffic_path):
-    try:
-        with open(traffic_path, "r", encoding="utf-8") as f:
-            tr_db = json.load(f).get("clients", {})
-    except Exception:
-        pass
-
-awg_paused = set()
-awg_present = set()
-if os.path.exists(wg_conf):
-    with open(wg_conf, "r", encoding="utf-8", errors="ignore") as f:
-        for ln in f:
-            s = ln.strip()
-            if s.startswith("# Client:"):
-                raw = s.split(":", 1)[1].strip()
-                if raw.endswith("[PAUSED]"):
-                    c = raw[:-8].strip()
-                    awg_present.add(c)
-                    awg_paused.add(c)
-                else:
-                    awg_present.add(raw)
-
-naive_pass = {}
-naive_paused = set()
-if os.path.exists(naive_users):
-    with open(naive_users, "r", encoding="utf-8", errors="ignore") as f:
-        for ln in f:
-            s = ln.strip()
-            if not s or ":" not in s:
-                continue
-            u, p = s.split(":", 1)
-            if u.startswith("#PAUSED#"):
-                u = u[8:]
-                naive_paused.add(u)
-            if u and not u.startswith("#"):
-                naive_pass[u] = p.strip()
-
-of_links = {}
-of_paused = set()
-if os.path.isdir(of_dir):
-    for entry in os.listdir(of_dir):
-        cf = os.path.join(of_dir, entry, "client.conf")
-        if not os.path.isfile(cf):
-            continue
-        paused_f = False
-        with open(cf, "r", encoding="utf-8", errors="ignore") as f:
-            for ln in f:
-                if ln.strip().startswith("OPENFLUX_PAUSED=") and "1" in ln:
-                    paused_f = True
-        if paused_f:
-            of_paused.add(entry)
-        sl = os.path.join(of_dir, entry, "share.link")
-        if os.path.isfile(sl):
-            with open(sl, "r", encoding="utf-8", errors="ignore") as f:
-                lnk = f.read().strip()
-            if lnk:
-                of_links[entry] = lnk
-
-def fmt_b(b):
-    b = float(b)
-    if b < 1024: return f"{int(b)} B"
-    if b < 1048576: return f"{b/1024:.2f} KiB"
-    if b < 1073741824: return f"{b/1048576:.2f} MiB"
-    return f"{b/1073741824:.2f} GiB"
-
-valid_tokens = set()
-nginx_blocks = []
-
-all_clients = sorted(set(awg_present) | set(naive_pass.keys()) | set(of_links.keys()))
-for c in all_clients:
-    m = meta.get(c, {})
-    tok = str(m.get("sub_token", "") or "").strip()
-    if not re.match(r"^[a-fA-F0-9]{16,64}$", tok):
-        continue
-
-    if c in awg_paused or c in naive_paused or c in of_paused:
-        continue
-
-    valid_tokens.add(tok)
-    c_dir = os.path.join(subs_dir, tok)
-    os.makedirs(c_dir, exist_ok=True)
-    os.chmod(c_dir, 0o750)
-
-    tr = tr_db.get(c, {})
-    dl_b = int(tr.get("awg_month_dl", 0) or 0) + int(tr.get("naive_month_dl", 0) or 0) + int(tr.get("of_month_dl", 0) or 0)
-    ul_b = int(tr.get("awg_month_ul", 0) or 0) + int(tr.get("naive_month_ul", 0) or 0) + int(tr.get("of_month_ul", 0) or 0)
-    limit_gb = float(m.get("limit_gb", 0) or 0)
-    total_b = int(limit_gb * 1073741824) if limit_gb > 0 else 0
-    exp_date = str(m.get("expire_date", "") or "").strip()
-    exp_unix = 0
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", exp_date):
-        try:
-            dt = datetime.datetime.strptime(exp_date + " 23:59:59", "%Y-%m-%d %H:%M:%S")
-            exp_unix = int(dt.timestamp())
-        except Exception:
-            exp_unix = 0
-
-    def make_qr_svg(payload):
-        if not payload or not shutil.which("qrencode"):
-            return ""
-        for args in (
-            ["qrencode", "-8", "-l", "L", "-m", "2", "-t", "SVG", "--svg-path", "--inline", "-o", "-"],
-            ["qrencode", "-8", "-l", "L", "-m", "2", "-t", "SVG", "-o", "-"],
-        ):
-            try:
-                p = subprocess.run(args, input=payload.encode("utf-8"), capture_output=True, timeout=5)
-                if p.returncode == 0 and p.stdout:
-                    svg = p.stdout.decode("utf-8", errors="ignore")
-                    idx = svg.find("<svg")
-                    if idx >= 0:
-                        return svg[idx:].strip()
-            except Exception:
-                continue
-        return ""
-
-    def qr_block(qid, svg_str, caption, open_by_default=False):
-        if not svg_str:
-            return ""
-        cls = "qr-box open" if open_by_default else "qr-box"
-        return (
-            f'<div id="{qid}" class="{cls}">'
-            f'<div class="qr-inner">{svg_str}</div>'
-            f'<div class="qr-cap">{html.escape(caption)}</div>'
-            f'</div>'
-        )
-
-    sub_url = f"https://{domain}/s/{tok}"
-    awg_dl_url = f"https://{domain}/s/{tok}/awg.conf"
-
-    n_pass = naive_pass.get(c, "")
-    naive_uri = f"naive+https://{c}:{n_pass}@{domain}:{nport}?padding=true#Naive-{c}" if n_pass else ""
-
-    awg_conf_path = os.path.join(clients_dir, f"{c}.conf")
-    awg_uri = ""
-    raw_awg = ""
-    has_awg_conf = False
-    if os.path.isfile(awg_conf_path):
-        has_awg_conf = True
-        with open(awg_conf_path, "r", encoding="utf-8", errors="ignore") as f:
-            raw_awg = f.read()
-        with open(os.path.join(c_dir, "awg.conf"), "w", encoding="utf-8") as f:
-            f.write(raw_awg)
-        os.chmod(os.path.join(c_dir, "awg.conf"), 0o640)
-        if parse_and_generate_link:
-            try:
-                awg_uri = parse_and_generate_link(raw_awg, c) or ""
-            except Exception:
-                awg_uri = ""
-
-    of_uri = of_links.get(c, "")
-
-    if awg_uri:
-        with open(os.path.join(c_dir, "awg.vpn"), "w", encoding="utf-8") as f:
-            f.write(awg_uri + "\n")
-        os.chmod(os.path.join(c_dir, "awg.vpn"), 0o640)
-
-    # Remove deprecated singbox.json if left over from older versions
-    old_sb_file = os.path.join(c_dir, "singbox.json")
-    if os.path.exists(old_sb_file):
-        try:
-            os.remove(old_sb_file)
-        except OSError:
-            pass
-
-    sub_lines = []
-    if naive_uri:
-        sub_lines.append(naive_uri)
-    if awg_uri:
-        sub_lines.append(awg_uri)
-    sub_b64 = base64.b64encode(("\n".join(sub_lines) + ("\n" if sub_lines else "")).encode("utf-8")).decode("ascii")
-    with open(os.path.join(c_dir, "sub.txt"), "w", encoding="utf-8") as f:
-        f.write(sub_b64)
-    os.chmod(os.path.join(c_dir, "sub.txt"), 0o640)
-
-    karing_deep = "karing://install-config?url=" + urllib.parse.quote(sub_url, safe="")
-    lim_txt = f"{fmt_b(dl_b + ul_b)} / {limit_gb:g} GiB" if limit_gb > 0 else f"{fmt_b(dl_b + ul_b)} / Unlimited"
-    exp_txt = exp_date if exp_date else "No expiration"
-
-    cards = []
-    if sub_lines:
-        sub_qr = make_qr_svg(sub_url)
-        sub_qr_btn = '<button class="btn" onclick="tqr(\'qr-sub\')">QR Code</button>' if sub_qr else ""
-        cards.append(f"""<div class="card">
-          <h3>Unified Subscription (Karing / Throne / NekoBox)</h3>
-          <p class="muted">Auto-updates profile, traffic quota, and expiration inside the app.</p>
-          <div class="row">
-            <a class="btn primary" href="{html.escape(karing_deep)}">Open in Karing</a>
-            <button class="btn" data-copy="{html.escape(sub_url, quote=True)}" data-msg="Subscription URL copied" onclick="cpBtn(this)">Copy Subscription URL</button>
-            {sub_qr_btn}
-          </div>
-          <code class="box">{html.escape(sub_url)}</code>
-          {qr_block("qr-sub", sub_qr, "Scan in Karing / Throne / NekoBox", open_by_default=True)}
-        </div>""")
-    if naive_uri:
-        naive_qr = make_qr_svg(naive_uri)
-        naive_qr_btn = '<button class="btn" onclick="tqr(\'qr-naive\')">QR Code</button>' if naive_qr else ""
-        cards.append(f"""<div class="card">
-          <h3>NaiveProxy Direct Link (HTTP/2 TCP 443)</h3>
-          <div class="row">
-            <button class="btn" data-copy="{html.escape(naive_uri, quote=True)}" data-msg="NaiveProxy link copied" onclick="cpBtn(this)">Copy naive+https://</button>
-            {naive_qr_btn}
-          </div>
-          <code class="box">{html.escape(naive_uri)}</code>
-          {qr_block("qr-naive", naive_qr, "NaiveProxy (naive+https://)")}
-        </div>""")
-    if awg_uri or has_awg_conf:
-        awg_btns = []
-        awg_qrs = []
-        if awg_uri:
-            awg_btns.append(f"""<button class="btn primary" data-copy="{html.escape(awg_uri, quote=True)}" data-msg="AmneziaVPN link copied" onclick="cpBtn(this)">Copy vpn:// (AmneziaVPN)</button>""")
-            awg_vpn_qr = make_qr_svg(awg_uri)
-            if awg_vpn_qr:
-                awg_btns.append('<button class="btn" onclick="tqr(\'qr-awg-vpn\')">QR (vpn://)</button>')
-                awg_qrs.append(qr_block("qr-awg-vpn", awg_vpn_qr, "AmneziaVPN / NekoBox (vpn://)"))
-        if has_awg_conf:
-            awg_btns.append(f"""<a class="btn" href="{html.escape(awg_dl_url)}" download="{html.escape(c)}.conf">Download .conf (AmneziaWG)</a>""")
-            awg_conf_qr = make_qr_svg(raw_awg)
-            if awg_conf_qr:
-                awg_btns.append('<button class="btn" onclick="tqr(\'qr-awg-conf\')">QR (.conf)</button>')
-                awg_qrs.append(qr_block("qr-awg-conf", awg_conf_qr, "AmneziaWG App (.conf)"))
-        awg_box = f'<code class="box">{html.escape(awg_uri)}</code>' if awg_uri else ""
-        cards.append(f"""<div class="card">
-          <h3>AmneziaWG 3.1 (UDP Obfuscated)</h3>
-          <p class="muted">Use AmneziaVPN (vpn://) or AmneziaWG (.conf).</p>
-          <div class="row">{''.join(awg_btns)}</div>
-          {awg_box}
-          {''.join(awg_qrs)}
-        </div>""")
-    if of_uri:
-        of_qr = make_qr_svg(of_uri)
-        of_qr_btn = '<button class="btn" onclick="tqr(\'qr-of\')">QR Code</button>' if of_qr else ""
-        cards.append(f"""<div class="card">
-          <h3>OpenFlux (Whitelist Reserve)</h3>
-          <div class="row">
-            <button class="btn" data-copy="{html.escape(of_uri, quote=True)}" data-msg="OpenFlux link copied" onclick="cpBtn(this)">Copy openflux://</button>
-            {of_qr_btn}
-          </div>
-          <code class="box">{html.escape(of_uri)}</code>
-          {qr_block("qr-of", of_qr, "OpenFlux (openflux://)")}
-        </div>""")
-
-    portal_tpl = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Profile — __CLIENT__</title>
-<style>
-:root{--bg:#0b0f19;--card:#121826;--bd:rgba(148,163,184,.18);--tx:#f1f5f9;--mt:#94a3b8;--ac:#38bdf8;}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:24px 16px}
-.wrap{max-width:680px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:18px}
-h1{margin:0 0 6px;font-size:1.35rem}h3{margin:0 0 8px;font-size:1rem}.muted{color:var(--mt);font-size:.85rem;margin:0 0 12px}
-.meta{display:flex;flex-wrap:wrap;gap:10px;font-size:.84rem;color:var(--mt)}.pill{padding:4px 10px;border-radius:999px;background:rgba(56,189,248,.12);color:var(--ac);font-weight:600}
-.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.btn{display:inline-flex;align-items:center;padding:9px 14px;border-radius:10px;border:1px solid var(--bd);background:#1e293b;color:var(--tx);font-size:.85rem;font-weight:600;text-decoration:none;cursor:pointer}
-.btn.primary{background:var(--ac);color:#0b0f19;border-color:var(--ac)}
-.box{display:block;margin-top:10px;padding:10px;border-radius:10px;background:#090d16;border:1px solid var(--bd);font-family:ui-monospace,monospace;font-size:.76rem;word-break:break-all;color:#cbd5e1}
-.qr-box{display:none;margin-top:12px;text-align:center}
-.qr-box.open{display:block}
-.qr-inner{display:inline-block;background:#fff;padding:12px;border-radius:12px;line-height:0;max-width:100%}
-.qr-inner svg{display:block;width:220px;height:220px;max-width:100%;height:auto}
-.qr-cap{margin-top:6px;font-size:.78rem;color:var(--mt)}
-#t{position:fixed;bottom:18px;right:18px;background:#0f172a;border:1px solid var(--ac);color:#e0f2fe;padding:10px 14px;border-radius:10px;font-size:.85rem;display:none}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="card">
-    <h1>Profile: __CLIENT__</h1>
-    <div class="meta">
-      <span class="pill">Traffic: __LIM__</span>
-      <span class="pill">Expires: __EXP__</span>
-    </div>
-  </div>
-  __CARDS__
-</div>
-<div id="t"></div>
-<script>
-function cp(s,m){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(()=>ok(m)).catch(()=>fbCp(s,m));}else{fbCp(s,m);}}
-function fbCp(s,m){var ta=document.createElement('textarea');ta.value=s;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(e){}document.body.removeChild(ta);ok(m);}
-function cpBtn(el){cp(el.getAttribute('data-copy')||'',el.getAttribute('data-msg')||'Copied');}
-function ok(m){var e=document.getElementById('t');e.textContent=m;e.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>e.style.display='none',2600);}
-function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('open');}
-</script>
-</body></html>
-"""
-    portal_html = (
-        portal_tpl
-        .replace("__CLIENT__", html.escape(c))
-        .replace("__LIM__", html.escape(lim_txt))
-        .replace("__EXP__", html.escape(exp_txt))
-        .replace("__CARDS__", "".join(cards))
-    )
-    with open(os.path.join(c_dir, "portal.html"), "w", encoding="utf-8") as f:
-        f.write(portal_html)
-    os.chmod(os.path.join(c_dir, "portal.html"), 0o640)
-
-    title_b64 = base64.b64encode(f"Angum - {c}".encode("utf-8")).decode("ascii")
-    userinfo_parts = [f"upload={ul_b}", f"download={dl_b}"]
-    if total_b > 0:
-        userinfo_parts.append(f"total={total_b}")
-    if exp_unix > 0:
-        userinfo_parts.append(f"expire={exp_unix}")
-    userinfo_hdr = "; ".join(userinfo_parts)
-
-    nginx_blocks.append(
-        f"location = /s/{tok} {{\n"
-        f"    default_type text/plain;\n"
-        f"    add_header Content-Type \"text/plain; charset=utf-8\" always;\n"
-        f"    add_header Profile-Title \"base64:{title_b64}\" always;\n"
-        f"    add_header Profile-Update-Interval \"12\" always;\n"
-        f"    add_header Subscription-Userinfo \"{userinfo_hdr}\" always;\n"
-        f"    add_header Cache-Control \"no-store\" always;\n"
-        f"    alias {c_dir}/sub.txt;\n"
-        f"}}\n"
-        f"location = /s/{tok}/portal {{\n"
-        f"    default_type text/html;\n"
-        f"    add_header Cache-Control \"no-store\" always;\n"
-        f"    alias {c_dir}/portal.html;\n"
-        f"}}"
-    )
-    if has_awg_conf:
-        nginx_blocks.append(
-            f"location = /s/{tok}/awg.conf {{\n"
-            f"    default_type application/octet-stream;\n"
-            f"    add_header Content-Disposition 'attachment; filename=\"{c}.conf\"' always;\n"
-            f"    add_header Cache-Control \"no-store\" always;\n"
-            f"    alias {c_dir}/awg.conf;\n"
-            f"}}"
-        )
-    if awg_uri:
-        nginx_blocks.append(
-            f"location = /s/{tok}/awg.vpn {{\n"
-            f"    default_type text/plain;\n"
-            f"    add_header Content-Type \"text/plain; charset=utf-8\" always;\n"
-            f"    add_header Cache-Control \"no-store\" always;\n"
-            f"    alias {c_dir}/awg.vpn;\n"
-            f"}}"
-        )
-
-if os.path.isdir(subs_dir):
-    for existing in os.listdir(subs_dir):
-        if existing not in valid_tokens:
-            shutil.rmtree(os.path.join(subs_dir, existing), ignore_errors=True)
-
-tmp_inc = f"{nginx_inc}.tmp.{os.getpid()}"
-with open(tmp_inc, "w", encoding="utf-8") as f:
-    f.write("# Auto-generated by Angum — Unified Subscriptions\n")
-    f.write("\n".join(nginx_blocks) + ("\n" if nginx_blocks else ""))
-os.chmod(tmp_inc, 0o640)
-os.replace(tmp_inc, nginx_inc)
-PY_SUBS_GEN
+    python3 "${ANGUM_ROOT}/py/angum/subs.py" \
+        --workdir "$WORKDIR" \
+        --wg-conf "$WG_CONF" \
+        --clients-dir "$CLIENTS_DIR" \
+        --naive-users "$NAIVE_USERS" \
+        --of-dir "$OPENFLUX_CLIENTS_DIR" \
+        --meta "$CLIENT_META" \
+        --traffic "$WORKDIR/client_traffic.json" \
+        --subs-dir "$SUBS_DIR" \
+        --nginx-inc "$NGINX_SUBS_INC" \
+        --nginx-map "${NGINX_SUBS_MAP:-}" \
+        --domain "${NAIVE_DOMAIN}" \
+        --port "${NAIVE_PORT:-443}" \
+        --node-label "${NODE_LABEL:-}" \
+        --client-routing-dir "$CLIENT_ROUTING_DIR" \
+        --bundled-routing-dir "${ANGUM_ROOT}/client-routing"
 
     chown -R root:www-data "$SUBS_DIR" "$NGINX_SUBS_INC" 2>/dev/null || true
     if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
         systemctl reload nginx >/dev/null 2>&1 || true
     fi
 }
-
 delete_single_client() {
     local target="$1"
     if [ -f "$WG_CONF" ]; then
@@ -1412,17 +1095,25 @@ EOF
 
 _provision_naive_for_client() {
     local CLIENT_NAME="$1"
+    local FORCED_PASS="${2:-}"
     [ ! -f "$NAIVE_CADDYFILE" ] && return 1
     load_settings
     mkdir -p "$NAIVE_DIR" && chmod 700 "$NAIVE_DIR"
     touch "$NAIVE_USERS" && chmod 600 "$NAIVE_USERS"
 
     if grep -qE "^(#PAUSED#)?${CLIENT_NAME}:" "$NAIVE_USERS" 2>/dev/null; then
+        if [ -n "$FORCED_PASS" ] && [[ "$FORCED_PASS" =~ ^[a-zA-Z0-9_-]{8,64}$ ]]; then
+            sed -i -E "s|^((#PAUSED#)?${CLIENT_NAME}):.*|\1:${FORCED_PASS}|" "$NAIVE_USERS"
+            rebuild_naive_caddyfile
+            reload_or_restart_naive
+        fi
         return 0
     fi
 
-    local u_pass
-    u_pass=$(head -c 18 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 20)
+    local u_pass="$FORCED_PASS"
+    if [ -z "$u_pass" ] || [[ ! "$u_pass" =~ ^[a-zA-Z0-9_-]{8,64}$ ]]; then
+        u_pass=$(head -c 18 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 20)
+    fi
     echo "${CLIENT_NAME}:${u_pass}" >> "$NAIVE_USERS"
     rebuild_naive_caddyfile
     reload_or_restart_naive

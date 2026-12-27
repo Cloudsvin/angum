@@ -235,7 +235,7 @@ assert ids == [111, 222, 555], f"Expected [111, 222, 555], got {ids}"
 PY_TEST_NOTIFY
 }
 
-@test "v4.8.7+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+@test "v4.8.8+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
@@ -300,7 +300,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.8.7", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.8.8", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
@@ -352,7 +352,7 @@ bot.angum.api = fake_api
 # 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.8.7" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.8.8" in o_txt
 assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
 assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
@@ -431,4 +431,88 @@ edited.clear()
 bot.handle_callback({"id": "cb_sbe", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "sbe:menu"})
 assert any("Инженерные настройки Sing-box" in txt for _, _, txt, _ in edited)
 PY_TEST_V485
+}
+
+@test "v4.8.8 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$ANGUM_BOT_EPHEMERAL" << 'PY_TEST_V488'
+import http.server, importlib.util, json, os, subprocess, sys, threading, time
+
+bot_py, bot_conf, eph_path = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V488_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}},
+    notifications=True, invites={},
+)
+mod.save_bot_config(bot_conf, cfg)
+
+# 1. Test run_notify persists message_id and includes Close button; then AngumBot deletes it on next command!
+delivered = []
+class MockTG(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
+        delivered.append(body)
+        raw = json.dumps({"ok": True, "result": {"message_id": 777}}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTG)
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{srv.server_address[1]}", ANGUM_BOT_EPHEMERAL=eph_path)
+ev = json.dumps({"event": "angum_updated", "target": "v4.8.8", "detail": "from:v4.8.7"})
+r = subprocess.run([sys.executable, bot_py, "--notify", ev, "--config", bot_conf], env=env, capture_output=True, text=True)
+srv.shutdown()
+
+assert r.returncode == 0, r.stderr
+assert delivered and delivered[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "ep:del"
+assert os.path.isfile(eph_path)
+
+os.environ["ANGUM_BOT_EPHEMERAL"] = eph_path
+bot = mod.AngumBot(bot_conf)
+deleted = []
+bot.tg.delete_message = lambda cid, mid: (deleted.append((cid, mid)), {"ok": True})[1]
+bot.tg.edit_message = lambda cid, mid, txt, **kw: {"ok": True}
+bot.tg.answer_callback = lambda *a, **kw: {"ok": True}
+bot.angum.api = lambda *a, **kw: (
+    dict(
+        ok=True, installed=True, active=True, endpoint="1.2.3.4", port=51820,
+        subnet="10.90.0.0/16", dns="1.1.1.1", s1="18", s2="18", s3="18", s4="18",
+        h1="1", h2="2", h3="3", h4="4", jc="6", jmin="20", jmax="80",
+        content_padding="4-16", cps_set=True, cps_profile="Mobile RU (iCloud DNS)",
+    ) if a[0] == "awg-info" else (
+        dict(ok=True, count=2, clients=[
+            dict(name="alice", paused=False, online=True, last_seen=int(time.time()), limit_gb=0, expire_date="",
+                 traffic=dict(dl_bytes=100, ul_bytes=50, total_bytes=150, awg_bytes=150, naive_bytes=0, openflux_bytes=0)),
+            dict(name="bob", paused=False, online=False, last_seen=0, limit_gb=0, expire_date="",
+                 traffic=dict(dl_bytes=200, ul_bytes=100, total_bytes=300, awg_bytes=0, naive_bytes=300, openflux_bytes=0)),
+        ]) if a[0] == "clients" else dict(ok=True, version="v4.8.8", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
+            traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
+            protocols=dict(awg=dict(installed=True, active=True), naive=dict(installed=True, active=True), openflux=dict(installed=False)))
+    )
+)
+
+# Navigating in bot automatically deletes persisted notification #777!
+bot.handle_callback({"id": "cb1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "m:home"})
+assert (111, 777) in deleted, f"Persisted notify msg 777 was not auto-deleted! deleted={deleted}"
+
+# 2. AWG menu & obfuscation menu show exact CPS preset name instead of generic "Заданы (I1–I5)"
+awg_txt, _ = bot.render_awg_menu()
+obf_txt, _ = bot.render_awg_obf_menu()
+assert "Mobile RU (iCloud DNS)" in awg_txt and "Заданы (I1" not in awg_txt
+assert "Mobile RU (iCloud DNS)" in obf_txt and "Заданы (I1" not in obf_txt
+
+# 3. Stats view has a blank line separating clients
+st_txt, _ = bot.render_stats_view()
+assert "alice" in st_txt and "bob" in st_txt
+assert "\n\n2. " in st_txt, f"Expected blank line before client 2 in stats:\n{st_txt}"
+PY_TEST_V488
 }

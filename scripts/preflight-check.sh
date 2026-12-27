@@ -10,8 +10,8 @@ for f in "$ROOT_DIR/angum.sh" "$ROOT_DIR/install.sh" "$ROOT_DIR"/lib/*.sh "$ROOT
     bash -n "$f"
 done
 
-echo "[2/6] Checking standalone Python modules (py/*.py)..."
-for pyf in "$ROOT_DIR"/py/*.py; do
+echo "[2/6] Checking standalone Python modules (py/*.py, py/angum/*.py)..."
+for pyf in "$ROOT_DIR"/py/*.py "$ROOT_DIR"/py/angum/*.py; do
     [ -f "$pyf" ] || continue
     python3 -m py_compile "$pyf"
 done
@@ -48,7 +48,7 @@ print(f"  OK: {py_cnt} Python heredocs, {sh_cnt} embedded Bash scripts")
 PY_PREFLIGHT
 
 echo "[4/6] Checking bundled decoy template (decoy/)..."
-for req in "decoy/index.html" "decoy/.decoy-template.json" "decoy/assets/css/cloud.css" "decoy/assets/svg/logo.svg"; do
+for req in "decoy/index.html" "decoy/.decoy-template.json" "decoy/assets/css/cloud.css" "decoy/assets/svg/logo.svg" "client-routing/manifest.json" "client-routing/throne/rules.json" "client-routing/incy/rules.json"; do
     if [ ! -f "$ROOT_DIR/$req" ]; then
         echo "[FAIL] Missing required decoy asset: $req" >&2
         exit 1
@@ -70,6 +70,6 @@ if ! grep -q 'AMNEZIA_PPA_FPR="75C9DD72C799870E310542E24166F2C257290828"' "$ROOT
 fi
 
 echo "[6/6] Testing modular source load (ANGUM_TESTING=1)..."
-bash -c 'ANGUM_TESTING=1 source "$1" && declare -F validate_obfuscation_params _verify_amnezia_ppa_key_fpr _ensure_ufw_ssh_ports_allowed _vps_setup_ipopts_guard self_update_angum rollback_angum deploy_nginx_decoy angum_api_dispatch _angum_emit_event telegram_bot_menu install_telegram_bot >/dev/null' _ "$ROOT_DIR/angum.sh"
+bash -c 'ANGUM_TESTING=1 source "$1" && declare -F validate_obfuscation_params _verify_amnezia_ppa_key_fpr _ensure_ufw_ssh_ports_allowed _vps_setup_ipopts_guard self_update_angum rollback_angum deploy_nginx_decoy angum_api_dispatch _angum_emit_event telegram_bot_menu install_telegram_bot ensure_client_routing_rules _awg_detect_cps_preset_name >/dev/null' _ "$ROOT_DIR/angum.sh"
 
 echo "[PASS] All preflight checks passed (VERSION=v$(tr -d ' \t\r\n' < "$ROOT_DIR/VERSION"))"

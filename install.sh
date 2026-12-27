@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Cloudsvin/angum/main/install.sh | sudo bash
 # Optional env overrides:
-#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.8.7" sudo -E bash install.sh
+#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.8.8" sudo -E bash install.sh
 # =============================================================================
 set -euo pipefail
 
@@ -133,6 +133,7 @@ rm -rf "$TARGET_DIR"
 mv "$REL_SRC" "$TARGET_DIR"
 chmod 755 "$TARGET_DIR" "${TARGET_DIR}/angum.sh"
 [ -d "${TARGET_DIR}/py" ] && chmod 700 "${TARGET_DIR}"/py/*.py 2>/dev/null || true
+[ -d "${TARGET_DIR}/py/angum" ] && chmod 755 "${TARGET_DIR}/py/angum" && chmod 644 "${TARGET_DIR}"/py/angum/*.py 2>/dev/null || true
 
 ln -sfn "$TARGET_DIR" "${ANGUM_CURRENT_LINK}.tmp.$$"
 mv -Tf "${ANGUM_CURRENT_LINK}.tmp.$$" "$ANGUM_CURRENT_LINK"

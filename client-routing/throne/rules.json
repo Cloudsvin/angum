@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "client": "throne",
+  "comment": "Client-side routing rules for Throne (Sing-box). Populate rules and rule_set entries here.",
+  "rule_set": [],
+  "rules": [
+    {
+      "ip_is_private": true,
+      "outbound": "direct"
+    }
+  ],
+  "final": "proxy"
+}

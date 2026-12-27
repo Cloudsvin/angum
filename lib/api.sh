@@ -111,7 +111,8 @@ _api_cmd_status() {
         "$has_naive" "$naive_act" "$nginx_act" "${NAIVE_DOMAIN:-}" "${NAIVE_PORT:-443}" "$cert_code" "$cert_msg" "$NAIVE_USERS" \
         "$has_of" "${OPENFLUX_ENABLED:-off}" "${OPENFLUX_TRANSPORT:-}" "$of_run" "$of_tot" "$of_on" "$of_p" \
         "$sb_act" "${SB_MAIN_POOL:-}" "${SB_SITES_POOL:-}" \
-        "$exit_ip" "$sec_ip" "$acc_dl" "$acc_ul" "$WG_CONF" "$CLIENTS_DIR" "$OPENFLUX_CLIENTS_DIR" << 'PY_API_ST'
+        "$exit_ip" "$sec_ip" "$acc_dl" "$acc_ul" "$WG_CONF" "$CLIENTS_DIR" "$OPENFLUX_CLIENTS_DIR" \
+        "${NODE_ROLE:-standalone}" "${NODE_ID:-local}" "${NODE_LABEL:-}" << 'PY_API_ST'
 import sys, os, re, json
 
 (ver, host, up_s, reb, disk_mb,
@@ -119,7 +120,8 @@ import sys, os, re, json
  has_nv, nv_act, ngx_act, nv_dom, nv_port, cert_code, cert_msg, nv_users_p,
  has_of, of_en, of_tr, of_run, of_tot, of_on, of_p,
  sb_act, m_pool, s_pool,
- exit_ip, sec_ip, dl_b, ul_b, wg_conf_p, clients_dir, of_dir) = sys.argv[1:38]
+ exit_ip, sec_ip, dl_b, ul_b, wg_conf_p, clients_dir, of_dir,
+ node_role, node_id, node_label) = sys.argv[1:41]
 
 def clean(s):
     s = s or ""
@@ -167,8 +169,12 @@ if os.path.isdir(of_dir):
 dl_i, ul_i = int(dl_b or 0), int(ul_b or 0)
 res = {
     "ok": True,
+    "api_version": 1,
     "version": ver,
     "hostname": host,
+    "node_role": node_role or "standalone",
+    "node_id": node_id or "local",
+    "node_label": node_label or host,
     "uptime_sec": int(up_s or 0),
     "reboot_required": (reb == "1"),
     "disk_free_mb": int(disk_mb or 0),
@@ -605,8 +611,9 @@ _api_cmd_awg_info() {
         systemctl is-active --quiet awg-quick@wg0 2>/dev/null && active=1
         IFS='|' read -r tot on p <<< "$(get_awg_clients_counts)"
     fi
-    local cps_set=0
+    local cps_set=0 cps_profile=""
     [ -n "${I1:-}${I2:-}${I3:-}${I4:-}${I5:-}" ] && cps_set=1
+    cps_profile=$(_awg_detect_cps_preset_name)
     local can_uninst=0
     if [ "$installed" -eq 1 ] && { [ -f "$NAIVE_CADDYFILE" ] || [ -f "$OPENFLUX_CONF" ]; }; then
         can_uninst=1
@@ -615,10 +622,10 @@ _api_cmd_awg_info() {
     python3 - \
         "$installed" "$active" "${SERVER_IP:-}" "${SERVER_PORT:-51820}" "${VPN_SUBNET:-10.90}" "${CLIENT_DNS:-1.1.1.1, 1.0.0.1}" \
         "${S1:-}" "${S2:-}" "${S3:-}" "${S4:-}" "${H1:-}" "${H2:-}" "${H3:-}" "${H4:-}" \
-        "${JC:-}" "${JMIN:-}" "${JMAX:-}" "${CONTENT_PADDING:-}" "$cps_set" "$tot" "$on" "$p" "$can_uninst" << 'PY_AWG_INFO'
+        "${JC:-}" "${JMIN:-}" "${JMAX:-}" "${CONTENT_PADDING:-}" "$cps_set" "$cps_profile" "$tot" "$on" "$p" "$can_uninst" << 'PY_AWG_INFO'
 import sys, json
 (inst, act, ip, port, sub, dns, s1, s2, s3, s4, h1, h2, h3, h4,
- jc, jmin, jmax, pad, cps, tot, on, p, can_un) = sys.argv[1:24]
+ jc, jmin, jmax, pad, cps, cps_prof, tot, on, p, can_un) = sys.argv[1:25]
 print(json.dumps({
     "ok": True,
     "installed": inst == "1",
@@ -632,6 +639,7 @@ print(json.dumps({
     "jc": jc, "jmin": jmin, "jmax": jmax,
     "content_padding": pad,
     "cps_set": cps == "1",
+    "cps_profile": cps_prof,
     "clients_total": int(tot or 0),
     "clients_online": int(on or 0),
     "clients_paused": int(p or 0),
@@ -2174,11 +2182,129 @@ _api_cmd_reboot() {
     python3 -c 'import json; print(json.dumps({"ok": True, "rebooting": True}))'
 }
 
+
+# =============================================================================
+# Multi-Node Control Plane API (Stage 1 Foundation: node-info, client-sync, client-routing-update)
+# =============================================================================
+
+_api_cmd_node_info() {
+    load_settings 2>/dev/null || true
+    local has_awg=0 has_naive=0 has_of=0
+    [ -f "$WG_CONF" ] && has_awg=1
+    [ -f "$NAIVE_CADDYFILE" ] && has_naive=1
+    [ -f "$OPENFLUX_CONF" ] && has_of=1
+    python3 - "${ANGUM_VERSION:-}" "$(hostname 2>/dev/null || echo vps)" \
+        "${NODE_ROLE:-standalone}" "${NODE_ID:-local}" "${NODE_LABEL:-}" \
+        "${ANGUM_LOCAL_QUOTA_ENFORCE:-on}" \
+        "$has_awg" "${SERVER_IP:-}" "${SERVER_PORT:-51820}" \
+        "$has_naive" "${NAIVE_DOMAIN:-}" "${NAIVE_PORT:-443}" \
+        "$has_of" "${OPENFLUX_TRANSPORT:-yandex}" << 'PY_NODE_INFO'
+import sys, json
+(ver, host, role, nid, lbl, lq, ha, aip, aport, hn, ndom, nport, hof, oftr) = sys.argv[1:15]
+print(json.dumps({
+    "ok": True,
+    "api_version": 1,
+    "version": ver,
+    "hostname": host,
+    "node_role": role or "standalone",
+    "node_id": nid or "local",
+    "node_label": lbl or host,
+    "local_quota_enforce": (lq.lower() not in ("off", "0", "false", "no")),
+    "protocols": {
+        "awg": {"installed": ha == "1", "endpoint": aip, "port": int(aport or 0)},
+        "naive": {"installed": hn == "1", "domain": ndom, "port": int(nport or 443)},
+        "openflux": {"installed": hof == "1", "transport": oftr},
+    }
+}, ensure_ascii=False))
+PY_NODE_INFO
+}
+
+_api_cmd_client_sync() {
+    local c_name="${1:-}"
+    shift || true
+    if ! _api_validate_client_name "$c_name"; then
+        _api_json_err "invalid client name (allowed: a-zA-Z0-9_-, max 32 chars)"
+        return 1
+    fi
+    if [ ! -f "$WG_CONF" ] && [ ! -f "$NAIVE_CADDYFILE" ] && [ ! -f "$OPENFLUX_CONF" ]; then
+        _api_json_err "no VPN protocols installed"
+        return 1
+    fi
+
+    local paused_arg="" naive_pass="" lim_gb="" exp_arg="" tg_id="" note="" no_subs=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --paused)          paused_arg="${2:-}"; shift 2 ;;
+            --naive-pass)      naive_pass="${2:-}"; shift 2 ;;
+            --limit-gb)        lim_gb="${2:-}"; shift 2 ;;
+            --expire)          exp_arg="${2:-}"; shift 2 ;;
+            --tg-id)           tg_id="${2:-}"; shift 2 ;;
+            --note)            note="${2:-}"; shift 2 ;;
+            --no-rebuild-subs) no_subs=1; shift ;;
+            *)                 shift ;;
+        esac
+    done
+
+    load_settings 2>/dev/null || true
+    if [ -f "$WG_CONF" ]; then
+        _provision_awg_for_client "$c_name" >/dev/null 2>&1 || { _api_json_err "failed to sync AWG for '${c_name}'"; return 1; }
+    fi
+    if [ -f "$NAIVE_CADDYFILE" ]; then
+        _provision_naive_for_client "$c_name" "$naive_pass" >/dev/null 2>&1 || { _api_json_err "failed to sync NaiveProxy for '${c_name}'"; return 1; }
+    fi
+    if [ -f "$OPENFLUX_CONF" ]; then
+        _provision_openflux_for_client "$c_name" "auto_only" >/dev/null 2>&1 || true
+    fi
+
+    ensure_client_meta_record "$c_name" "0" >/dev/null
+    if [ -n "$lim_gb" ] && [[ "$lim_gb" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        _set_client_meta_field "$c_name" "limit_gb" "$lim_gb"
+    fi
+    if [ -n "$exp_arg" ]; then
+        if [[ "$exp_arg" == "0" || "$exp_arg" == "-" ]]; then
+            _set_client_meta_field "$c_name" "expire_date" ""
+        elif [[ "$exp_arg" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            _set_client_meta_field "$c_name" "expire_date" "$exp_arg"
+        fi
+    fi
+    [ -n "$tg_id" ] && _set_client_meta_field "$c_name" "tg_id" "$tg_id"
+    [ -n "$note" ]  && _set_client_meta_field "$c_name" "note" "$note"
+
+    if [ "$paused_arg" = "1" ] || [ "$paused_arg" = "true" ]; then
+        toggle_pause_client "$c_name" "force_pause" >/dev/null 2>&1 || true
+    elif [ "$paused_arg" = "0" ] || [ "$paused_arg" = "false" ]; then
+        toggle_pause_client "$c_name" "force_unpause" >/dev/null 2>&1 || true
+    fi
+
+    if [ "$no_subs" -eq 0 ]; then
+        rebuild_client_subscriptions >/dev/null 2>&1 || true
+    fi
+    _api_cmd_clients_json "$c_name"
+}
+
+_api_cmd_client_routing_update() {
+    local out
+    out=$(python3 "${ANGUM_ROOT}/py/angum/routing_rules.py" --sync \
+        --repo "${ANGUM_REPO:-Cloudsvin/angum}" \
+        --dst "$CLIENT_ROUTING_DIR" \
+        --bundled "${ANGUM_ROOT}/client-routing" 2>/dev/null) || true
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out"
+    else
+        _api_json_err "failed to sync client routing rules"
+        return 1
+    fi
+}
+
 angum_api_dispatch() {
     local subcmd="${1:-}"
     shift || true
     case "$subcmd" in
         status)                 _api_cmd_status "$@" ;;
+        node-info)              _api_cmd_node_info ;;
+        client-sync)            _api_cmd_client_sync "$@" ;;
+        client-routing-update)  _api_cmd_client_routing_update ;;
         clients)                _api_cmd_clients_json "" ;;
         client-info)            _api_cmd_clients_json "${1:-}" ;;
         client-create)          _api_cmd_client_create "$@" ;;

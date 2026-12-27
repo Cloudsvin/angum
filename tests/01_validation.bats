@@ -93,3 +93,26 @@ _set_valid_awg_params() {
     run _awg_apply_cps_preset "99"
     [ "$status" -ne 0 ]
 }
+
+@test "_awg_detect_cps_preset_name identifies all 5 presets, custom and empty profiles" {
+    _awg_apply_cps_preset 1
+    [ "$(_awg_detect_cps_preset_name)" = "STUN / WebRTC (VoIP)" ]
+
+    _awg_apply_cps_preset 2
+    [ "$(_awg_detect_cps_preset_name)" = "DTLS 1.2 (Client Hello)" ]
+
+    _awg_apply_cps_preset 3
+    [ "$(_awg_detect_cps_preset_name)" = "NTPv4 + Gaming UDP" ]
+
+    _awg_apply_cps_preset 4
+    [ "$(_awg_detect_cps_preset_name)" = "Mobile RU (iCloud DNS)" ]
+
+    _awg_apply_cps_preset 5
+    [ "$(_awg_detect_cps_preset_name)" = "Minecraft Bedrock (RakNet)" ]
+
+    I1="<b 0xdeadbeef><r 8>"; I2=""; I3=""; I4=""; I5=""
+    [ "$(_awg_detect_cps_preset_name)" = "Пользовательский" ]
+
+    _awg_apply_cps_preset clear
+    [ "$(_awg_detect_cps_preset_name)" = "Не используются" ]
+}

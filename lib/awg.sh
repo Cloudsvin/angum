@@ -474,6 +474,34 @@ _awg_apply_cps_preset() {
     return 0
 }
 
+_awg_detect_cps_preset_name() {
+    local i1="${I1:-}" i2="${I2:-}" i3="${I3:-}" i4="${I4:-}" i5="${I5:-}"
+    if [ -z "${i1}${i2}${i3}${i4}${i5}" ]; then
+        echo "Не используются"
+        return 0
+    fi
+    if [ "$i1" = "<b 0x000100082112a442><r 12><b 0x80280004><r 4>" ] && \
+       [ "$i2" = "<b 0x0001001c2112a442><r 12><b 0x00060009><rc 9><b 0x00000080280004><r 4>" ] && \
+       [ "$i3" = "<b 0x8002><t><r 16>" ] && [ -z "${i4}${i5}" ]; then
+        echo "STUN / WebRTC (VoIP)"
+    elif [ "$i1" = "<b 0x16feff0000000000000000003a0100002e000000000000002efefd><t><r 28><b 0x000004c02bc02f0100>" ] && \
+         [ "$i2" = "<b 0x16fefd00000000000000010020><r 32>" ] && [ -z "${i3}${i4}${i5}" ]; then
+        echo "DTLS 1.2 (Client Hello)"
+    elif [ "$i1" = "<b 0x23000020000000000000000000000000000000000000000000000000000000000000000000000000><t><r 4>" ] && \
+         [ "$i2" = "<b 0xffffffff><t><r 12>" ] && \
+         [ "$i3" = "<b 0xfeff0001><r 20>" ] && [ -z "${i4}${i5}" ]; then
+        echo "NTPv4 + Gaming UDP"
+    elif [[ "$i1" == "<r 2><b 0x85800001"*"0463646e730669636c6f756403636f6d"* ]] && [ -z "${i2}${i3}${i4}${i5}" ]; then
+        echo "Mobile RU (iCloud DNS)"
+    elif [ "$i1" = "<b 0x01><t><r 4><b 0x00ffff00fefefefefdfdfdfd12345678><r 8>" ] && \
+         [ "$i2" = "<b 0x0500ffff00fefefefefdfdfdfd123456780b><r 46>" ] && \
+         [ "$i3" = "<b 0x0700ffff00fefefefefdfdfdfd12345678><r 14>" ] && [ -z "${i4}${i5}" ]; then
+        echo "Minecraft Bedrock (RakNet)"
+    else
+        echo "Пользовательский"
+    fi
+}
+
 prompt_cps_presets() {
     echo -e "\n${CYAN}=========================================================${NC}"
     echo -e " Настройка Custom Signature Packets (I1-I5)"
@@ -989,7 +1017,7 @@ get_awg_clients_counts() {
         (( c_files > total )) && total="$c_files"
         paused=$(grep -cE '^[[:space:]]*#[[:space:]]*Client:.*\[PAUSED\]' "$WG_CONF" 2>/dev/null || true)
         paused=${paused:-0}
-        if systemctl is-active --quiet awg-quick@wg0 && command -v awg >/dev/null 2>&1; then
+        if systemctl is-active --quiet awg-quick@wg0 2>/dev/null && command -v awg >/dev/null 2>&1; then
             local now_ts
             now_ts=$(date +%s)
             online=$(awg show wg0 latest-handshakes 2>/dev/null | awk -v now="$now_ts" '{if ($2 > 0 && (now - $2) <= 180) c++} END {print c+0}')
@@ -1071,8 +1099,13 @@ configure_params() {
     fi
 	
 	load_settings
-    local cps_status="${YELLOW}Отключены${NC}"
-    [ -n "${I1}${I2}${I3}${I4}${I5}" ] && cps_status="${GREEN}Заданы (I1-I5)${NC}"
+    local cps_name cps_status
+    cps_name=$(_awg_detect_cps_preset_name)
+    if [ "$cps_name" = "Не используются" ]; then
+        cps_status="${YELLOW}${cps_name}${NC}"
+    else
+        cps_status="${GREEN}${cps_name}${NC}"
+    fi
 	
     clear
     echo -e "${CYAN}=========================================================${NC}"

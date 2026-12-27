@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.7)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.8)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -32,6 +32,79 @@ import uuid
 DEFAULT_CONFIG = "/opt/angum/bot.json"
 DEFAULT_ANGUM_BIN = "/usr/local/bin/angum"
 DEFAULT_CLIENT_META = "/opt/angum/client_meta.json"
+DEFAULT_EPHEMERAL_FILE = "/run/angum-bot-ephemeral.json"
+
+_PY_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PY_DIR not in sys.path:
+    sys.path.insert(0, _PY_DIR)
+try:
+    from angum.transport import LocalTransport as _LocalTransport
+except Exception:
+    _LocalTransport = None
+
+
+def _ephemeral_store_path() -> str:
+    return os.environ.get("ANGUM_BOT_EPHEMERAL") or DEFAULT_EPHEMERAL_FILE
+
+
+def _append_persisted_ephemeral(chat_id: int, message_id: int) -> None:
+    if not message_id:
+        return
+    path = _ephemeral_store_path()
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        data = {}
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        key = str(int(chat_id))
+        mids = [int(x) for x in data.get(key, []) if str(x).isdigit()]
+        if int(message_id) not in mids:
+            mids.append(int(message_id))
+        data[key] = mids[-30:]
+        fd, tmp_p = tempfile.mkstemp(dir=parent, prefix=".bot-eph.tmp.")
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            json.dump(data, wf)
+        os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, path)
+    except Exception:
+        pass
+
+
+def _pop_persisted_ephemeral(chat_id: int, remove_mid: int = 0) -> list:
+    path = _ephemeral_store_path()
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return []
+        key = str(int(chat_id))
+        if key not in data:
+            return []
+        if remove_mid:
+            data[key] = [int(x) for x in data.get(key, []) if int(x) != int(remove_mid)]
+            popped = [int(remove_mid)]
+            if not data[key]:
+                data.pop(key, None)
+        else:
+            popped = [int(x) for x in data.pop(key, []) if str(x).isdigit()]
+        parent = os.path.dirname(os.path.abspath(path))
+        fd, tmp_p = tempfile.mkstemp(dir=parent, prefix=".bot-eph.tmp.")
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            json.dump(data, wf)
+        os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, path)
+        return popped
+    except Exception:
+        return []
 PAIR_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 MAX_TG_FILE_BYTES = 49 * 1024 * 1024
 CLIENTS_PER_PAGE = 8
@@ -336,8 +409,11 @@ class TelegramAPI:
 class AngumBridge:
     def __init__(self, angum_bin: str = ""):
         self.angum_bin = angum_bin or os.environ.get("ANGUM_BIN") or DEFAULT_ANGUM_BIN
+        self.transport = _LocalTransport(angum_bin=self.angum_bin) if _LocalTransport else None
 
     def api(self, *args: str, timeout: int = 90, extra_env: dict = None) -> dict:
+        if self.transport is not None:
+            return self.transport.api(*args, timeout=timeout, extra_env=extra_env)
         cmd = [self.angum_bin, "api", *args]
         env = None
         if extra_env:
@@ -530,8 +606,13 @@ def run_notify(config_path: str, raw_payload: str) -> int:
     else:
         admin_msg = f"ℹ️ <b>Событие Angum</b>: <code>{html.escape(ev_type)}</code> ({html.escape(target)} {html.escape(detail)})"
 
+    close_kb = {"inline_keyboard": [[{"text": "✖️ Закрыть", "callback_data": "ep:del"}]]}
     for adm_id in cfg.get("admins", []):
-        tg.send_message(int(adm_id), admin_msg)
+        resp = tg.send_message(int(adm_id), admin_msg, reply_markup=close_kb)
+        if isinstance(resp, dict) and resp.get("ok"):
+            mid = (resp.get("result") or {}).get("message_id")
+            if mid:
+                _append_persisted_ephemeral(int(adm_id), int(mid))
 
     if client_msg and target:
         meta_path = os.environ.get("ANGUM_CLIENT_META") or DEFAULT_CLIENT_META
@@ -609,8 +690,9 @@ class AngumBot:
 
     def clear_ephemeral(self, chat_id: int) -> None:
         with self._lock:
-            mids = self.ephemeral_msgs.pop(int(chat_id), [])
-        for mid in mids:
+            mids = list(self.ephemeral_msgs.pop(int(chat_id), []))
+            mids.extend(_pop_persisted_ephemeral(int(chat_id)))
+        for mid in dict.fromkeys(mids):
             try:
                 self.tg.delete_message(chat_id, mid)
             except Exception:
@@ -664,7 +746,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.8.7"))
+        ver = html.escape(str(d.get("version") or "v4.8.8"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -766,6 +848,8 @@ class AngumBot:
             if sub_parts:
                 block.append("   └ " + " · ".join(sub_parts))
             candidate = "\n".join(lines + block)
+            if idx < len(clients):
+                block.append("")
             if len(candidate) > 3850:
                 lines.append(f"\n<i>...и ещё {len(clients) - idx + 1} клиент(ов)</i>")
                 break
@@ -938,7 +1022,7 @@ class AngumBot:
                 {"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]},
             )
         st = "🟢 РАБОТАЕТ" if d.get("active") else "🔴 ОСТАНОВЛЕН"
-        cps = "Заданы (I1–I5)" if d.get("cps_set") else "Не используются"
+        cps = html.escape(str(d.get("cps_profile") or ("Пользовательский" if d.get("cps_set") else "Не используются")))
         lines = [
             "⚙️ <b>Настройки AmneziaWG 3.1</b>\n",
             f"Статус AWG: <b>{st}</b>",
@@ -967,7 +1051,7 @@ class AngumBot:
 
     def render_awg_obf_menu(self, d: dict = None):
         d = d or self.angum.api("awg-info")
-        cps = "Заданы (I1–I5)" if d.get("cps_set") else "Не используются"
+        cps = html.escape(str(d.get("cps_profile") or ("Пользовательский" if d.get("cps_set") else "Не используются")))
         lines = [
             "🎛 <b>Обфускация и сигнатуры AWG 3.1</b>\n",
             f"S1–S4: <code>S1={d.get('s1')}, S2={d.get('s2')}, S3={d.get('s3')}, S4={d.get('s4')}</code>",
@@ -2062,6 +2146,7 @@ class AngumBot:
             with self._lock:
                 if chat_id in self.ephemeral_msgs:
                     self.ephemeral_msgs[chat_id] = [m for m in self.ephemeral_msgs[chat_id] if m != msg_id]
+                _pop_persisted_ephemeral(chat_id, remove_mid=msg_id)
             return
 
         # Client self-service callbacks (me:...)

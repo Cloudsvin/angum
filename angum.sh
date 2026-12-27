@@ -7,7 +7,7 @@
 ANGUM_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 ANGUM_ROOT="$(cd "$(dirname "$ANGUM_SELF")" && pwd)"
 
-for _angum_mod in core vps awg naive openflux routing clients ops api bot; do
+for _angum_mod in core vps awg naive openflux tunnels singbox watchdog clients backup diag updates cli api bot; do
     if [ ! -f "${ANGUM_ROOT}/lib/${_angum_mod}.sh" ]; then
         echo "Ошибка: отсутствует модуль ${ANGUM_ROOT}/lib/${_angum_mod}.sh" >&2
         exit 1
@@ -37,7 +37,7 @@ CLI_MODE=0
 _angum_skip_lock=0
 if [ "${1:-}" = "api" ]; then
     case "${2:-}" in
-        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check)
+        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check|node-info)
             _angum_skip_lock=1
             ;;
     esac

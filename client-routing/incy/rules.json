@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "client": "incy",
+  "comment": "Client-side routing rules for Incy (AWG 3.1). Populate direct/proxy domains and CIDRs here.",
+  "mode": "bypass_direct",
+  "direct_domains": [],
+  "proxy_domains": [],
+  "block_domains": [],
+  "direct_cidrs": [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16"
+  ],
+  "proxy_cidrs": [],
+  "rules": []
+}

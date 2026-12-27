@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.8.7"
+        ANGUM_VERSION="v4.8.8"
     fi
 fi
 
@@ -85,6 +85,9 @@ DECOY_TEMPLATE_BAK="$WORKDIR/decoy_template.tar.gz"
 CLIENT_META="$WORKDIR/client_meta.json"
 SUBS_DIR="/var/lib/angum-subs"
 NGINX_SUBS_INC="/etc/nginx/angum-subs.inc"
+NGINX_SUBS_MAP="/etc/nginx/conf.d/angum-subs-map.conf"
+CLIENT_ROUTING_DIR="$WORKDIR/client-routing"
+NODES_CONF="$WORKDIR/nodes.json"
 VERSIONS_CONF="$WORKDIR/versions.conf"
 TRAFFIC_STATE="$WORKDIR/traffic_state.conf"
 SHORTCUT_BIN="/usr/local/bin/angum"
@@ -615,6 +618,10 @@ load_settings() {
     SB_URLTEST_TOLERANCE="100"
     SB_MAIN_POOL=""
     SB_SITES_POOL=""
+    NODE_ROLE="standalone"
+    NODE_ID=""
+    NODE_LABEL=""
+    ANGUM_LOCAL_QUOTA_ENFORCE="on"
 
     [ ! -f "$SETTINGS_CONF" ] && return 1
 
@@ -635,8 +642,9 @@ local line key val
           PSIPHON_COUNTRY|OPERA_COUNTRY|TORRENT_BLOCK|ACTIVE_EXTWG1_CFG|ACTIVE_EXTWG2_CFG|WARP_ENABLED|\
           NAIVE_ENABLED|NAIVE_DOMAIN|NAIVE_PORT|NAIVE_PROBE_HOST|NAIVE_DECOY_MODE|NAIVE_DECOY_SRC|\
           OPENFLUX_ENABLED|OPENFLUX_TRANSPORT|OPENFLUX_URL|OPENFLUX_ONEME_TOKEN|OPENFLUX_ONEME_UID|OPENFLUX_COOKIES_FILE|OPENFLUX_ROUTE_MODE|\
-          SB_TUN_STACK|SB_SITES_PRESETS|SB_URLTEST_INTERVAL|SB_URLTEST_TOLERANCE|SB_MAIN_POOL|SB_SITES_POOL)
-              if [ -n "$val" ] || [[ "$key" =~ ^(SERVER_IP|HEADER_KEY|I[1-5]|ACTIVE_EXTWG1_CFG|ACTIVE_EXTWG2_CFG|NAIVE_DOMAIN|NAIVE_PROBE_HOST|NAIVE_DECOY_SRC|OPENFLUX_URL|OPENFLUX_ONEME_TOKEN|OPENFLUX_ONEME_UID|OPENFLUX_COOKIES_FILE|SB_SITES_PRESETS|SB_MAIN_POOL|SB_SITES_POOL)$ ]]; then
+          SB_TUN_STACK|SB_SITES_PRESETS|SB_URLTEST_INTERVAL|SB_URLTEST_TOLERANCE|SB_MAIN_POOL|SB_SITES_POOL|\
+          NODE_ROLE|NODE_ID|NODE_LABEL|ANGUM_LOCAL_QUOTA_ENFORCE)
+              if [ -n "$val" ] || [[ "$key" =~ ^(SERVER_IP|HEADER_KEY|I[1-5]|ACTIVE_EXTWG1_CFG|ACTIVE_EXTWG2_CFG|NAIVE_DOMAIN|NAIVE_PROBE_HOST|NAIVE_DECOY_SRC|OPENFLUX_URL|OPENFLUX_ONEME_TOKEN|OPENFLUX_ONEME_UID|OPENFLUX_COOKIES_FILE|SB_SITES_PRESETS|SB_MAIN_POOL|SB_SITES_POOL|NODE_ID|NODE_LABEL)$ ]]; then
                   printf -v "$key" '%s' "$val"
               fi
               ;;
@@ -724,6 +732,10 @@ OPENFLUX_ONEME_TOKEN="${OPENFLUX_ONEME_TOKEN:-}"
 OPENFLUX_ONEME_UID="${OPENFLUX_ONEME_UID:-}"
 OPENFLUX_COOKIES_FILE="${OPENFLUX_COOKIES_FILE:-}"
 OPENFLUX_ROUTE_MODE="${OPENFLUX_ROUTE_MODE:-skuid}"
+NODE_ROLE="${NODE_ROLE:-standalone}"
+NODE_ID="${NODE_ID:-}"
+NODE_LABEL="${NODE_LABEL:-}"
+ANGUM_LOCAL_QUOTA_ENFORCE="${ANGUM_LOCAL_QUOTA_ENFORCE:-on}"
 EOF
 }
 
@@ -1011,6 +1023,7 @@ self_update_angum() {
     mv "$rel_src" "$final_rel_dir"
     chmod 755 "$final_rel_dir" "$final_rel_dir/angum.sh"
     [ -d "$final_rel_dir/py" ] && chmod 700 "$final_rel_dir"/py/*.py 2>/dev/null || true
+    [ -d "$final_rel_dir/py/angum" ] && chmod 755 "$final_rel_dir/py/angum" && chmod 644 "$final_rel_dir"/py/angum/*.py 2>/dev/null || true
 
     # Атомарное переключение симлинков current и /usr/local/bin/angum
     ln -sfn "$final_rel_dir" "${ANGUM_CURRENT_LINK}.tmp.$$"

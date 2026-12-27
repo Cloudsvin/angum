@@ -150,3 +150,71 @@ HK
     [ "$status" -eq 0 ]
     python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and isinstance(d["backups"], list)' "$output"
 }
+
+@test "angum api node-info, awg-info cps_profile, and idempotent client-sync work for Master->Node foundation" {
+    touch "$NAIVE_CADDYFILE"
+    load_settings
+    _awg_apply_cps_preset 4
+    save_settings
+
+    run angum_api_dispatch node-info
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["api_version"]==1 and d["node_role"]=="standalone" and d["local_quota_enforce"] is True' "$output"
+
+    run angum_api_dispatch awg-info
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["cps_profile"]=="Mobile RU (iCloud DNS)"' "$output"
+
+    # Mock system commands for idempotent client-sync
+    sync_wg_config() { return 0; }
+    rebuild_naive_caddyfile() { return 0; }
+    reload_or_restart_naive() { return 0; }
+    rebuild_client_subscriptions() { return 0; }
+    _provision_awg_for_client() {
+        local c="$1"
+        if ! grep -q "^# Client: ${c}" "$WG_CONF"; then
+            printf "\n# Client: %s\n[Peer]\nPublicKey = EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=\nAllowedIPs = 10.90.0.9/32\n" "$c" >> "$WG_CONF"
+            cp "$CLIENTS_DIR/bob.conf" "$CLIENTS_DIR/${c}.conf"
+        fi
+        return 0
+    }
+
+    run angum_api_dispatch client-sync "carol" --naive-pass "SyncPass9988" --limit-gb 50 --no-rebuild-subs
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); c=d["client"]; assert d["ok"] and c["name"]=="carol" and c["limit_gb"]==50 and "SyncPass9988" in c["naive_uri"] and not c["paused"]' "$output"
+
+    # Re-run client-sync on existing client with --paused 1 -> idempotent update!
+    run angum_api_dispatch client-sync "carol" --paused 1 --naive-pass "NewPass7766" --no-rebuild-subs
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); c=d["client"]; assert d["ok"] and c["paused"] is True and "NewPass7766" in c["naive_uri"]' "$output"
+}
+
+@test "py/angum/transport.py SSHTransport builds safe ControlMaster command and NodeRegistry persists nodes" {
+    python3 - "${ANGUM_ROOT}/py" "$NODES_CONF" "$BATS_TEST_TMPDIR" << 'PY_TEST_TR'
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from angum.transport import SSHTransport, NodeRegistry, NodeSpec
+
+nodes_p, tmpd = sys.argv[2], sys.argv[3]
+fake_ssh = os.path.join(tmpd, "fake_ssh")
+with open(fake_ssh, "w", encoding="utf-8") as f:
+    f.write('#!/bin/sh\necho \'{"ok":true,"api_version":1,"node_id":"de1"}\'\n')
+os.chmod(fake_ssh, 0o755)
+
+tr = SSHTransport(host="203.0.113.5", port=2222, user="root", key_path="/root/.ssh/id_ed25519", node_id="de1", ssh_bin=fake_ssh)
+cmd_str = tr.build_remote_command(["client-sync", "alice", "--note", "hello world"])
+assert "'hello world'" in cmd_str and "/usr/local/bin/angum api client-sync alice" in cmd_str
+argv = tr.build_ssh_argv(cmd_str)
+assert "ControlMaster=auto" in argv and "BatchMode=yes" in argv and "2222" in argv and "root@203.0.113.5" in argv
+
+res = tr.ping()
+assert res["ok"] and res["node_id"] == "de1"
+
+reg = NodeRegistry(path=nodes_p)
+reg.upsert(NodeSpec(id="de1", label="DE-Frankfurt", host="203.0.113.5", port=2222))
+reg2 = NodeRegistry(path=nodes_p)
+assert "local" in reg2.nodes and "de1" in reg2.nodes and reg2.nodes["de1"].label == "DE-Frankfurt"
+assert reg2.remove("local") is False
+assert reg2.remove("de1") is True
+PY_TEST_TR
+}
