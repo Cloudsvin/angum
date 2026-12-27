@@ -115,6 +115,7 @@ maintenance_menu() {
                     warn_if_ssh_over_vpn
                     [ -f "$WG_CONF" ] && systemctl restart awg-quick@wg0 2>/dev/null || true
                     [ -f "$NAIVE_CADDYFILE" ] && systemctl restart angum-naive.service 2>/dev/null || true
+        [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service 2>/dev/null || true
                     reload_active_singbox >/dev/null 2>&1 || true
                     if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
                         local _c_of
@@ -168,6 +169,7 @@ _purge_system_core() {
                angum-psiphon.service \
                angum-opera.service \
                angum-naive.service \
+        angum-xray.service \
                angum-watchdog.timer angum-watchdog.service \
                angum-geo-update.timer angum-geo-update.service \
                angum-traffic.timer angum-traffic.service angum-traffic-shutdown.service \
@@ -179,7 +181,7 @@ _purge_system_core() {
     while IFS= read -r _c_of; do
         [ -n "$_c_of" ] && systemctl disable --now "angum-openflux@${_c_of}.service" >/dev/null 2>&1 || true
     done < <(_of_list_clients)
-    rm -f "$WATCHDOG_TMR" "$WATCHDOG_SVC" "$SINGBOX_SVC" "$PSIPHON_SVC" "$OPERA_SVC" "$NAIVE_SVC" "$OPENFLUX_SVC_TPL" \
+    rm -f "$WATCHDOG_TMR" "$WATCHDOG_SVC" "$SINGBOX_SVC" "$PSIPHON_SVC" "$OPERA_SVC" "$NAIVE_SVC" "$XRAY_SVC" "$OPENFLUX_SVC_TPL" \
           /etc/systemd/system/angum-geo-update.timer /etc/systemd/system/angum-geo-update.service \
           /etc/systemd/system/angum-traffic.timer /etc/systemd/system/angum-traffic.service \
           /etc/systemd/system/angum-traffic-shutdown.service \
@@ -254,7 +256,7 @@ _purge_system_core() {
     depmod -a 2>/dev/null || true
 
     echo -e " ${CYAN}[5/6]${NC} Очистка NaiveProxy, OpenFlux и заглушки Nginx..."
-    rm -rf "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$NGINX_DECOY_DIR" "$OPENFLUX_DIR" "$SUBS_DIR"
+    rm -rf "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$XRAY_DIR" "$NGINX_DECOY_DIR" "$NGINX_DECOY_XRAY_DIR" "$NGINX_DECOY_CDN_DIR" "$OPENFLUX_DIR" "$SUBS_DIR"
     rm -f "$NAIVE_BIN" "$OPENFLUX_BIN" "$NGINX_DECOY_CONF" /etc/nginx/sites-enabled/angum-decoy.conf "$NGINX_SUBS_INC" "$NGINX_SUBS_MAP" \
           /run/angum-subs-sync.stamp /run/angum-subs-sync.need /run/angum-limit-actions.tmp
     userdel "$OPENFLUX_USER" >/dev/null 2>&1 || true

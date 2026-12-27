@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 
 EDITIONS = ["Gold", "Enterprise", "Core", "Prime", "LTS", "Edge"]
@@ -68,8 +69,8 @@ def rel_luminance(rgb):
     return 0.2126 * chan(rgb[0]) + 0.7152 * chan(rgb[1]) + 0.0722 * chan(rgb[2])
 
 
-def generate_palette(domain: str) -> dict:
-    h1 = h_int(domain, "hue1") % 360
+def generate_palette(domain: str, hue_offset: int = 0) -> dict:
+    h1 = (h_int(domain, "hue1") + int(hue_offset)) % 360
     shift = 20 + (h_int(domain, "hue_shift") % 44)
     if h_int(domain, "hue_dir") % 2 == 1:
         shift = -shift
@@ -235,29 +236,68 @@ def brand_from_domain(domain: str) -> str:
     return (letters[:5] or "cloud").lower()
 
 
-def personalize_dir(site_dir: str, domain: str) -> dict:
-    clean_dom = domain.lower().strip()
-    clean_dom = re.sub(r"^https?://", "", clean_dom).split("/")[0].split(":")[0]
-    if not clean_dom:
-        clean_dom = "angum.cloud"
+def _clean_host(domain: str) -> str:
+    d = (domain or "").lower().strip()
+    d = re.sub(r"^https?://", "", d).split("/")[0].split(":")[0]
+    return d
 
-    slug = brand_from_domain(clean_dom)
+
+def _inject_subdomain_section_banner(html_txt: str, sub_domain: str, parent_domain: str, brand_name: str, section: str) -> str:
+    """Adapt promoted sub-section index.html so it reads as a realistic division of the parent brand."""
+    if section == "direct":
+        sec_title = f"API & Protocol Gateway — {brand_name}"
+        sec_badge = f"API GATEWAY · {sub_domain.upper()}"
+        sec_note = f"Dedicated protocol & S3/RPC gateway node for {brand_name} ({sub_domain})."
+    else:
+        sec_title = f"Edge Telemetry & Distribution — {brand_name}"
+        sec_badge = f"EDGE CDN NODE · {sub_domain.upper()}"
+        sec_note = f"Global edge distribution & live telemetry endpoint for {brand_name} ({sub_domain})."
+
+    html_txt = re.sub(r"<title>.*?</title>", f"<title>{sec_title}</title>", html_txt, count=1, flags=re.DOTALL)
+    html_txt = re.sub(
+        r'(<meta name="description" content=")[^"]*(")',
+        rf'\g<1>{sec_note}\g<2>',
+        html_txt,
+        count=1,
+    )
+    if parent_domain and parent_domain != sub_domain:
+        portal_badge = (
+            f'<span class="sep hide-sm">|</span>'
+            f'<span class="hide-sm">{sec_badge}</span>'
+            f'<span class="sep hide-sm">|</span>'
+            f'<a class="hide-sm accent-soft" href="https://{parent_domain}/" rel="noopener">MAIN: {parent_domain}</a>'
+        )
+        if 'class="telemetry-group"' in html_txt and sec_badge not in html_txt:
+            html_txt = html_txt.replace("</span>\n      </div>", f"</span>\n        {portal_badge}\n      </div>", 1)
+    return html_txt
+
+
+def personalize_dir(site_dir: str, domain: str, parent_domain: str = "", section: str = "main") -> dict:
+    clean_dom = _clean_host(domain) or "angum.cloud"
+    clean_parent = _clean_host(parent_domain) or clean_dom
+    sec = (section or "main").lower().strip()
+    if sec not in ("main", "direct", "cdn"):
+        sec = "main"
+
+    brand_seed = clean_parent
+    slug = brand_from_domain(brand_seed)
     brand_cap = slug.capitalize()
     brand_up = slug.upper()
 
-    pal = generate_palette(clean_dom)
-    shape = SHAPE_PROFILES[h_int(clean_dom, "shape") % len(SHAPE_PROFILES)]
+    hue_shift = 12 if sec == "direct" else (-14 if sec == "cdn" else 0)
+    pal = generate_palette(brand_seed, hue_offset=hue_shift)
+    shape = SHAPE_PROFILES[h_int(brand_seed, "shape") % len(SHAPE_PROFILES)]
     bg_pat = BG_PATTERNS[h_int(clean_dom, "bg_pat") % len(BG_PATTERNS)]
-    logo_arch = LOGO_ARCHETYPES[h_int(clean_dom, "logo") % len(LOGO_ARCHETYPES)]
+    logo_arch = LOGO_ARCHETYPES[h_int(brand_seed, "logo") % len(LOGO_ARCHETYPES)]
 
-    edition = EDITIONS[h_int(clean_dom, "edition") % len(EDITIONS)]
-    minor = 1 + (h_int(clean_dom, "minor") % 6)
-    patch = h_int(clean_dom, "patch") % 9
+    edition = EDITIONS[h_int(brand_seed, "edition") % len(EDITIONS)]
+    minor = 1 + (h_int(brand_seed, "minor") % 6)
+    patch = h_int(brand_seed, "patch") % 9
     ver_short = f"v4.{minor}.{patch}"
     ver_full = f"{ver_short}-{edition}"
     ngx_ver = NGINX_VERS[h_int(clean_dom, "ngx") % len(NGINX_VERS)]
     drive = DRIVES[h_int(clean_dom, "drive") % len(DRIVES)]
-    regs = REGION_SETS[h_int(clean_dom, "regs") % len(REGION_SETS)]
+    regs = REGION_SETS[h_int(brand_seed, "regs") % len(REGION_SETS)]
     cap_total = CAPACITIES[h_int(clean_dom, "cap") % len(CAPACITIES)]
     pct_used = 28.0 + (h_int(clean_dom, "pct") % 350) / 10.0
     cap_used = round(cap_total * pct_used / 100.0, 1)
@@ -265,14 +305,23 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
     objects_cnt = 720000 + (h_int(clean_dom, "obj") % 1850000)
     base_iops = 62000 + (h_int(clean_dom, "iops") % 58000)
     base_bw = round(9.4 + (h_int(clean_dom, "bw") % 140) / 10.0, 1)
-    pool_name = f"nvme-raidz2-{slug}"
+    if sec == "direct":
+        pool_name = f"nvme-gw-{slug}"
+    elif sec == "cdn":
+        pool_name = f"edge-cdn-{slug}"
+    else:
+        pool_name = f"nvme-raidz2-{slug}"
     perm = LAYOUT_PERMS[h_int(clean_dom, "layout") % len(LAYOUT_PERMS)]
 
-    # 1. Compute hashed asset filenames
-    h_css = h_short(clean_dom, "css")
-    h_jsd = h_short(clean_dom, "js-data")
-    h_jsa = h_short(clean_dom, "js-app")
-    h_svg = h_short(clean_dom, "svg")
+    if sec == "direct" and os.path.exists(os.path.join(site_dir, "api.html")):
+        shutil.copy2(os.path.join(site_dir, "api.html"), os.path.join(site_dir, "index.html"))
+    elif sec == "cdn" and os.path.exists(os.path.join(site_dir, "telemetry.html")):
+        shutil.copy2(os.path.join(site_dir, "telemetry.html"), os.path.join(site_dir, "index.html"))
+
+    h_css = h_short(clean_dom, f"css:{sec}")
+    h_jsd = h_short(clean_dom, f"js-data:{sec}")
+    h_jsa = h_short(clean_dom, f"js-app:{sec}")
+    h_svg = h_short(clean_dom, f"svg:{sec}")
 
     rename_map = {
         "assets/css/cloud.css": f"assets/css/cloud.{h_css}.css",
@@ -290,14 +339,12 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
         if os.path.exists(old_p) and old_p != new_p:
             os.replace(old_p, new_p)
 
-    # 2. Generate procedural geometric logo.svg & favicon.svg
     unique_logo = generate_logo_svg(logo_arch, pal, shape)
     for logo_target in (os.path.join(site_dir, "favicon.svg"), os.path.join(site_dir, rename_map["assets/svg/logo.svg"])):
         if os.path.exists(logo_target):
             with open(logo_target, "w", encoding="utf-8", newline="\n") as f:
                 f.write(unique_logo)
 
-    # 3. Rewrite CSS palette variables & append unique shape/background CSS
     css_file = os.path.join(site_dir, rename_map["assets/css/cloud.css"])
     if os.path.exists(css_file):
         with open(css_file, "r", encoding="utf-8") as f:
@@ -315,7 +362,6 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
         with open(css_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(css)
 
-    # 4. Rewrite SVG, JS data & manifest colors + global text replacements
     hex_map = [
         ("#090706", pal["bg_950"]),
         ("#1a1512", pal["bg_800"]),
@@ -328,35 +374,30 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
         ("#f97316", pal["a500"]),
         ("rgba(251, 191, 36, 0.32)", pal["tx_fill"]),
         ("rgba(249, 115, 22, 0.30)", pal["iops_fill"]),
-        ("rgba(251, 191, 36, 0.08)", pal["grid"]),
     ]
 
-    text_exts = (".html", ".css", ".js", ".svg", ".xml", ".txt", ".webmanifest")
     spec_replacements = [
         ("angum.cloud", clean_dom),
-        ("Cloud Angum", f"Cloud {brand_cap}"),
-        ("CLOUD ANGUM", f"CLOUD {brand_up}"),
-        ("Angum", brand_cap),
-        ("ANGUM", brand_up),
-        ("angum", slug),
+        ("ANGUM-CORE-v4.2.0", f"{brand_up}-CORE-{ver_short}"),
         ("v4.2.0-Gold", ver_full),
         ("v4.2.0", ver_short),
-        ("1.26.2", ngx_ver),
+        ("NGINX/1.26.2", f"NGINX/{ngx_ver}"),
         ("nvme-raidz2-gold", pool_name),
         ("Kioxia CM6", drive),
-        ("18.4 TB", f"{cap_used} TB"),
-        ("48.0 TB", f"{cap_total} TB"),
-        ("29.6 TB", f"{cap_free} TB"),
-        ("38.3%", f"{pct_used:.1f}%"),
-        ("width:38.3%;", f"width:{pct_used:.1f}%;"),
-        ("1,294,810", f"{objects_cnt:,}"),
-        ("84,210", f"{base_iops:,}"),
-        ("14.8 Gbps", f"{base_bw} Gbps"),
         ("eu-west-1 (Frankfurt)", regs[0]),
         ("eu-north-1 (Stockholm)", regs[1]),
         ("eu-central-1 (Zurich)", regs[2]),
+        ("64.0 TB", f"{cap_total:.1f} TB"),
+        ("64 TB", f"{int(cap_total)} TB"),
+        ("28.4 TB", f"{cap_used:.1f} TB"),
+        ("35.6 TB", f"{cap_free:.1f} TB"),
+        ("1,428,910", f"{objects_cnt:,}"),
+        ("Angum", brand_cap),
+        ("ANGUM", brand_up),
+        ("angum", slug),
     ]
 
+    text_exts = (".html", ".js", ".svg", ".webmanifest", ".xml", ".txt", ".json")
     svg_rx = "2" if shape in ("sharp-tech", "bevel-chamfer") else ("16" if shape == "pill-fluid" else "10")
 
     for root, _, files in os.walk(site_dir):
@@ -383,6 +424,9 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
                 txt = re.sub(r"(\bbaseBwGbps\s*(?::|\|\|)\s*)14\.8\b", rf"\g<1>{base_bw}", txt)
 
             if fn.endswith(".html"):
+                if sec in ("direct", "cdn") and fn == "index.html":
+                    txt = _inject_subdomain_section_banner(txt, clean_dom, clean_parent, f"Cloud {brand_cap}", sec)
+
                 crit_css = (
                     f'<meta name="color-scheme" content="dark">\n'
                     f'  <meta name="theme-color" content="{pal["bg_950"]}">\n'
@@ -413,9 +457,8 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
             with open(fp, "w", encoding="utf-8", newline="\n") as f:
                 f.write(txt)
 
-    # 5. Permute sections on index.html and strip template markers
     idx_path = os.path.join(site_dir, "index.html")
-    if os.path.exists(idx_path):
+    if sec == "main" and os.path.exists(idx_path):
         with open(idx_path, "r", encoding="utf-8") as f:
             html_txt = f.read()
         blocks = {}
@@ -437,19 +480,25 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
 
     return {
         "domain": clean_dom,
+        "parent_domain": clean_parent,
+        "section": sec,
         "brand": f"Cloud {brand_cap}",
         "slug": slug,
         "palette": f"{pal['name']} ({pal['a500']})",
         "shape": f"{shape} / {bg_pat} / {logo_arch}",
         "version": ver_full,
-        "layout": " -> ".join(perm),
+        "layout": " -> ".join(perm) if sec == "main" else f"section:{sec}",
         "css": rename_map["assets/css/cloud.css"],
     }
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        sys.stderr.write("Usage: decoy_personalize.py <site_dir> <domain>\n")
-        sys.exit(1)
-    info = personalize_dir(sys.argv[1], sys.argv[2])
+    import argparse
+    parser = argparse.ArgumentParser(description="Angum Cloud Gateway Decoy Personalizer")
+    parser.add_argument("site_dir")
+    parser.add_argument("domain")
+    parser.add_argument("--parent-domain", default="")
+    parser.add_argument("--section", default="main", choices=["main", "direct", "cdn"])
+    args = parser.parse_args()
+    info = personalize_dir(args.site_dir, args.domain, parent_domain=args.parent_domain, section=args.section)
     print(json.dumps(info, ensure_ascii=False))

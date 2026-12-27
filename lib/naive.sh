@@ -43,6 +43,68 @@ print("|".join(str(d.get(k, "")) for k in ("brand", "palette", "shape", "version
     return 0
 }
 
+_append_xray_nginx_servers() {
+    local mode_arg="${1:-}"
+    [ -n "${XRAY_DOMAIN:-}" ] || return 0
+
+    if [ "$mode_arg" != "preserve" ] || [ ! -f "$NGINX_DECOY_XRAY_DIR/index.html" ] || \
+       { [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ ! -f "$NGINX_DECOY_CDN_DIR/index.html" ]; }; then
+        declare -F deploy_xray_decoys >/dev/null 2>&1 && deploy_xray_decoys
+    fi
+
+    if [ -n "${XRAY_DOMAIN:-}" ] && [ -d "$NGINX_DECOY_XRAY_DIR" ]; then
+        cat << EOF >> "$NGINX_DECOY_CONF"
+
+server {
+    listen 127.0.0.1:8480;
+    server_name ${XRAY_DOMAIN};
+
+    root ${NGINX_DECOY_XRAY_DIR};
+    index index.html index.htm;
+
+    server_tokens off;
+    etag on;
+
+    location /assets/ {
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+        try_files \$uri =404;
+    }
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+    fi
+
+    if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -d "$NGINX_DECOY_CDN_DIR" ]; then
+        cat << EOF >> "$NGINX_DECOY_CONF"
+
+server {
+    listen 127.0.0.1:8480;
+    server_name ${XRAY_CDN_DOMAIN};
+
+    root ${NGINX_DECOY_CDN_DIR};
+    index index.html index.htm;
+
+    server_tokens off;
+    etag on;
+
+    location /assets/ {
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+        try_files \$uri =404;
+    }
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+    fi
+}
+
 deploy_nginx_decoy() {
     local mode_arg="${1:-}"
     load_settings 2>/dev/null || true
@@ -78,6 +140,7 @@ server {
     }
 }
 EOF
+        _append_xray_nginx_servers "$mode_arg"
         ln -sf "$NGINX_DECOY_CONF" /etc/nginx/sites-enabled/angum-decoy.conf
         systemctl enable --now nginx >> "$LOG_FILE" 2>&1 || true
         systemctl reload nginx >> "$LOG_FILE" 2>&1 || systemctl restart nginx >> "$LOG_FILE" 2>&1
@@ -261,6 +324,7 @@ server {
     }
 }
 EOF
+    _append_xray_nginx_servers "$mode_arg"
     ln -sf "$NGINX_DECOY_CONF" /etc/nginx/sites-enabled/angum-decoy.conf
     systemctl enable --now nginx >> "$LOG_FILE" 2>&1 || true
     systemctl reload nginx >> "$LOG_FILE" 2>&1 || systemctl restart nginx >> "$LOG_FILE" 2>&1
@@ -563,6 +627,14 @@ EOF
         save_settings
         echo -e " ${GREEN}Сервер NaiveProxy (TCP:443) и Nginx успешно запущены!${NC}"
         echo -e " Сайт-заглушка: ${YELLOW}https://${NAIVE_DOMAIN}${NC}"
+        if [ ! -f "$XRAY_CONF" ] && declare -F install_xray_server >/dev/null 2>&1; then
+            echo ""
+            local xr_ans
+            read -r -p " Установить Xray (VLESS + XHTTP) на отдельный субдомен поверх Caddy? (Y/n): " xr_ans
+            if [[ -z "$xr_ans" || "$xr_ans" =~ ^[yY]$ ]]; then
+                install_xray_server "chained"
+            fi
+        fi
     else
         echo -e " ${RED}Ошибка запуска angum-naive! Проверьте журнал.${NC}"
     fi
@@ -1112,11 +1184,123 @@ ${auth_lines}            hide_ip
     }
 }
 EOF
+
+    if [ -n "${XRAY_DOMAIN:-}" ] && [ -n "${XRAY_PATH:-}" ] && { [ -f "$XRAY_CONF" ] || [ "${XRAY_ENABLED:-off}" = "on" ]; }; then
+        local _x_path="${XRAY_PATH%/}"
+        [[ "$_x_path" != /* ]] && _x_path="/$_x_path"
+        local _cdn_block_in_direct=""
+        if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -n "${XRAY_CDN_PATH:-}" ]; then
+            local _c_path="${XRAY_CDN_PATH%/}"
+            [[ "$_c_path" != /* ]] && _c_path="/$_c_path"
+            local _okey_line=""
+            [ -n "${XRAY_ORIGIN_KEY:-}" ] && _okey_line="        header X-Origin-Key ${XRAY_ORIGIN_KEY}"$'
+'
+            _cdn_block_in_direct="    @xray_cdn_via_origin {
+        path ${_c_path} ${_c_path}/*
+${_okey_line}    }
+    handle @xray_cdn_via_origin {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy h2c://127.0.0.1:${XRAY_CDN_PORT:-10444} {
+            flush_interval -1
+            transport http {
+                versions h2c 2
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+"
+        fi
+
+        cat << EOF >> "$NAIVE_CADDYFILE"
+
+${XRAY_DOMAIN}:443 {
+    tls {
+        protocols tls1.2 tls1.3
+    }
+    @xray_direct {
+        path ${_x_path} ${_x_path}/*
+    }
+    handle @xray_direct {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy h2c://127.0.0.1:${XRAY_DIRECT_PORT:-10443} {
+            flush_interval -1
+            transport http {
+                versions h2c 2
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+${_cdn_block_in_direct}    handle {
+        reverse_proxy 127.0.0.1:8480 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up -Via
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Proto
+            header_up -X-Forwarded-Host
+            header_down -Via
+        }
+    }
+}
+EOF
+        if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -n "${XRAY_CDN_PATH:-}" ]; then
+            local _c_path="${XRAY_CDN_PATH%/}"
+            [[ "$_c_path" != /* ]] && _c_path="/$_c_path"
+            local _okey_line=""
+            [ -n "${XRAY_ORIGIN_KEY:-}" ] && _okey_line="        header X-Origin-Key ${XRAY_ORIGIN_KEY}"$'
+'
+            cat << EOF >> "$NAIVE_CADDYFILE"
+
+${XRAY_CDN_DOMAIN}:443 {
+    tls {
+        protocols tls1.2 tls1.3
+    }
+    @xray_cdn {
+        path ${_c_path} ${_c_path}/*
+${_okey_line}    }
+    handle @xray_cdn {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy h2c://127.0.0.1:${XRAY_CDN_PORT:-10444} {
+            flush_interval -1
+            transport http {
+                versions h2c 2
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8480 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up -Via
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Proto
+            header_up -X-Forwarded-Host
+            header_down -Via
+        }
+    }
+}
+EOF
+        fi
+        chmod 600 "$NAIVE_CADDYFILE"
+    fi
 }
 
 _core_uninstall_naive() {
     [ -f "$NAIVE_CADDYFILE" ] || return 1
     load_settings 2>/dev/null || true
+    if [ -f "$XRAY_CONF" ] && declare -F _core_uninstall_xray >/dev/null 2>&1; then
+        _core_uninstall_xray >/dev/null 2>&1 || true
+    fi
     systemctl disable --now angum-naive.service >/dev/null 2>&1 || true
     rm -f "$NAIVE_SVC" /run/angum-naive-stats.json /run/angum-naive.sock
     rm -rf "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$NGINX_DECOY_DIR" "$SUBS_DIR"

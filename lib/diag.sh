@@ -227,6 +227,7 @@ run_server_autofix() {
         fi
         systemctl enable --now angum-naive.service 2>/dev/null || true
         systemctl restart angum-naive.service 2>/dev/null || true
+        if [ -f "$XRAY_CONF" ]; then rebuild_xray_config >/dev/null 2>&1 || true; systemctl enable --now angum-xray.service 2>/dev/null || true; systemctl restart angum-xray.service 2>/dev/null || true; fi
     fi
 
     if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
@@ -594,6 +595,15 @@ run_server_diagnostics() {
         fi
     fi
 	
+    if [ -f "$XRAY_CONF" ]; then
+        if systemctl is-active --quiet angum-xray.service 2>/dev/null && ss -tln 2>/dev/null | grep -qE "127\.0\.0\.1:${XRAY_DIRECT_PORT:-10443}([[:space:]]|$)"; then
+            echo -e " ${GREEN}[OK]${NC} Xray (XHTTP): работает (${XRAY_DOMAIN:-?} -> :${XRAY_DIRECT_PORT:-10443}${XRAY_CDN_DOMAIN:+, CDN: $XRAY_CDN_DOMAIN})"
+        else
+            echo -e " ${RED}[FAIL]${NC} Xray (XHTTP): служба angum-xray.service не активна или не слушает :${XRAY_DIRECT_PORT:-10443}!"
+            ISSUES=$((ISSUES + 1))
+        fi
+    fi
+
     if [ -f "$OPENFLUX_CONF" ]; then
         if [ "${OPENFLUX_ENABLED:-off}" != "on" ]; then
             echo -e " ${YELLOW}[INFO]${NC} Протокол OpenFlux остановлен вручную"
@@ -952,6 +962,7 @@ run_server_diagnostics() {
                 fi
                 systemctl enable --now angum-naive.service 2>/dev/null || true
                 systemctl restart angum-naive.service 2>/dev/null || true
+        if [ -f "$XRAY_CONF" ]; then rebuild_xray_config >/dev/null 2>&1 || true; systemctl enable --now angum-xray.service 2>/dev/null || true; systemctl restart angum-xray.service 2>/dev/null || true; fi
             fi
 
             if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then

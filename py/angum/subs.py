@@ -108,6 +108,58 @@ def parse_awg_conf(conf_text: str) -> dict:
     }
 
 
+def make_xray_vless_uri(
+    client_name: str,
+    xray_uuid: str,
+    domain: str,
+    port: int,
+    path: str,
+    mode: str = "packet-up",
+    xmux_on: bool = True,
+    kind: str = "direct",
+    node_label: str = "",
+) -> str:
+    """Build bulletproof VLESS + XHTTP URI (Direct or CDN) with packet-up & xmux extra."""
+    if not (xray_uuid and domain and path):
+        return ""
+    p = path if path.startswith("/") else "/" + path
+    use_mode = "packet-up" if kind == "cdn" else (mode if mode in ("packet-up", "auto", "stream-up", "stream-one") else "packet-up")
+    alpn = "h2,http/1.1" if kind == "cdn" else "h2"
+
+    extra = {
+        "xPaddingBytes": "100-1000",
+        "scMaxEachPostBytes": 1000000,
+        "scMinPostsIntervalMs": 30,
+        "scMaxBufferedPosts": 30,
+    }
+    if xmux_on:
+        extra["xmux"] = {
+            "maxConcurrency": "16-32",
+            "maxConnections": 0,
+            "cMaxReuseTimes": "64-128",
+            "hMaxRequestTimes": "600-900",
+            "hMaxReusableSecs": "1800-3000",
+        }
+
+    params = [
+        ("encryption", "none"),
+        ("security", "tls"),
+        ("sni", domain),
+        ("fp", "chrome"),
+        ("alpn", alpn),
+        ("type", "xhttp"),
+        ("host", domain),
+        ("path", p),
+        ("mode", use_mode),
+        ("extra", json.dumps(extra, separators=(",", ":"))),
+    ]
+    q = urllib.parse.urlencode(params, safe="")
+    prefix = "XHTTP-CDN" if kind == "cdn" else "XHTTP"
+    lbl = f"{prefix}-{node_label}-{client_name}" if node_label else f"{prefix}-{client_name}"
+    frag = urllib.parse.quote(lbl, safe="-_.")
+    return f"vless://{xray_uuid}@{domain}:{int(port or 443)}?{q}#{frag}"
+
+
 def make_shadowrocket_naive_uri(user: str, password: str, domain: str, port: int, label: str) -> str:
     """Shadowrocket expects http2://<base64(user:pass)>@host:port?peer=host#<label>."""
     if not (user and password and domain):
@@ -409,6 +461,13 @@ def build_subscriptions_for_local_server(
     node_label: str = "",
     client_routing_dir: str = "",
     bundled_routing_dir: str = "",
+    xray_conf: str = "",
+    xray_domain: str = "",
+    xray_cdn_domain: str = "",
+    xray_path: str = "",
+    xray_cdn_path: str = "",
+    xray_mode: str = "packet-up",
+    xray_xmux: str = "on",
 ) -> None:
     if workdir not in sys.path:
         sys.path.insert(0, workdir)
@@ -502,8 +561,8 @@ def build_subscriptions_for_local_server(
         os.chmod(c_dir, 0o750)
 
         tr = tr_db.get(c, {})
-        dl_b = int(tr.get("awg_month_dl", 0) or 0) + int(tr.get("naive_month_dl", 0) or 0) + int(tr.get("of_month_dl", 0) or 0)
-        ul_b = int(tr.get("awg_month_ul", 0) or 0) + int(tr.get("naive_month_ul", 0) or 0) + int(tr.get("of_month_ul", 0) or 0)
+        dl_b = int(tr.get("awg_month_dl", 0) or 0) + int(tr.get("naive_month_dl", 0) or 0) + int(tr.get("xray_month_dl", 0) or 0) + int(tr.get("of_month_dl", 0) or 0)
+        ul_b = int(tr.get("awg_month_ul", 0) or 0) + int(tr.get("naive_month_ul", 0) or 0) + int(tr.get("xray_month_ul", 0) or 0) + int(tr.get("of_month_ul", 0) or 0)
         limit_gb = float(m.get("limit_gb", 0) or 0)
         total_b = int(limit_gb * 1073741824) if limit_gb > 0 else 0
         exp_date = str(m.get("expire_date", "") or "").strip()
@@ -533,6 +592,18 @@ def build_subscriptions_for_local_server(
         naive_label = f"Naive-{node_label}-{c}" if node_label else f"Naive-{c}"
         naive_uri = f"naive+https://{c}:{n_pass}@{domain}:{nport}?padding=true#{urllib.parse.quote(naive_label, safe='-_')}" if n_pass else ""
         sr_naive_uri = make_shadowrocket_naive_uri(c, n_pass, domain, int(nport or 443), naive_label) if n_pass else ""
+
+        xr_active = bool(xray_conf and os.path.isfile(xray_conf) and xray_domain and xray_path)
+        xr_uuid = str(m.get("xray_uuid", "") or "").strip() if xr_active else ""
+        xmux_bool = str(xray_xmux or "on").lower() not in ("off", "0", "false", "no")
+        xray_direct_uri = make_xray_vless_uri(
+            c, xr_uuid, xray_domain, int(nport or 443), xray_path,
+            mode=xray_mode, xmux_on=xmux_bool, kind="direct", node_label=node_label,
+        ) if xr_uuid else ""
+        xray_cdn_uri = make_xray_vless_uri(
+            c, xr_uuid, xray_cdn_domain, 443, xray_cdn_path,
+            mode="packet-up", xmux_on=xmux_bool, kind="cdn", node_label=node_label,
+        ) if (xr_uuid and xray_cdn_domain and xray_cdn_path) else ""
 
         awg_conf_path = os.path.join(clients_dir, f"{c}.conf")
         awg_uri = ""
@@ -580,17 +651,19 @@ def build_subscriptions_for_local_server(
             "awg_conf_raw": raw_awg,
             "awg_parsed": awg_parsed,
             "awg_vpn_uri": awg_uri,
+            "xray_direct_uri": xray_direct_uri,
+            "xray_cdn_uri": xray_cdn_uri,
         }]
 
-        # 1. Universal Base64 sub.txt (Karing / v2rayN / NekoBox)
-        sub_lines = [u for u in (naive_uri, awg_uri) if u]
+        # 1. Universal Base64 sub.txt (Karing / v2rayN / Happ / v2rayNG / NekoBox)
+        sub_lines = [u for u in (naive_uri, xray_direct_uri, xray_cdn_uri, awg_uri) if u]
         sub_b64 = base64.b64encode(("\n".join(sub_lines) + ("\n" if sub_lines else "")).encode("utf-8")).decode("ascii")
         with open(os.path.join(c_dir, "sub.txt"), "w", encoding="utf-8") as f:
             f.write(sub_b64)
         os.chmod(os.path.join(c_dir, "sub.txt"), 0o640)
 
-        # 2. Shadowrocket Base64 shadowrocket.txt (http2:// scheme)
-        sr_lines = [u for u in (sr_naive_uri,) if u]
+        # 2. Shadowrocket Base64 shadowrocket.txt (http2:// + VLESS XHTTP)
+        sr_lines = [u for u in (sr_naive_uri, xray_direct_uri, xray_cdn_uri) if u]
         sr_b64 = base64.b64encode(("\n".join(sr_lines) + ("\n" if sr_lines else "")).encode("utf-8")).decode("ascii")
         with open(os.path.join(c_dir, "shadowrocket.txt"), "w", encoding="utf-8") as f:
             f.write(sr_b64)
@@ -680,6 +753,31 @@ def build_subscriptions_for_local_server(
               <div class="row">{''.join(awg_btns)}</div>
               {awg_box}
               {''.join(awg_qrs)}
+            </div>""")
+        if xray_direct_uri or xray_cdn_uri:
+            xr_btns = []
+            xr_boxes = []
+            xr_qrs = []
+            if xray_direct_uri:
+                xr_btns.append(f"""<button class="btn primary" data-copy="{html.escape(xray_direct_uri, quote=True)}" data-msg="VLESS XHTTP Direct copied" onclick="cpBtn(this)">Copy XHTTP Direct</button>""")
+                xr_d_qr = qr_cache.get_svg(xray_direct_uri)
+                if xr_d_qr:
+                    xr_btns.append('<button class="btn" onclick="tqr(\'qr-xray-d\')">QR (Direct)</button>')
+                    xr_qrs.append(qr_block("qr-xray-d", xr_d_qr, "VLESS XHTTP Direct (Happ / v2rayNG / Karing / Throne)"))
+                xr_boxes.append(f'<code class="box">{html.escape(xray_direct_uri)}</code>')
+            if xray_cdn_uri:
+                xr_btns.append(f"""<button class="btn" data-copy="{html.escape(xray_cdn_uri, quote=True)}" data-msg="VLESS XHTTP CDN copied" onclick="cpBtn(this)">Copy XHTTP CDN</button>""")
+                xr_c_qr = qr_cache.get_svg(xray_cdn_uri)
+                if xr_c_qr:
+                    xr_btns.append('<button class="btn" onclick="tqr(\'qr-xray-c\')">QR (CDN)</button>')
+                    xr_qrs.append(qr_block("qr-xray-c", xr_c_qr, "VLESS XHTTP via CDN"))
+                xr_boxes.append(f'<code class="box">{html.escape(xray_cdn_uri)}</code>')
+            cards.append(f"""<div class="card">
+              <h3>Xray VLESS + XHTTP (Happ / v2rayNG / Karing / Throne)</h3>
+              <p class="muted">packet-up + xmux over TLS :443.</p>
+              <div class="row">{''.join(xr_btns)}</div>
+              {''.join(xr_boxes)}
+              {''.join(xr_qrs)}
             </div>""")
         if of_uri:
             of_qr = qr_cache.get_svg(of_uri)
@@ -857,6 +955,13 @@ def main() -> int:
     parser.add_argument("--node-label", default="")
     parser.add_argument("--client-routing-dir", default="")
     parser.add_argument("--bundled-routing-dir", default="")
+    parser.add_argument("--xray-conf", default="")
+    parser.add_argument("--xray-domain", default="")
+    parser.add_argument("--xray-cdn-domain", default="")
+    parser.add_argument("--xray-path", default="")
+    parser.add_argument("--xray-cdn-path", default="")
+    parser.add_argument("--xray-mode", default="packet-up")
+    parser.add_argument("--xray-xmux", default="on")
     args = parser.parse_args()
 
     build_subscriptions_for_local_server(
@@ -875,6 +980,13 @@ def main() -> int:
         node_label=args.node_label,
         client_routing_dir=args.client_routing_dir,
         bundled_routing_dir=args.bundled_routing_dir,
+        xray_conf=args.xray_conf,
+        xray_domain=args.xray_domain,
+        xray_cdn_domain=args.xray_cdn_domain,
+        xray_path=args.xray_path,
+        xray_cdn_path=args.xray_cdn_path,
+        xray_mode=args.xray_mode,
+        xray_xmux=args.xray_xmux,
     )
     return 0
 

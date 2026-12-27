@@ -23,7 +23,13 @@ setup_angum_env() {
     OPENFLUX_CONF="$OPENFLUX_DIR/server.conf"
     OPENFLUX_CLIENTS_DIR="$OPENFLUX_DIR/clients"
     NGINX_DECOY_DIR="$BATS_TEST_TMPDIR/decoy_www"
+    NGINX_DECOY_XRAY_DIR="$BATS_TEST_TMPDIR/decoy_xray_www"
+    NGINX_DECOY_CDN_DIR="$BATS_TEST_TMPDIR/decoy_cdn_www"
     NGINX_DECOY_CONF="$BATS_TEST_TMPDIR/angum-decoy.conf"
+    XRAY_DIR="$WORKDIR/xray"
+    XRAY_BIN="$XRAY_DIR/xray"
+    XRAY_CONF="$XRAY_DIR/config.json"
+    XRAY_SVC="$BATS_TEST_TMPDIR/angum-xray.service"
     DECOY_TEMPLATE_BAK="$WORKDIR/decoy_template.tar.gz"
     CLIENT_META="$WORKDIR/client_meta.json"
     VERSIONS_CONF="$WORKDIR/versions.conf"
@@ -58,6 +64,6 @@ setup_angum_env() {
     SHORTCUT_BIN="$BATS_TEST_TMPDIR/bin_angum"
 
     mkdir -p "$SESSION_TMP" "$WORKDIR" "$CONF_DIR" "$CLIENTS_DIR" "$BACKUP_DIR" \
-             "$NAIVE_DIR" "$OPENFLUX_CLIENTS_DIR" "$NGINX_DECOY_DIR" "$SUBS_DIR" \
+             "$NAIVE_DIR" "$OPENFLUX_CLIENTS_DIR" "$NGINX_DECOY_DIR" "$NGINX_DECOY_XRAY_DIR" "$NGINX_DECOY_CDN_DIR" "$XRAY_DIR" "$SUBS_DIR" \
              "$EXTWG_DIR" "$SB_RULESETS_DIR"
 }

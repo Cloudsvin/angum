@@ -18,6 +18,7 @@ external_resources_menu() {
         ( get_remote_git_sha "https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries.git" > "$tmp_upd/psi" ) &
         ( get_remote_github_tag "SagerNet/sing-box" > "$tmp_upd/sb" ) &
         ( get_remote_github_tag "vernette/warpscout" > "$tmp_upd/warpscout" ) &
+    ( get_remote_github_tag "XTLS/Xray-core" > "$tmp_upd/xray" ) &
         (
             of_r=$(get_remote_github_tag "p1neappleXpress/OpenFlux")
             [ -z "$of_r" ] && of_r=$(get_remote_git_sha "https://github.com/p1neappleXpress/OpenFlux.git")
@@ -87,7 +88,23 @@ external_resources_menu() {
             st_naive="${YELLOW}[Доступно обновление]${NC}"
         fi
 
-        # 4. OpenFlux (p1neappleXpress/OpenFlux)
+        # 3b. Xray-core (XTLS/Xray-core)
+    local loc_xray="не установлен" rem_xray st_xray=""
+    if [ -x "$XRAY_BIN" ]; then
+        loc_xray=$(get_resource_version "XRAY_VER" "")
+        [ -z "$loc_xray" ] && loc_xray="установлен"
+    fi
+    rem_xray=$(< "$tmp_upd/xray")
+    [ -z "$rem_xray" ] && rem_xray="недоступен"
+    if [ -x "$XRAY_BIN" ] || [ -f "$XRAY_CONF" ]; then
+        if [ "$rem_xray" != "недоступен" ] && [ "$loc_xray" != "$rem_xray" ]; then
+            st_xray="${YELLOW}[ДОСТУПНО ОБНОВЛЕНИЕ]${NC}"
+        elif [ "$rem_xray" != "недоступен" ]; then
+            st_xray="${GREEN}[Актуально]${NC}"
+        fi
+    fi
+
+    # 4. OpenFlux (p1neappleXpress/OpenFlux)
         local loc_of rem_of st_of
         if [ -x "$OPENFLUX_BIN" ]; then
             loc_of=$(get_resource_version "OPENFLUX_VER" "")
@@ -217,7 +234,8 @@ external_resources_menu() {
         echo -e " ${CYAN}AWG 3.1 Kernel Module${NC} $st_kmod\n Установлено [${YELLOW}${loc_kmod}${NC}]\n PPA         [${GREEN}${rem_kmod}${NC}]\n"
         echo -e " ${CYAN}AWG 3.1 Tools (awg)${NC} $st_tools\n Установлено [${YELLOW}${loc_tools}${NC}]\n PPA         [${GREEN}${rem_tools}${NC}]\n"
         echo -e " ${CYAN}NaiveProxy (Caddy)${NC} $st_naive\n Установлено [${YELLOW}${loc_naive}${NC}]\n GitHub      [${GREEN}${rem_naive}${NC}]\n"
-        echo -e " ${CYAN}OpenFlux (Белые списки)${NC} $st_of\n Установлено [${YELLOW}${loc_of}${NC}]\n GitHub      [${GREEN}${rem_of}${NC}]\n"
+        echo -e " ${CYAN}Xray-core (VLESS XHTTP)${NC} $st_xray\n Установлено [${YELLOW}${loc_xray}${NC}]\n GitHub      [${GREEN}${rem_xray}${NC}]\n"
+    echo -e " ${CYAN}OpenFlux (Белые списки)${NC} $st_of\n Установлено [${YELLOW}${loc_of}${NC}]\n GitHub      [${GREEN}${rem_of}${NC}]\n"
         echo -e " ${CYAN}Opera Proxy (Alexey71)${NC} $st_opera\n Установлено [${YELLOW}${loc_opera}${NC}]\n GitHub      [${GREEN}${rem_opera}${NC}]\n"
         echo -e " ${CYAN}Psiphon Core + Config${NC} $st_psi\n Установлено [${YELLOW}${loc_psi}${NC}]\n GitHub      [${GREEN}${rem_psi}${NC}]\n"
         echo -e " ${CYAN}Sing-box (SagerNet)${NC} $st_sb\n Установлено [${YELLOW}${loc_sb}${NC}]\n GitHub      [${GREEN}${rem_sb}${NC}]\n"
@@ -236,6 +254,7 @@ external_resources_menu() {
         echo " 9. Установить / Переустановить Ookla Speedtest CLI"
         echo " 10. Обновить системные пакеты Ubuntu и ядра"
         echo " 11. Скачать / Обновить OpenFlux"
+        echo " 12. Скачать / Обновить Xray-core (XHTTP)"
         [ -n "$prev_angum_rel" ] && echo " R. Откатить Angum на предыдущую версию (${prev_angum_rel})"
         echo " 0. Назад"
         echo -e "${CYAN}=========================================================${NC}"
@@ -268,6 +287,15 @@ external_resources_menu() {
                         fi
                     else
                         echo -e " ${GREEN}[OK]${NC} NaiveProxy (angum-naive) актуален."
+                    fi
+                fi
+                if [ -x "$XRAY_BIN" ] || [ -f "$XRAY_CONF" ]; then
+                    if [ "$rem_xray" != "недоступен" ] && { [ "$loc_xray" != "$rem_xray" ] || [ ! -x "$XRAY_BIN" ]; }; then
+                        if ensure_xray_bin "1" && [ -f "$XRAY_CONF" ]; then
+                            systemctl restart angum-xray.service 2>/dev/null || true
+                        fi
+                    else
+                        echo -e " ${GREEN}[OK]${NC} Xray-core актуален."
                     fi
                 fi
                 if [ -x "$OPENFLUX_BIN" ] || [ -f "$OPENFLUX_CONF" ]; then

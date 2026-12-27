@@ -70,6 +70,6 @@ if ! grep -q 'AMNEZIA_PPA_FPR="75C9DD72C799870E310542E24166F2C257290828"' "$ROOT
 fi
 
 echo "[6/6] Testing modular source load (ANGUM_TESTING=1)..."
-bash -c 'ANGUM_TESTING=1 source "$1" && declare -F validate_obfuscation_params _verify_amnezia_ppa_key_fpr _ensure_ufw_ssh_ports_allowed _vps_setup_ipopts_guard self_update_angum rollback_angum deploy_nginx_decoy angum_api_dispatch _angum_emit_event telegram_bot_menu install_telegram_bot ensure_client_routing_rules _awg_detect_cps_preset_name >/dev/null' _ "$ROOT_DIR/angum.sh"
+bash -c 'ANGUM_TESTING=1 source "$1" && declare -F validate_obfuscation_params _verify_amnezia_ppa_key_fpr _ensure_ufw_ssh_ports_allowed _vps_setup_ipopts_guard self_update_angum rollback_angum deploy_nginx_decoy angum_api_dispatch _angum_emit_event telegram_bot_menu install_telegram_bot ensure_client_routing_rules _awg_detect_cps_preset_name install_xray_server xray_server_menu rebuild_xray_config deploy_xray_decoys >/dev/null' _ "$ROOT_DIR/angum.sh"
 
 echo "[PASS] All preflight checks passed (VERSION=v$(tr -d ' \t\r\n' < "$ROOT_DIR/VERSION"))"

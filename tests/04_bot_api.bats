@@ -218,3 +218,77 @@ assert reg2.remove("local") is False
 assert reg2.remove("de1") is True
 PY_TEST_TR
 }
+
+@test "Xray (VLESS + XHTTP) full API lifecycle: install, Caddyfile h2c, CDN + X-Origin-Key, client-sync --xray-uuid, and uninstall" {
+    touch "$NAIVE_CADDYFILE"
+    printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"
+    chmod 755 "$XRAY_BIN"
+    systemctl() { return 0; }
+    reload_or_restart_naive() { return 0; }
+    deploy_nginx_decoy() {
+        : > "$NGINX_DECOY_CONF"
+        _append_xray_nginx_servers "${1:-}"
+        return 0
+    }
+    setup_traffic_accounting() { return 0; }
+    rebuild_client_subscriptions() { return 0; }
+
+    # Reject same domain as NAIVE_DOMAIN
+    run angum_api_dispatch xray-install "bot.example.org" "1"
+    [ "$status" -ne 0 ]
+
+    # Install Xray on subdomain (skip live DNS check via force_dns=1)
+    run angum_api_dispatch xray-install "api.example.org" "1"
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["installed"] and d["domain"]=="api.example.org" and d["mode"]=="packet-up" and d["xmux"] is True' "$output"
+
+    # Verify Xray config (outbound -> Sing-box 127.0.0.1:10881, Direct inbound 10443, Stats/Handler API)
+    python3 - "$XRAY_CONF" << 'PY_XCFG'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "StatsService" in cfg["api"]["services"] and "HandlerService" in cfg["api"]["services"]
+sb_out = next(o for o in cfg["outbounds"] if o["tag"] == "singbox-out")
+assert sb_out["protocol"] == "socks" and sb_out["settings"]["servers"][0]["port"] == 10881
+d_in = next(i for i in cfg["inbounds"] if i["tag"] == "vless-xhttp-direct")
+assert d_in["port"] == 10443 and d_in["streamSettings"]["network"] == "xhttp"
+assert any(c["email"] == "bob" for c in d_in["settings"]["clients"])
+PY_XCFG
+
+    # Verify Caddyfile has h2c & flush_interval -1 and Nginx decoy has separate server_name
+    grep -q "api.example.org:443" "$NAIVE_CADDYFILE"
+    grep -q "h2c://127.0.0.1:10443" "$NAIVE_CADDYFILE"
+    grep -q "flush_interval -1" "$NAIVE_CADDYFILE"
+    grep -q "server_name api.example.org;" "$NGINX_DECOY_CONF"
+    [ -f "$NGINX_DECOY_XRAY_DIR/index.html" ]
+
+    # Add CDN subdomain & X-Origin-Key
+    run angum_api_dispatch xray-cdn "cdn.example.org"
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["cdn_domain"]=="cdn.example.org" and d["cdn_path"].startswith("/api/v2/edge-")' "$output"
+
+    run angum_api_dispatch xray-origin-key "SecretKey123456"
+    [ "$status" -eq 0 ]
+    grep -q "header X-Origin-Key SecretKey123456" "$NAIVE_CADDYFILE"
+    grep -q "h2c://127.0.0.1:10444" "$NAIVE_CADDYFILE"
+    grep -q "server_name cdn.example.org;" "$NGINX_DECOY_CONF"
+
+    # Multi-node client-sync --xray-uuid + node-info protocols.xray
+    sync_wg_config() { return 0; }
+    rebuild_naive_caddyfile() { return 0; }
+    _provision_awg_for_client() { return 0; }
+    local fixed_uuid="11111111-2222-4333-8444-555555555555"
+    run angum_api_dispatch client-sync "bob" --xray-uuid "$fixed_uuid" --no-rebuild-subs
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); c=d["client"]; assert d["ok"] and c["xray_uuid"]==sys.argv[2] and c["xray_direct_uri"].startswith("vless://"+sys.argv[2]+"@api.example.org:443?") and c["xray_cdn_uri"].startswith("vless://"+sys.argv[2]+"@cdn.example.org:443?")' "$output" "$fixed_uuid"
+
+    run angum_api_dispatch node-info
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); x=d["protocols"]["xray"]; assert d["ok"] and x["installed"] and x["domain"]=="api.example.org" and x["cdn_domain"]=="cdn.example.org" and x["mode"]=="packet-up"' "$output"
+
+    # Uninstall Xray cleanly (NaiveProxy remains)
+    run angum_api_dispatch xray-uninstall
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["installed"] is False' "$output"
+    [ ! -f "$XRAY_CONF" ]
+    [ -f "$NAIVE_CADDYFILE" ]
+}

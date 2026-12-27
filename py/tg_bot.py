@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.8)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.0)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -710,6 +710,8 @@ class AngumBot:
     def main_menu_kb(self, uid: int, status_data: dict = None) -> dict:
         if self.is_owner(uid):
             protos = (status_data or {}).get("protocols", {})
+            has_nv = bool((protos.get("naive") or {}).get("installed"))
+            has_xr = bool((protos.get("xray") or {}).get("installed"))
             has_of = bool((protos.get("openflux") or {}).get("installed"))
             rows = [
                 [{"text": "👥 Клиенты", "callback_data": "cl:0"},
@@ -717,6 +719,9 @@ class AngumBot:
                 [{"text": "⚙️ Настройки AmneziaWG 3.1", "callback_data": "awg:menu"}],
                 [{"text": "🌐 Настройки NaiveProxy и заглушки", "callback_data": "nv:menu"}],
             ]
+            if has_xr or has_nv or not protos:
+                xr_lbl = "🛰 Настройки Xray (XHTTP)" if has_xr else "🛰 Xray (XHTTP) — установить"
+                rows.append([{"text": xr_lbl, "callback_data": "xr:menu"}])
             if has_of:
                 rows.append([{"text": "⚡ Настройки OpenFlux", "callback_data": "of:menu"}])
             rows.extend([
@@ -746,10 +751,11 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.8.8"))
+        ver = html.escape(str(d.get("version") or "v4.9.0"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
+        xr = p.get("xray", {})
         of = p.get("openflux", {})
         tr = d.get("traffic_month", {})
 
@@ -780,6 +786,11 @@ class AngumBot:
             f"<b>AWG:</b> {awg_s}",
             f"<b>Naive:</b> {nv_s}",
         ]
+        if xr.get("installed"):
+            xr_s = "🟢 Работает" if xr.get("active") else "🔴 Остановлен"
+            if xr.get("cdn_domain"):
+                xr_s += " (+CDN)"
+            lines.append(f"<b>Xray XHTTP:</b> {xr_s}")
         if of.get("installed"):
             of_run = int(of.get("running_channels", 0) or 0)
             of_tot = int(of.get("clients_total", 0) or 0)
@@ -843,6 +854,8 @@ class AngumBot:
                 sub_parts.append(f"AWG: {fmt_bytes(tr['awg_bytes'])}")
             if tr.get("naive_bytes", 0):
                 sub_parts.append(f"Naive: {fmt_bytes(tr['naive_bytes'])}")
+            if tr.get("xray_bytes", 0):
+                sub_parts.append(f"Xray: {fmt_bytes(tr['xray_bytes'])}")
             if tr.get("openflux_bytes", 0):
                 sub_parts.append(f"OF: {fmt_bytes(tr['openflux_bytes'])}")
             if sub_parts:
@@ -927,7 +940,7 @@ class AngumBot:
         c = res["client"]
         tr = c.get("traffic", {})
         pr = c.get("protocols", {})
-        protos = [lbl for k, lbl in (("awg", "AWG 3.1"), ("naive", "NaiveProxy"), ("openflux", "OpenFlux")) if pr.get(k)]
+        protos = [lbl for k, lbl in (("awg", "AWG 3.1"), ("naive", "NaiveProxy"), ("xray", "Xray XHTTP"), ("openflux", "OpenFlux")) if pr.get(k)]
 
         st_str = "⏸ На паузе" if c.get("paused") else "🟢 Активен"
         if c.get("paused") and c.get("auto_paused_reason"):
@@ -1000,6 +1013,10 @@ class AngumBot:
             lines.append(f"<b>Веб-карточка:</b>\n<code>{html.escape(c['portal_url'])}</code>\n")
         if c.get("naive_uri"):
             lines.append(f"<b>NaiveProxy:</b>\n<code>{html.escape(c['naive_uri'])}</code>\n")
+        if c.get("xray_direct_uri"):
+            lines.append(f"<b>Xray VLESS XHTTP (Direct):</b>\n<code>{html.escape(c['xray_direct_uri'])}</code>\n")
+        if c.get("xray_cdn_uri"):
+            lines.append(f"<b>Xray VLESS XHTTP (CDN):</b>\n<code>{html.escape(c['xray_cdn_uri'])}</code>\n")
         if c.get("awg_vpn_uri"):
             lines.append(f"<b>AmneziaVPN (vpn://):</b>\n<code>{html.escape(c['awg_vpn_uri'])}</code>\n")
         if c.get("openflux_uri"):
@@ -1146,6 +1163,78 @@ class AngumBot:
         return txt, kb
 
     # ---------- Owner: OpenFlux Settings (TUI Mirror) ----------
+
+    # ---------- Owner: Xray (VLESS + XHTTP) Settings ----------
+
+    def render_xray_menu(self, data: dict = None):
+        d = data or self.angum.api("xray-info")
+        if not d.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]
+            }
+        if not d.get("installed"):
+            if not d.get("caddy_ready"):
+                return (
+                    "🛰 <b>Настройки Xray (VLESS + XHTTP)</b>\n\n"
+                    "Статус: ⚪ <b>Не установлен</b>\n"
+                    "⚠️ Для работы Xray поверх порта 443 требуется установленный NaiveProxy (Caddy).",
+                    {"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]},
+                )
+            nv_dom = html.escape(str(d.get("naive_domain") or ""))
+            return (
+                "🛰 <b>Настройки Xray (VLESS + XHTTP)</b>\n\n"
+                "Статус: ⚪ <b>Не установлен</b>\n"
+                f"Caddy (:443): 🟢 Готов (<code>{nv_dom}</code>)\n"
+                "Транспорт: <code>VLESS + XHTTP (packet-up + xmux)</code>\n"
+                "Выход: <code>Sing-box (127.0.0.1:10881)</code>\n\n"
+                "Нажмите кнопку ниже и укажите субдомен с A-записью на этот VPS — Xray установится автоматически, а все существующие клиенты получат ссылки в подписках.",
+                {
+                    "inline_keyboard": [
+                        [{"text": "⚡ Установить Xray (XHTTP)", "callback_data": "xr:inst"}],
+                        [{"text": "🏠 Меню", "callback_data": "m:home"}],
+                    ]
+                },
+            )
+
+        st = "🟢 РАБОТАЕТ" if d.get("active") else "🔴 ОСТАНОВЛЕН"
+        ver = html.escape(str(d.get("version") or "—"))
+        dom = html.escape(str(d.get("domain") or "—"))
+        path = html.escape(str(d.get("path") or "—"))
+        cdn_d = str(d.get("cdn_domain") or "")
+        cdn_p = str(d.get("cdn_path") or "")
+        cdn_line = f"<code>{html.escape(cdn_d)}</code> (<code>{html.escape(cdn_p)}</code>)" if cdn_d else "<i>не задан</i>"
+        okey = str(d.get("origin_key") or "")
+        okey_line = f"🟢 <code>{html.escape(okey)}</code>" if okey else "⚪ отключён"
+        mode = html.escape(str(d.get("mode") or "packet-up"))
+        xmux = "🟢 ВКЛ" if d.get("xmux", True) else "🟡 ВЫКЛ"
+
+        lines = [
+            f"🛰 <b>Настройки Xray (VLESS + XHTTP)</b> (<code>{ver}</code>)\n",
+            f"Статус: <b>{st}</b>",
+            f"Субдомен Direct: <code>{dom}</code> (<code>{path}</code>)",
+            f"Субдомен CDN: {cdn_line}",
+            f"Защита X-Origin-Key: {okey_line}",
+            f"Режим Direct: <b>{mode}</b> · xmux: <b>{xmux}</b>",
+            f"Клиенты: <b>{d.get('clients_total', 0)}</b> (онлайн: {d.get('clients_online', 0)}, пауза: {d.get('clients_paused', 0)})",
+        ]
+        next_mode = "auto" if mode == "packet-up" else "packet-up"
+        kb = [
+            [{"text": "✏️ Субдомен Direct", "callback_data": "xr:dom"},
+             {"text": "☁️ CDN-субдомен", "callback_data": "xr:cdn"}],
+            [{"text": "🔑 X-Origin-Key (ген.)", "callback_data": "xr:ok:gen"},
+             {"text": "🔓 Убрать Key", "callback_data": "xr:ok:off"}],
+            [{"text": f"🔀 Режим: {mode} → {next_mode}", "callback_data": f"xr:mode:{next_mode}"},
+             {"text": "🧩 xmux Вкл/Выкл", "callback_data": "xr:xmux"}],
+            [{"text": "📋 Памятка CDN", "callback_data": "xr:guide"},
+             {"text": "🔄 Ротация путей", "callback_data": "xr:rot"}],
+            [{"text": "🎭 Пересобрать заглушки", "callback_data": "xr:dec"},
+             {"text": "🔁 Перезапуск Xray", "callback_data": "xr:rst"}],
+            [{"text": "⬆️ Обновить Xray-core", "callback_data": "xr:upd"},
+             {"text": "🗑 Удалить Xray", "callback_data": "xr:delq"}],
+            [{"text": "🔄 Обновить", "callback_data": "xr:menu"},
+             {"text": "🏠 Меню", "callback_data": "m:home"}],
+        ]
+        return "\n".join(lines), {"inline_keyboard": kb}
 
     def render_openflux_menu(self, data: dict = None):
         d = data or self.angum.api("openflux-info")
@@ -1546,6 +1635,7 @@ class AngumBot:
             fmt_c("angum", "Angum"),
             fmt_c("awg_tools", "AWG 3.1"),
             fmt_c("naive", "NaiveProxy"),
+            fmt_c("xray", "Xray-core"),
             fmt_c("openflux", "OpenFlux"),
             fmt_c("singbox", "Sing-box"),
             fmt_c("opera", "Opera Proxy"),
@@ -1559,6 +1649,7 @@ class AngumBot:
              {"text": "AWG 3.1", "callback_data": "upd:run:awg"},
              {"text": "Sing-box", "callback_data": "upd:run:singbox"}],
             [{"text": "NaiveProxy", "callback_data": "upd:run:naive"},
+             {"text": "Xray-core", "callback_data": "upd:run:xray"},
              {"text": "OpenFlux", "callback_data": "upd:run:openflux"},
              {"text": "Ubuntu APT", "callback_data": "upd:run:apt"}],
             [{"text": "Opera", "callback_data": "upd:run:opera"},
@@ -1892,6 +1983,40 @@ class AngumBot:
             self.tg.send_message(uid, txt, reply_markup=kb)
             return
 
+        if step == "xr_install":
+            dom = text.strip()
+            self.tg.send_message(uid, f"⏳ <i>Установка Xray (XHTTP) на <code>{html.escape(dom)}</code> (проверка DNS, загрузка Xray-core, настройка Caddy и заглушки)...</i>")
+            res = self.angum.api("xray-install", dom, "0", timeout=180)
+            if not res.get("ok"):
+                self.tg.send_message(uid, f"❌ Ошибка установки Xray: <code>{html.escape(str(res.get('error', '')))}</code>",
+                                     reply_markup={"inline_keyboard": [[{"text": "⬅️ К Xray", "callback_data": "xr:menu"}]]})
+                return
+            txt, kb = self.render_xray_menu(res)
+            self.tg.send_message(uid, f"✅ Xray (VLESS + XHTTP) установлен!\n\n{txt}", reply_markup=kb)
+            return
+
+        if step == "xr_domain":
+            dom = text.strip()
+            res = self.angum.api("xray-domain", dom, "0", timeout=120)
+            if not res.get("ok"):
+                self.tg.send_message(uid, f"❌ Ошибка смены субдомена: <code>{html.escape(str(res.get('error', '')))}</code>",
+                                     reply_markup={"inline_keyboard": [[{"text": "⬅️ К Xray", "callback_data": "xr:menu"}]]})
+                return
+            txt, kb = self.render_xray_menu(res)
+            self.tg.send_message(uid, f"✅ Субдомен Direct обновлён!\n\n{txt}", reply_markup=kb)
+            return
+
+        if step == "xr_cdn":
+            dom = text.strip()
+            res = self.angum.api("xray-cdn", dom, timeout=120)
+            if not res.get("ok"):
+                self.tg.send_message(uid, f"❌ Ошибка настройки CDN-субдомена: <code>{html.escape(str(res.get('error', '')))}</code>",
+                                     reply_markup={"inline_keyboard": [[{"text": "⬅️ К Xray", "callback_data": "xr:menu"}]]})
+                return
+            txt, kb = self.render_xray_menu(res)
+            self.tg.send_message(uid, f"✅ Настройка CDN-субдомена применена!\n\n{txt}", reply_markup=kb)
+            return
+
         if step == "nv_domain":
             res = self.angum.api("naive-domain", text.strip(), timeout=120)
             if not res.get("ok"):
@@ -2187,7 +2312,7 @@ class AngumBot:
             return
 
         is_own = self.is_owner(uid)
-        owner_only_prefixes = ("awg:", "nv:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:")
+        owner_only_prefixes = ("awg:", "nv:", "xr:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:")
         if data in ("m:diag", "m:diagfix", "cl:delallq", "cl:delall") or data.startswith(owner_only_prefixes):
             if not is_own:
                 self.tg.answer_callback(cb_id, "⛔ Доступно только Владельцу (Owner)", show_alert=True)
@@ -2341,6 +2466,8 @@ class AngumBot:
                          {"text": "📄 AWG .conf", "callback_data": f"c:qr:{c_name}:awg_conf"}],
                         [{"text": "🟣 AmneziaVPN (vpn://)", "callback_data": f"c:qr:{c_name}:awg_vpn"},
                          {"text": "🌐 NaiveProxy", "callback_data": f"c:qr:{c_name}:naive"}],
+                        [{"text": "🛰 Xray XHTTP", "callback_data": f"c:qr:{c_name}:xray"},
+                         {"text": "☁️ Xray CDN", "callback_data": f"c:qr:{c_name}:xray_cdn"}],
                         [{"text": "⚡ OpenFlux", "callback_data": f"c:qr:{c_name}:openflux"},
                          {"text": "⬅️ Назад", "callback_data": f"c:v:{c_name}"}],
                     ]
@@ -2667,6 +2794,102 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, f"✅ NaiveProxy удалён.\n\n{txt}", reply_markup=kb)
 
         # ---------- Owner: OpenFlux Server ----------
+        elif data.startswith("xr:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else "menu"
+            if act == "menu":
+                txt, kb = self.render_xray_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "inst":
+                self.states[uid] = {"step": "xr_install", "data": {}}
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    "⚡ <b>Установка Xray (VLESS + XHTTP)</b>\n\n"
+                    "Отправьте субдомен для прямого подключения (например, <code>api.example.com</code>).\n"
+                    "A-запись домена должна указывать на IP этого VPS.\n"
+                    "<i>CDN-субдомен можно добавить позже.</i>\n/cancel — отмена.",
+                    reply_markup={"inline_keyboard": [[{"text": "✖️ Отмена", "callback_data": "xr:menu"}]]},
+                )
+            elif act == "dom":
+                self.states[uid] = {"step": "xr_domain", "data": {}}
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    "✏️ Отправьте новый субдомен Direct для Xray (A-запись → IP VPS).\n/cancel — отмена.",
+                    reply_markup={"inline_keyboard": [[{"text": "✖️ Отмена", "callback_data": "xr:menu"}]]},
+                )
+            elif act == "cdn":
+                self.states[uid] = {"step": "xr_cdn", "data": {}}
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    "☁️ Отправьте CDN-субдомен (CNAME → Yandex / Selectel CDN), либо отправьте <code>off</code> для отключения.\n/cancel — отмена.",
+                    reply_markup={"inline_keyboard": [[{"text": "✖️ Отмена", "callback_data": "xr:menu"}]]},
+                )
+            elif act == "ok" and len(parts) > 2:
+                res = self.angum.api("xray-origin-key", parts[2])
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "mode" and len(parts) > 2:
+                res = self.angum.api("xray-mode", parts[2])
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "xmux":
+                res = self.angum.api("xray-xmux", "toggle")
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "rot":
+                res = self.angum.api("xray-rotate-paths")
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"🔄 Пути XHTTP обновлены!\n\n{txt}", reply_markup=kb)
+            elif act == "dec":
+                self.tg.edit_message(chat_id, msg_id, "⏳ <i>Перегенерация заглушек субдоменов XHTTP...</i>")
+                res = self.angum.api("xray-decoys-rebuild")
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ Заглушки субдоменов обновлены!\n\n{txt}", reply_markup=kb)
+            elif act == "guide":
+                d = self.angum.api("xray-info")
+                dom = html.escape(str(d.get("domain") or "<XRAY_DOMAIN>"))
+                cd = html.escape(str(d.get("cdn_domain") or "<укажите CDN-субдомен>"))
+                cp = html.escape(str(d.get("cdn_path") or "/api/v2/edge-*"))
+                ok_k = str(d.get("origin_key") or "")
+                ok_ln = f"7. Заголовок к источнику: <code>X-Origin-Key: {html.escape(ok_k)}</code>" if ok_k else "7. Рекомендуется включить <b>X-Origin-Key</b> для защиты от прямого скана."
+                guide = (
+                    "📋 <b>Памятка настройки Yandex / Selectel CDN</b>\n\n"
+                    f"1. Источник (Origin): <code>https://{dom}:443</code>\n"
+                    f"2. CDN-домен (CNAME): <code>{cd}</code>\n"
+                    f"3. Host к источнику: <code>{cd if d.get('cdn_domain') else dom}</code>\n"
+                    f"4. Путь правила (Path): <code>{cp}/*</code>\n"
+                    "5. Кэширование на пути: <b>ОТКЛЮЧИТЬ</b> (TTL=0, no-store)\n"
+                    "6. Сжатие gzip/brotli: <b>ОТКЛЮЧИТЬ</b> на пути туннеля\n"
+                    f"{ok_ln}"
+                )
+                self.tg.edit_message(chat_id, msg_id, guide, reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад к Xray", "callback_data": "xr:menu"}]]})
+            elif act == "rst":
+                res = self.angum.api("xray-restart")
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"🔁 Xray перезапущен!\n\n{txt}", reply_markup=kb)
+            elif act == "upd":
+                self.tg.edit_message(chat_id, msg_id, "⏳ <i>Обновление бинарника Xray-core (SHA-256)...</i>")
+                res = self.angum.api("xray-update", timeout=180)
+                if not res.get("ok"):
+                    self.tg.edit_message(chat_id, msg_id, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>",
+                                         reply_markup={"inline_keyboard": [[{"text": "⬅️ К Xray", "callback_data": "xr:menu"}]]})
+                else:
+                    txt, kb = self.render_xray_menu(res)
+                    self.tg.edit_message(chat_id, msg_id, f"✅ Xray-core обновлён!\n\n{txt}", reply_markup=kb)
+            elif act == "delq":
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    "⚠️ <b>Удалить Xray (VLESS + XHTTP)?</b>\n\nNaiveProxy, AmneziaWG и OpenFlux останутся нетронутыми.",
+                    reply_markup={"inline_keyboard": [
+                        [{"text": "🗑 Да, удалить Xray", "callback_data": "xr:del"}],
+                        [{"text": "✖️ Отмена", "callback_data": "xr:menu"}],
+                    ]},
+                )
+            elif act == "del":
+                res = self.angum.api("xray-uninstall", timeout=90)
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ Xray (XHTTP) удалён.\n\n{txt}", reply_markup=kb)
+
         elif data.startswith("of:"):
             parts = data.split(":")
             act = parts[1] if len(parts) > 1 else ""
@@ -3215,8 +3438,9 @@ class AngumBot:
                     [{"text": "🔄 Все службы", "callback_data": "rst:go:all"}],
                     [{"text": "AmneziaWG", "callback_data": "rst:go:awg"},
                      {"text": "NaiveProxy", "callback_data": "rst:go:naive"}],
-                    [{"text": "Sing-box", "callback_data": "rst:go:singbox"},
-                     {"text": "OpenFlux", "callback_data": "rst:go:openflux"}],
+                    [{"text": "Xray (XHTTP)", "callback_data": "rst:go:xray"},
+                     {"text": "Sing-box", "callback_data": "rst:go:singbox"}],
+                    [{"text": "OpenFlux", "callback_data": "rst:go:openflux"}],
                     [{"text": "🏠 Меню", "callback_data": "m:home"}],
                 ]
             }
@@ -3348,6 +3572,12 @@ class AngumBot:
         elif qtype == "naive":
             payload = c.get("naive_uri") or ""
             cap = f"📱 NaiveProxy — <b>{html.escape(c_name)}</b>"
+        elif qtype == "xray":
+            payload = c.get("xray_direct_uri") or ""
+            cap = f"📱 Xray XHTTP (Direct) — <b>{html.escape(c_name)}</b>"
+        elif qtype == "xray_cdn":
+            payload = c.get("xray_cdn_uri") or ""
+            cap = f"📱 Xray XHTTP (CDN) — <b>{html.escape(c_name)}</b>"
         elif qtype == "openflux":
             payload = c.get("openflux_uri") or ""
             cap = f"📱 OpenFlux — <b>{html.escape(c_name)}</b>"

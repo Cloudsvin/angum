@@ -235,7 +235,7 @@ assert ids == [111, 222, 555], f"Expected [111, 222, 555], got {ids}"
 PY_TEST_NOTIFY
 }
 
-@test "v4.8.8+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+@test "v4.9.0+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
@@ -300,7 +300,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.8.8", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.9.0", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
@@ -352,13 +352,13 @@ bot.angum.api = fake_api
 # 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.8.8" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.9.0" in o_txt
 assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
 assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
 o_cbs = [b["callback_data"] for row in o_kw["reply_markup"]["inline_keyboard"] for b in row]
 assert "new:start" not in o_cbs
-for must in ("cl:0", "m:stats", "awg:menu", "nv:menu", "of:menu", "rt:show", "spd:menu", "mnt:menu", "adm:menu", "m:home"):
+for must in ("cl:0", "m:stats", "awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "spd:menu", "mnt:menu", "adm:menu", "m:home"):
     assert must in o_cbs, f"Missing Owner button {must}"
 
 # 2. Admin /start -> Clients, Stats, Speedtest, Restart, Refresh
@@ -369,7 +369,7 @@ a_cbs = [b["callback_data"] for row in a_kw["reply_markup"]["inline_keyboard"] f
 assert a_cbs == ["cl:0", "m:stats", "spd:menu", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
 
 # 3. Admin blocked from Owner-only sections, allowed to Restart
-for forbidden in ("awg:menu", "nv:menu", "of:menu", "rt:show", "sbe:menu", "tun:menu", "st:menu", "bkp:menu", "m:diag", "mnt:menu", "upd:menu", "log:menu", "vps:menu", "adm:menu", "cl:delallq"):
+for forbidden in ("awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "sbe:menu", "tun:menu", "st:menu", "bkp:menu", "m:diag", "mnt:menu", "upd:menu", "log:menu", "vps:menu", "adm:menu", "cl:delallq"):
     alerts.clear()
     bot.handle_callback({"id": "cb_f", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": forbidden})
     assert alerts and alerts[-1][2] is True and "Владельцу" in alerts[-1][1], f"Admin not blocked on {forbidden}"
@@ -433,7 +433,7 @@ assert any("Инженерные настройки Sing-box" in txt for _, _, t
 PY_TEST_V485
 }
 
-@test "v4.8.8 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
+@test "v4.9.0 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$ANGUM_BOT_EPHEMERAL" << 'PY_TEST_V488'
 import http.server, importlib.util, json, os, subprocess, sys, threading, time
 
@@ -468,7 +468,7 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTG)
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{srv.server_address[1]}", ANGUM_BOT_EPHEMERAL=eph_path)
-ev = json.dumps({"event": "angum_updated", "target": "v4.8.8", "detail": "from:v4.8.7"})
+ev = json.dumps({"event": "angum_updated", "target": "v4.9.0", "detail": "from:v4.8.7"})
 r = subprocess.run([sys.executable, bot_py, "--notify", ev, "--config", bot_conf], env=env, capture_output=True, text=True)
 srv.shutdown()
 
@@ -494,7 +494,7 @@ bot.angum.api = lambda *a, **kw: (
                  traffic=dict(dl_bytes=100, ul_bytes=50, total_bytes=150, awg_bytes=150, naive_bytes=0, openflux_bytes=0)),
             dict(name="bob", paused=False, online=False, last_seen=0, limit_gb=0, expire_date="",
                  traffic=dict(dl_bytes=200, ul_bytes=100, total_bytes=300, awg_bytes=0, naive_bytes=300, openflux_bytes=0)),
-        ]) if a[0] == "clients" else dict(ok=True, version="v4.8.8", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
+        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.0", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(awg=dict(installed=True, active=True), naive=dict(installed=True, active=True), openflux=dict(installed=False)))
     )
@@ -515,4 +515,81 @@ st_txt, _ = bot.render_stats_view()
 assert "alice" in st_txt and "bob" in st_txt
 assert "\n\n2. " in st_txt, f"Expected blank line before client 2 in stats:\n{st_txt}"
 PY_TEST_V488
+}
+
+@test "v4.9.0 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V490'
+import importlib.util, json, sys
+
+bot_py, bot_conf = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V490_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}},
+    notifications=True, invites={},
+)
+mod.save_bot_config(bot_conf, cfg)
+bot = mod.AngumBot(bot_conf)
+edited = []
+bot.tg.edit_message = lambda cid, mid, txt, **kw: (edited.append((cid, mid, txt, kw)), {"ok": True})[1]
+bot.tg.answer_callback = lambda *a, **kw: {"ok": True}
+
+state = {"installed": False}
+def fake_api(*args, **kw):
+    cmd = args[0]
+    if cmd == "status":
+        return dict(
+            ok=True, version="v4.9.0", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
+            traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
+            protocols=dict(
+                awg=dict(installed=True, active=True),
+                naive=dict(installed=True, active=True),
+                xray=dict(installed=state["installed"], active=state["installed"], cdn_domain="cdn.ex.org" if state["installed"] else ""),
+                openflux=dict(installed=True, enabled=True, running_channels=1, clients_total=1),
+            ),
+        )
+    if cmd == "xray-info":
+        if not state["installed"]:
+            return dict(ok=True, installed=False, caddy_ready=True, naive_domain="main.ex.org")
+        return dict(
+            ok=True, installed=True, active=True, caddy_ready=True, version="v25.1.1",
+            naive_domain="main.ex.org", domain="api.ex.org", cdn_domain="cdn.ex.org",
+            path="/api/v2/sync-111111", cdn_path="/api/v2/edge-222222", origin_key="KeySecret999",
+            mode="packet-up", xmux=True, clients_total=1, clients_online=1, clients_paused=0,
+        )
+    if cmd == "client-info":
+        return dict(ok=True, client=dict(
+            name="ivan", sub_url="https://main.ex.org/s/tok", portal_url="https://main.ex.org/s/tok/portal",
+            naive_uri="naive+https://ivan:pw@main.ex.org:443?padding=true",
+            xray_direct_uri="vless://uuid@api.ex.org:443?type=xhttp&mode=packet-up#XHTTP-ivan",
+            xray_cdn_uri="vless://uuid@cdn.ex.org:443?type=xhttp&mode=packet-up#XHTTP-CDN-ivan",
+            awg_vpn_uri="vpn://abc", openflux_uri="",
+        ))
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+# 1. Verify exact protocol button order: AWG (1) -> Naive (2) -> Xray (3) -> OpenFlux (4)
+txt0, kb0 = bot.render_main_panel(111)
+cbs0 = [b["callback_data"] for row in kb0["inline_keyboard"] for b in row]
+assert cbs0.index("awg:menu") < cbs0.index("nv:menu") < cbs0.index("xr:menu") < cbs0.index("of:menu"), f"Bad order: {cbs0}"
+
+# 2. Uninstalled Xray shows install prompt button
+txt_u, kb_u = bot.render_xray_menu()
+assert "Не установлен" in txt_u and any(b["callback_data"] == "xr:inst" for r in kb_u["inline_keyboard"] for b in r)
+
+# 3. Installed Xray shows status header (+CDN), menu, CDN guide & client VLESS links
+state["installed"] = True
+txt1, _ = bot.render_main_panel(111)
+assert "Xray XHTTP:" in txt1 and "(+CDN)" in txt1
+
+bot.handle_callback({"id": "c1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "xr:guide"})
+assert any("Yandex / Selectel CDN" in t and "KeySecret999" in t for _, _, t, _ in edited)
+
+links_txt = bot.render_client_links_text("ivan")
+assert "Xray VLESS XHTTP (Direct)" in links_txt and "Xray VLESS XHTTP (CDN)" in links_txt
+PY_TEST_V490
 }

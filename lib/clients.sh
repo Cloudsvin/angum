@@ -111,7 +111,9 @@ def make_empty_client():
         "of_seen_dl": 0,  "of_seen_ul": 0,
         "of_seen_in": 0,  "of_seen_out": 0,
         "of_boot_id": "",
-        "of_active": 0, "of_last_seen": 0
+        "of_active": 0, "of_last_seen": 0,
+        "xray_month_dl": 0, "xray_month_ul": 0,
+        "xray_last_seen": 0
     }
 
 if os.path.exists(db_path):
@@ -123,14 +125,14 @@ if os.path.exists(db_path):
             db["naive_boot_id"] = str(loaded.get("naive_boot_id", ""))
             for c_k, c_v in loaded.get("clients", {}).items():
                 rec = make_empty_client()
-                for k in ("awg_last_seen", "naive_last_seen", "of_last_seen",
+                for k in ("awg_last_seen", "naive_last_seen", "of_last_seen", "xray_last_seen",
                           "awg_seen_dl", "awg_seen_ul", "naive_seen_dl", "naive_seen_ul",
                           "of_seen_dl", "of_seen_ul", "of_seen_in", "of_seen_out"):
                     rec[k] = int(c_v.get(k, 0) or 0)
                 rec["of_boot_id"] = str(c_v.get("of_boot_id", "") or "")
                 if same_month:
                     for k in ("awg_month_dl", "awg_month_ul", "naive_month_dl", "naive_month_ul",
-                              "of_month_dl", "of_month_ul"):
+                              "of_month_dl", "of_month_ul", "xray_month_dl", "xray_month_ul"):
                         rec[k] = int(c_v.get(k, 0) or 0)
                 db["clients"][c_k] = rec
     except Exception:
@@ -352,14 +354,43 @@ if os.path.isdir(of_clients_dir):
                 c_rec["of_active"] = max(1, s_cnt)
                 c_rec["of_last_seen"] = now_ts
 
+# Poll Xray-core gRPC StatsService (with -reset) if running
+xray_bin_p = os.path.join(os.path.dirname(db_path), "xray", "xray")
+xray_cfg_p = os.path.join(os.path.dirname(db_path), "xray", "config.json")
+if os.path.isfile(xray_cfg_p) and os.access(xray_bin_p, os.X_OK):
+    try:
+        xr_p = subprocess.run(
+            [xray_bin_p, "api", "statsquery", "--server=127.0.0.1:10085", "-pattern", "user>>>", "-reset"],
+            capture_output=True, text=True, timeout=4
+        )
+        if xr_p.returncode == 0 and xr_p.stdout.strip():
+            xr_data = json.loads(xr_p.stdout)
+            for st_item in (xr_data.get("stat") or []):
+                sname = str(st_item.get("name", "") or "")
+                sval = int(st_item.get("value", 0) or 0)
+                if sval <= 0:
+                    continue
+                m_xr = re.match(r"^user>>>([^>]+)>>>traffic>>>(uplink|downlink)$", sname)
+                if not m_xr:
+                    continue
+                u_name, u_dir = m_xr.group(1), m_xr.group(2)
+                c_rec = ensure_client(u_name)
+                if u_dir == "downlink":
+                    c_rec["xray_month_dl"] += sval
+                else:
+                    c_rec["xray_month_ul"] += sval
+                c_rec["xray_last_seen"] = now_ts
+    except Exception:
+        pass
+
 tmp_db = f"{db_path}.tmp.{os.getpid()}"
 with open(tmp_db, "w", encoding="utf-8") as f:
     json.dump(db, f, indent=2, ensure_ascii=False)
 os.chmod(tmp_db, 0o600)
 os.replace(tmp_db, db_path)
 
-tot_dl = sum(c["awg_month_dl"] + c["naive_month_dl"] + c["of_month_dl"] for c in clients.values())
-tot_ul = sum(c["awg_month_ul"] + c["naive_month_ul"] + c["of_month_ul"] for c in clients.values())
+tot_dl = sum(c["awg_month_dl"] + c["naive_month_dl"] + c["xray_month_dl"] + c["of_month_dl"] for c in clients.values())
+tot_ul = sum(c["awg_month_ul"] + c["naive_month_ul"] + c["xray_month_ul"] + c["of_month_ul"] for c in clients.values())
 
 tmp_st = f"{state_conf}.tmp.{os.getpid()}"
 with open(tmp_st, "w", encoding="utf-8") as sf:
@@ -409,6 +440,7 @@ if local_quota_enforce and os.path.exists(meta_path):
             c_tot = (
                 int(c_tr.get("awg_month_dl", 0) or 0) + int(c_tr.get("awg_month_ul", 0) or 0) +
                 int(c_tr.get("naive_month_dl", 0) or 0) + int(c_tr.get("naive_month_ul", 0) or 0) +
+                int(c_tr.get("xray_month_dl", 0) or 0) + int(c_tr.get("xray_month_ul", 0) or 0) +
                 int(c_tr.get("of_month_dl", 0) or 0) + int(c_tr.get("of_month_ul", 0) or 0)
             )
 
@@ -542,7 +574,7 @@ ensure_client_meta_record() {
     (
         flock -w 10 202 || exit 1
         python3 - "$CLIENT_META" "$c_name" "$force_regen" << 'PY_META_ENSURE'
-import sys, os, json, secrets, tempfile
+import sys, os, json, secrets, tempfile, uuid
 
 meta_path, c_name, force_regen = sys.argv[1:4]
 data = {"schema": 1, "last_checked_ym": "", "clients": {}}
@@ -565,6 +597,8 @@ rec = data["clients"].setdefault(c_name, {
 })
 if not rec.get("sub_token") or force_regen == "1":
     rec["sub_token"] = secrets.token_hex(16)
+if not rec.get("xray_uuid"):
+    rec["xray_uuid"] = str(uuid.uuid4())
 
 fd, tmp_p = tempfile.mkstemp(dir=os.path.dirname(meta_path) or ".", prefix=".meta.tmp.")
 with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -824,7 +858,14 @@ rebuild_client_subscriptions() {
         --port "${NAIVE_PORT:-443}" \
         --node-label "${NODE_LABEL:-}" \
         --client-routing-dir "$CLIENT_ROUTING_DIR" \
-        --bundled-routing-dir "${ANGUM_ROOT}/client-routing"
+        --bundled-routing-dir "${ANGUM_ROOT}/client-routing" \
+        --xray-conf "${XRAY_CONF:-}" \
+        --xray-domain "${XRAY_DOMAIN:-}" \
+        --xray-cdn-domain "${XRAY_CDN_DOMAIN:-}" \
+        --xray-path "${XRAY_PATH:-}" \
+        --xray-cdn-path "${XRAY_CDN_PATH:-}" \
+        --xray-mode "${XRAY_MODE:-packet-up}" \
+        --xray-xmux "${XRAY_XMUX:-on}"
 
     chown -R root:www-data "$SUBS_DIR" "$NGINX_SUBS_INC" 2>/dev/null || true
     if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
@@ -870,6 +911,9 @@ delete_single_client() {
 
     _modify_client_traffic_db "pop" "$target"
     _remove_client_meta_record "$target"
+    if [ -f "$XRAY_CONF" ] && declare -F _xray_hot_sync_client >/dev/null 2>&1; then
+        _xray_hot_sync_client "remove" "$target" >/dev/null 2>&1 || true
+    fi
     rebuild_client_subscriptions >/dev/null 2>&1 || true
 }
 
@@ -880,7 +924,7 @@ get_monthly_traffic() {
     cur_ym=$(date +"%Y-%m")
     now_ts=$(date +%s)
 
-    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "of_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
         setup_traffic_accounting
     fi
 
@@ -1243,6 +1287,7 @@ create_client() {
     local p_list=()
     [ -f "$WG_CONF" ]         && p_list+=("AmneziaWG 3.1")
     [ -f "$NAIVE_CADDYFILE" ] && p_list+=("NaiveProxy")
+    [ -f "$XRAY_CONF" ]       && p_list+=("Xray XHTTP")
     [ -f "$OPENFLUX_CONF" ]   && p_list+=("OpenFlux")
     local p_hdr="" p_item
     for p_item in "${p_list[@]}"; do
@@ -1299,6 +1344,10 @@ create_client() {
             read -r -p " Нажмите Enter..."
             return 1
         fi
+    fi
+
+    if [ -f "$XRAY_CONF" ] && declare -F _provision_xray_for_client >/dev/null 2>&1; then
+        _provision_xray_for_client "$CLIENT_NAME" || true
     fi
 
     if [ -f "$OPENFLUX_CONF" ] && [ "$exists_of" -eq 0 ]; then
@@ -1676,6 +1725,9 @@ toggle_pause_client() {
             systemctl disable --now "angum-openflux@${target}.service" >/dev/null 2>&1 || true
             reload_active_singbox >/dev/null 2>&1 || true
         fi
+        if [ -f "$XRAY_CONF" ] && declare -F _xray_hot_sync_client >/dev/null 2>&1; then
+            _xray_hot_sync_client "remove" "$target" >/dev/null 2>&1 || true
+        fi
         [ -z "$force_mode" ] && echo -e "${YELLOW}Доступ для клиента '$target' приостановлен (${proto_b}).${NC}"
     else
         if [ "$has_a" -eq 1 ] && [ -f "$WG_CONF" ]; then
@@ -1717,6 +1769,9 @@ toggle_pause_client() {
             fi
         fi
         _set_client_meta_field "$target" "auto_paused_reason" "" >/dev/null 2>&1 || true
+        if [ -f "$XRAY_CONF" ] && declare -F _provision_xray_for_client >/dev/null 2>&1; then
+            _provision_xray_for_client "$target" >/dev/null 2>&1 || true
+        fi
         [ -z "$force_mode" ] && echo -e "${GREEN}Доступ для клиента '$target' возобновлен (${proto_b})!${NC}"
     fi
     rebuild_client_subscriptions >/dev/null 2>&1 || true

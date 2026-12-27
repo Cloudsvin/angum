@@ -76,6 +76,13 @@ _api_cmd_status() {
         IFS='|' read -r cert_code cert_msg <<< "$(get_naive_cert_status "${NAIVE_DOMAIN:-}")"
     fi
 
+    local has_xray=0 xray_act=0 xray_tot=0 xray_on=0 xray_p=0
+    if [ -f "$XRAY_CONF" ]; then
+        has_xray=1
+        systemctl is-active --quiet angum-xray.service 2>/dev/null && xray_act=1
+        IFS='|' read -r xray_tot xray_on xray_p <<< "$(get_xray_clients_counts)"
+    fi
+
     local has_of=0 of_tot=0 of_on=0 of_p=0 of_run=0
     if [ -f "$OPENFLUX_CONF" ]; then
         has_of=1
@@ -112,7 +119,8 @@ _api_cmd_status() {
         "$has_of" "${OPENFLUX_ENABLED:-off}" "${OPENFLUX_TRANSPORT:-}" "$of_run" "$of_tot" "$of_on" "$of_p" \
         "$sb_act" "${SB_MAIN_POOL:-}" "${SB_SITES_POOL:-}" \
         "$exit_ip" "$sec_ip" "$acc_dl" "$acc_ul" "$WG_CONF" "$CLIENTS_DIR" "$OPENFLUX_CLIENTS_DIR" \
-        "${NODE_ROLE:-standalone}" "${NODE_ID:-local}" "${NODE_LABEL:-}" << 'PY_API_ST'
+        "${NODE_ROLE:-standalone}" "${NODE_ID:-local}" "${NODE_LABEL:-}" \
+        "$has_xray" "$xray_act" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "$xray_tot" "$xray_on" "$xray_p" << 'PY_API_ST'
 import sys, os, re, json
 
 (ver, host, up_s, reb, disk_mb,
@@ -121,7 +129,8 @@ import sys, os, re, json
  has_of, of_en, of_tr, of_run, of_tot, of_on, of_p,
  sb_act, m_pool, s_pool,
  exit_ip, sec_ip, dl_b, ul_b, wg_conf_p, clients_dir, of_dir,
- node_role, node_id, node_label) = sys.argv[1:41]
+ node_role, node_id, node_label,
+ has_xr, xr_act, xr_dom, xr_cdn, xr_mode, xr_xmux, xr_tot, xr_on, xr_p) = sys.argv[1:50]
 
 def clean(s):
     s = s or ""
@@ -207,6 +216,17 @@ res = {
             "clients_total": nv_tot,
             "clients_paused": nv_p
         },
+        "xray": {
+            "installed": has_xr == "1",
+            "active": xr_act == "1",
+            "domain": xr_dom,
+            "cdn_domain": xr_cdn,
+            "mode": xr_mode or "packet-up",
+            "xmux": (xr_xmux.lower() not in ("off", "0", "false", "no")),
+            "clients_total": int(xr_tot or 0),
+            "clients_online": int(xr_on or 0),
+            "clients_paused": int(xr_p or 0)
+        },
         "openflux": {
             "installed": (has_of == "1"),
             "enabled": (of_en == "on"),
@@ -234,11 +254,20 @@ _api_cmd_clients_json() {
 
     python3 - "$WORKDIR" "$WG_CONF" "$CLIENTS_DIR" "$NAIVE_USERS" "$OPENFLUX_CLIENTS_DIR" \
         "$CLIENT_META" "$WORKDIR/client_traffic.json" "${NAIVE_DOMAIN:-}" "${NAIVE_PORT:-443}" \
-        "$single_target" << 'PY_API_CLIENTS'
+        "$single_target" "${ANGUM_ROOT}/py" "${XRAY_CONF:-}" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" \
+        "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "${NODE_LABEL:-}" << 'PY_API_CLIENTS'
 import sys, os, json, time
 
 (workdir, wg_conf, clients_dir, naive_users, of_dir,
- meta_path, traffic_path, domain, nport, single_target) = sys.argv[1:11]
+ meta_path, traffic_path, domain, nport, single_target,
+ angum_py, xray_conf, xr_dom, xr_cdn, xr_path, xr_cdn_path, xr_mode, xr_xmux, node_lbl) = sys.argv[1:20]
+if angum_py and angum_py not in sys.path:
+    sys.path.insert(0, angum_py)
+try:
+    from angum.subs import make_xray_vless_uri
+except Exception:
+    make_xray_vless_uri = None
+has_xray_srv = bool(xray_conf and os.path.isfile(xray_conf) and xr_dom and xr_path)
 
 sys.path.insert(0, workdir)
 try:
@@ -335,13 +364,16 @@ for c in target_names:
     nv_ul  = int(tr.get("naive_month_ul", 0) or 0)
     of_dl  = int(tr.get("of_month_dl", 0) or 0)
     of_ul  = int(tr.get("of_month_ul", 0) or 0)
+    xr_dl  = int(tr.get("xray_month_dl", 0) or 0)
+    xr_ul  = int(tr.get("xray_month_ul", 0) or 0)
 
     awg_ls = int(tr.get("awg_last_seen", 0) or 0)
     nv_ls  = int(tr.get("naive_last_seen", 0) or 0)
     of_ls  = int(tr.get("of_last_seen", 0) or 0)
+    xr_ls  = int(tr.get("xray_last_seen", 0) or 0)
     nv_act = int(tr.get("naive_active", 0) or 0)
     of_act = int(tr.get("of_active", 0) or 0)
-    last_seen = max(awg_ls, nv_ls, of_ls)
+    last_seen = max(awg_ls, nv_ls, of_ls, xr_ls)
     online = bool(
         (awg_ls > 0 and (now_ts - awg_ls) <= 180) or
         nv_act > 0 or (nv_ls > 0 and (now_ts - nv_ls) <= 180) or
@@ -361,8 +393,10 @@ for c in target_names:
         "protocols": {
             "awg": (c in awg_set),
             "naive": (c in naive_pass),
+            "xray": bool(has_xray_srv and m.get("xray_uuid")),
             "openflux": (c in of_set)
         },
+        "xray_uuid": str(m.get("xray_uuid", "") or ""),
         "openflux_info": of_meta.get(c, {}),
         "limit_gb": float(m.get("limit_gb", 0) or 0),
         "expire_date": str(m.get("expire_date", "") or ""),
@@ -372,11 +406,12 @@ for c in target_names:
         "sub_url": sub_url,
         "portal_url": portal_url,
         "traffic": {
-            "dl_bytes": awg_dl + nv_dl + of_dl,
-            "ul_bytes": awg_ul + nv_ul + of_ul,
-            "total_bytes": awg_dl + awg_ul + nv_dl + nv_ul + of_dl + of_ul,
+            "dl_bytes": awg_dl + nv_dl + xr_dl + of_dl,
+            "ul_bytes": awg_ul + nv_ul + xr_ul + of_ul,
+            "total_bytes": awg_dl + awg_ul + nv_dl + nv_ul + xr_dl + xr_ul + of_dl + of_ul,
             "awg_dl": awg_dl, "awg_ul": awg_ul, "awg_bytes": awg_dl + awg_ul,
             "naive_dl": nv_dl, "naive_ul": nv_ul, "naive_bytes": nv_dl + nv_ul,
+            "xray_dl": xr_dl, "xray_ul": xr_ul, "xray_bytes": xr_dl + xr_ul,
             "openflux_dl": of_dl, "openflux_ul": of_ul, "openflux_bytes": of_dl + of_ul
         }
     }
@@ -397,6 +432,16 @@ for c in target_names:
         rec["awg_vpn_uri"] = awg_uri
         np = naive_pass.get(c, "")
         rec["naive_uri"] = f"naive+https://{c}:{np}@{domain}:{nport}?padding=true#Naive-{c}" if (np and domain) else ""
+        x_uid = str(m.get("xray_uuid", "") or "").strip()
+        xmux_b = str(xr_xmux or "on").lower() not in ("off", "0", "false", "no")
+        rec["xray_direct_uri"] = (
+            make_xray_vless_uri(c, x_uid, xr_dom, int(nport or 443), xr_path, mode=xr_mode, xmux_on=xmux_b, kind="direct", node_label=node_lbl)
+            if (has_xray_srv and x_uid and make_xray_vless_uri) else ""
+        )
+        rec["xray_cdn_uri"] = (
+            make_xray_vless_uri(c, x_uid, xr_cdn, 443, xr_cdn_path, mode="packet-up", xmux_on=xmux_b, kind="cdn", node_label=node_lbl)
+            if (has_xray_srv and x_uid and xr_cdn and xr_cdn_path and make_xray_vless_uri) else ""
+        )
         rec["openflux_uri"] = of_links.get(c, "")
         print(json.dumps({"ok": True, "client": rec}, ensure_ascii=False))
         sys.exit(0)
@@ -460,11 +505,13 @@ _api_cmd_client_create() {
             return 1
         fi
     fi
+    ensure_client_meta_record "$c_name" "0" >/dev/null
+    if [ -f "$XRAY_CONF" ] && declare -F _provision_xray_for_client >/dev/null 2>&1; then
+        _provision_xray_for_client "$c_name" >/dev/null 2>&1 || true
+    fi
     if [ -f "$OPENFLUX_CONF" ]; then
         _provision_openflux_for_client "$c_name" "auto_only" >/dev/null 2>&1 || true
     fi
-
-    ensure_client_meta_record "$c_name" "0" >/dev/null
     if [ -n "$lim_gb" ] && [[ "$lim_gb" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
         _set_client_meta_field "$c_name" "limit_gb" "$lim_gb"
     fi
@@ -1874,7 +1921,13 @@ _api_cmd_restart() {
     case "$target" in
         awg)      [ -f "$WG_CONF" ] && systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true ;;
         naive)    [ -f "$NAIVE_CADDYFILE" ] && systemctl restart angum-naive.service >/dev/null 2>&1 || true ;;
+        xray)     [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service >/dev/null 2>&1 || true ;;
         singbox)  reload_active_singbox >/dev/null 2>&1 || true ;;
+        xray)
+            ensure_xray_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Xray-core"; return 1; }
+            [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service >/dev/null 2>&1 || true
+            msg="Xray-core обновлён"
+            ;;
         openflux)
             if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
                 local _c
@@ -1887,6 +1940,7 @@ _api_cmd_restart() {
         all)
             [ -f "$WG_CONF" ] && systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true
             [ -f "$NAIVE_CADDYFILE" ] && systemctl restart angum-naive.service >/dev/null 2>&1 || true
+            [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service >/dev/null 2>&1 || true
             reload_active_singbox >/dev/null 2>&1 || true
             if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
                 local _c
@@ -1931,6 +1985,7 @@ _api_cmd_updates_check() {
     ( get_remote_git_sha "https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries.git" > "$tmp_upd/psi" 2>/dev/null || true ) &
     ( get_remote_github_tag "SagerNet/sing-box" > "$tmp_upd/sb" 2>/dev/null || true ) &
     ( get_remote_github_tag "vernette/warpscout" > "$tmp_upd/ws" 2>/dev/null || true ) &
+    ( get_remote_github_tag "XTLS/Xray-core" > "$tmp_upd/xray" 2>/dev/null || true ) &
     (
         of_r=$(get_remote_github_tag "p1neappleXpress/OpenFlux" 2>/dev/null || true)
         [ -z "$of_r" ] && of_r=$(get_remote_git_sha "https://github.com/p1neappleXpress/OpenFlux.git" 2>/dev/null || true)
@@ -1938,9 +1993,9 @@ _api_cmd_updates_check() {
     ) &
     wait
 
-    local rem_angum rem_naive rem_opera rem_psi rem_sb rem_ws rem_of prev_rel
+    local rem_angum rem_naive rem_opera rem_psi rem_sb rem_ws rem_of rem_xr prev_rel
     rem_angum=$(< "$tmp_upd/angum"); rem_naive=$(< "$tmp_upd/naive"); rem_opera=$(< "$tmp_upd/opera")
-    rem_psi=$(< "$tmp_upd/psi"); rem_sb=$(< "$tmp_upd/sb"); rem_ws=$(< "$tmp_upd/ws"); rem_of=$(< "$tmp_upd/of")
+    rem_psi=$(< "$tmp_upd/psi"); rem_sb=$(< "$tmp_upd/sb"); rem_ws=$(< "$tmp_upd/ws"); rem_of=$(< "$tmp_upd/of"); rem_xr=$(< "$tmp_upd/xray")
     rm -rf "$tmp_upd"
 
     prev_rel=$(get_angum_previous_release 2>/dev/null || true)
@@ -1952,6 +2007,8 @@ _api_cmd_updates_check() {
     rem_tools=$(apt-cache policy amneziawg-tools 2>/dev/null | awk '/Candidate:/ {print $2}')
     [ "$rem_tools" = "(none)" ] && rem_tools="$loc_tools"
     [ -x "$NAIVE_BIN" ] && loc_naive=$(get_resource_version "NAIVE_SRV_VER" "установлен") || loc_naive=""
+    local loc_xr=""
+    [ -x "$XRAY_BIN" ] && loc_xr=$(get_resource_version "XRAY_VER" "установлен") || loc_xr=""
     [ -x "$OPENFLUX_BIN" ] && loc_of=$(get_resource_version "OPENFLUX_VER" "установлен") || loc_of=""
     [ -x "$OPERA_BIN" ] && loc_opera=$(get_resource_version "OPERA_VER" "установлен") || loc_opera=""
     [ -x "$PSIPHON_BIN" ] && loc_psi=$(get_resource_version "PSIPHON_SHA" "установлен") || loc_psi=""
@@ -1963,9 +2020,9 @@ _api_cmd_updates_check() {
         "$loc_kmod" "$rem_kmod" "$loc_tools" "$rem_tools" \
         "$loc_naive" "$rem_naive" "$loc_of" "$rem_of" \
         "$loc_opera" "$rem_opera" "$loc_psi" "$rem_psi" \
-        "$loc_sb" "$rem_sb" "$loc_ws" "$rem_ws" "${upg_cnt:-0}" "$(uname -r)" << 'PY_UPD_CHK'
+        "$loc_sb" "$rem_sb" "$loc_ws" "$rem_ws" "${upg_cnt:-0}" "$(uname -r)" "$loc_xr" "$rem_xr" << 'PY_UPD_CHK'
 import sys, json
-(la, ra, prev, lk, rk, lt, rt, ln, rn, lof, rof, lop, rop, lp, rp, lsb, rsb, lws, rws, apt_n, kern) = sys.argv[1:22]
+(la, ra, prev, lk, rk, lt, rt, ln, rn, lof, rof, lop, rop, lp, rp, lsb, rsb, lws, rws, apt_n, kern, lxr, rxr) = sys.argv[1:24]
 def entry(loc, rem):
     return {"local": loc, "remote": rem, "outdated": bool(loc and rem and loc != rem)}
 print(json.dumps({
@@ -1978,6 +2035,7 @@ print(json.dumps({
         "awg_dkms":  entry(lk, rk),
         "awg_tools": entry(lt, rt),
         "naive":     entry(ln, rn),
+        "xray":      entry(lxr, rxr),
         "openflux":  entry(lof, rof),
         "opera":     entry(lop, rop),
         "psiphon":   entry(lp, rp),
@@ -2050,6 +2108,7 @@ _api_cmd_updates_run() {
             apt_safe upgrade -y --with-new-pkgs >> "$LOG_FILE" 2>&1 || true
             ensure_kernel_dkms_sync >/dev/null 2>&1 || true
             [ -f "$WG_CONF" ] && update_system "nopause" >/dev/null 2>&1 || true
+            [ -x "$XRAY_BIN" ] && ensure_xray_bin "1" >/dev/null 2>&1 && { [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service >/dev/null 2>&1 || true; } || true
             [ -x "$SINGBOX_BIN" ] && ensure_singbox_bin "1" >/dev/null 2>&1 && ensure_sb_geo_resources "1" >/dev/null 2>&1 && reload_active_singbox >/dev/null 2>&1 || true
             [ -x "$OPERA_BIN" ] && download_opera_proxy_bin "1" >/dev/null 2>&1 && systemctl is-active --quiet angum-opera.service && systemctl restart angum-opera.service >/dev/null 2>&1 || true
             [ -x "$PSIPHON_BIN" ] && update_psiphon_resources >/dev/null 2>&1 || true
@@ -2189,18 +2248,21 @@ _api_cmd_reboot() {
 
 _api_cmd_node_info() {
     load_settings 2>/dev/null || true
-    local has_awg=0 has_naive=0 has_of=0
+    local has_awg=0 has_naive=0 has_xray=0 has_of=0
     [ -f "$WG_CONF" ] && has_awg=1
     [ -f "$NAIVE_CADDYFILE" ] && has_naive=1
+    [ -f "$XRAY_CONF" ] && has_xray=1
     [ -f "$OPENFLUX_CONF" ] && has_of=1
     python3 - "${ANGUM_VERSION:-}" "$(hostname 2>/dev/null || echo vps)" \
         "${NODE_ROLE:-standalone}" "${NODE_ID:-local}" "${NODE_LABEL:-}" \
         "${ANGUM_LOCAL_QUOTA_ENFORCE:-on}" \
         "$has_awg" "${SERVER_IP:-}" "${SERVER_PORT:-51820}" \
         "$has_naive" "${NAIVE_DOMAIN:-}" "${NAIVE_PORT:-443}" \
+        "$has_xray" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" \
         "$has_of" "${OPENFLUX_TRANSPORT:-yandex}" << 'PY_NODE_INFO'
 import sys, json
-(ver, host, role, nid, lbl, lq, ha, aip, aport, hn, ndom, nport, hof, oftr) = sys.argv[1:15]
+(ver, host, role, nid, lbl, lq, ha, aip, aport, hn, ndom, nport,
+ hxr, xdom, xcdn, xpath, xcpath, xmode, xxmux, hof, oftr) = sys.argv[1:22]
 print(json.dumps({
     "ok": True,
     "api_version": 1,
@@ -2213,6 +2275,15 @@ print(json.dumps({
     "protocols": {
         "awg": {"installed": ha == "1", "endpoint": aip, "port": int(aport or 0)},
         "naive": {"installed": hn == "1", "domain": ndom, "port": int(nport or 443)},
+        "xray": {
+            "installed": hxr == "1",
+            "domain": xdom,
+            "cdn_domain": xcdn,
+            "path": xpath,
+            "cdn_path": xcpath,
+            "mode": xmode or "packet-up",
+            "xmux": (xxmux.lower() not in ("off", "0", "false", "no")),
+        },
         "openflux": {"installed": hof == "1", "transport": oftr},
     }
 }, ensure_ascii=False))
@@ -2231,11 +2302,12 @@ _api_cmd_client_sync() {
         return 1
     fi
 
-    local paused_arg="" naive_pass="" lim_gb="" exp_arg="" tg_id="" note="" no_subs=0
+    local paused_arg="" naive_pass="" xray_uuid="" lim_gb="" exp_arg="" tg_id="" note="" no_subs=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --paused)          paused_arg="${2:-}"; shift 2 ;;
             --naive-pass)      naive_pass="${2:-}"; shift 2 ;;
+            --xray-uuid)       xray_uuid="${2:-}"; shift 2 ;;
             --limit-gb)        lim_gb="${2:-}"; shift 2 ;;
             --expire)          exp_arg="${2:-}"; shift 2 ;;
             --tg-id)           tg_id="${2:-}"; shift 2 ;;
@@ -2252,11 +2324,13 @@ _api_cmd_client_sync() {
     if [ -f "$NAIVE_CADDYFILE" ]; then
         _provision_naive_for_client "$c_name" "$naive_pass" >/dev/null 2>&1 || { _api_json_err "failed to sync NaiveProxy for '${c_name}'"; return 1; }
     fi
+    ensure_client_meta_record "$c_name" "0" >/dev/null
+    if [ -f "$XRAY_CONF" ] && declare -F _provision_xray_for_client >/dev/null 2>&1; then
+        _provision_xray_for_client "$c_name" "$xray_uuid" >/dev/null 2>&1 || true
+    fi
     if [ -f "$OPENFLUX_CONF" ]; then
         _provision_openflux_for_client "$c_name" "auto_only" >/dev/null 2>&1 || true
     fi
-
-    ensure_client_meta_record "$c_name" "0" >/dev/null
     if [ -n "$lim_gb" ] && [[ "$lim_gb" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
         _set_client_meta_field "$c_name" "limit_gb" "$lim_gb"
     fi
@@ -2295,6 +2369,156 @@ _api_cmd_client_routing_update() {
         _api_json_err "failed to sync client routing rules"
         return 1
     fi
+}
+
+
+# =============================================================================
+# Xray (VLESS + XHTTP) JSON API
+# =============================================================================
+
+_api_cmd_xray_info() {
+    load_settings 2>/dev/null || true
+    local installed=0 active=0 has_caddy=0 tot=0 on=0 p=0
+    [ -f "$NAIVE_CADDYFILE" ] && [ -n "${NAIVE_DOMAIN:-}" ] && has_caddy=1
+    if [ -f "$XRAY_CONF" ]; then
+        installed=1
+        systemctl is-active --quiet angum-xray.service 2>/dev/null && active=1
+        IFS='|' read -r tot on p <<< "$(get_xray_clients_counts)"
+    fi
+    local xr_ver
+    xr_ver=$(get_resource_version "XRAY_VER" "")
+    python3 - "$installed" "$active" "$has_caddy" "$xr_ver" \
+        "${NAIVE_DOMAIN:-}" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" \
+        "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_ORIGIN_KEY:-}" \
+        "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "$tot" "$on" "$p" << 'PY_XR_INFO'
+import json, sys
+(inst, act, hc, ver, nv_d, x_d, c_d, x_p, c_p, ok_k, mode, xmux, tot, on, p) = sys.argv[1:16]
+print(json.dumps({
+    "ok": True,
+    "installed": inst == "1",
+    "active": act == "1",
+    "caddy_ready": hc == "1",
+    "version": ver or ("установлен" if inst == "1" else ""),
+    "naive_domain": nv_d,
+    "domain": x_d,
+    "cdn_domain": c_d,
+    "path": x_p,
+    "cdn_path": c_p,
+    "origin_key": ok_k,
+    "mode": mode or "packet-up",
+    "xmux": (xmux.lower() not in ("off", "0", "false", "no")),
+    "clients_total": int(tot or 0),
+    "clients_online": int(on or 0),
+    "clients_paused": int(p or 0),
+}, ensure_ascii=False))
+PY_XR_INFO
+}
+
+_api_cmd_xray_install() {
+    local dom="${1:-}"
+    local force_dns="${2:-0}"
+    local err=""
+    if ! err=$(_core_install_xray "$dom" "$force_dns" 2>&1 >/dev/null); then
+        _api_json_err "${err:-Ошибка установки Xray (XHTTP)}"
+        return 1
+    fi
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_domain() {
+    local dom="${1:-}"
+    local force_dns="${2:-0}"
+    local err=""
+    if ! err=$(_core_set_xray_domain "$dom" "$force_dns" 2>&1 >/dev/null); then
+        _api_json_err "${err:-Ошибка смены субдомена Xray}"
+        return 1
+    fi
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_cdn() {
+    local dom="${1:-off}"
+    local err=""
+    if ! err=$(_core_set_xray_cdn_domain "$dom" 2>&1 >/dev/null); then
+        _api_json_err "${err:-Ошибка настройки CDN-субдомена Xray}"
+        return 1
+    fi
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_origin_key() {
+    local arg="${1:-gen}"
+    local err=""
+    if ! err=$(_core_set_xray_origin_key "$arg" 2>&1 >/dev/null); then
+        _api_json_err "${err:-Ошибка настройки X-Origin-Key}"
+        return 1
+    fi
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_mode() {
+    local m="${1:-packet-up}"
+    load_settings 2>/dev/null || true
+    [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    case "$m" in
+        packet-up|auto|stream-up) XRAY_MODE="$m" ;;
+        *) _api_json_err "invalid mode (packet-up|auto|stream-up)"; return 1 ;;
+    esac
+    save_settings
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_xmux() {
+    local v="${1:-toggle}"
+    load_settings 2>/dev/null || true
+    [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    case "$v" in
+        on|1|true)   XRAY_XMUX="on" ;;
+        off|0|false) XRAY_XMUX="off" ;;
+        toggle)      if [ "${XRAY_XMUX:-on}" = "on" ]; then XRAY_XMUX="off"; else XRAY_XMUX="on"; fi ;;
+        *)           _api_json_err "invalid xmux value (on|off|toggle)"; return 1 ;;
+    esac
+    save_settings
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_rotate_paths() {
+    local err=""
+    if ! err=$(_core_rotate_xray_paths 2>&1 >/dev/null); then
+        _api_json_err "${err:-Ошибка ротации путей XHTTP}"
+        return 1
+    fi
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_decoys_rebuild() {
+    load_settings 2>/dev/null || true
+    [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    deploy_xray_decoys >/dev/null 2>&1 || true
+    deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_restart() {
+    [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    rebuild_xray_config >/dev/null 2>&1 || true
+    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_update() {
+    [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    ensure_xray_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Xray-core"; return 1; }
+    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    _api_cmd_xray_info
+}
+
+_api_cmd_xray_uninstall() {
+    [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    _core_uninstall_xray >/dev/null 2>&1 || { _api_json_err "Ошибка удаления Xray"; return 1; }
+    _api_cmd_xray_info
 }
 
 angum_api_dispatch() {
@@ -2336,6 +2560,18 @@ angum_api_dispatch() {
         naive-restart)          _api_cmd_naive_restart ;;
         naive-rebuild)          _api_cmd_naive_rebuild ;;
         naive-uninstall)        _api_cmd_naive_uninstall ;;
+        xray-info)              _api_cmd_xray_info ;;
+        xray-install)           _api_cmd_xray_install "$@" ;;
+        xray-domain)            _api_cmd_xray_domain "$@" ;;
+        xray-cdn)               _api_cmd_xray_cdn "$@" ;;
+        xray-origin-key)        _api_cmd_xray_origin_key "$@" ;;
+        xray-mode)              _api_cmd_xray_mode "$@" ;;
+        xray-xmux)              _api_cmd_xray_xmux "$@" ;;
+        xray-rotate-paths)      _api_cmd_xray_rotate_paths ;;
+        xray-decoys-rebuild)    _api_cmd_xray_decoys_rebuild ;;
+        xray-restart)           _api_cmd_xray_restart ;;
+        xray-update)            _api_cmd_xray_update ;;
+        xray-uninstall)         _api_cmd_xray_uninstall ;;
         openflux-info)          _api_cmd_openflux_info ;;
         openflux-toggle)        _api_cmd_openflux_toggle "$@" ;;
         openflux-transport)     _api_cmd_openflux_transport "$@" ;;

@@ -240,3 +240,91 @@ sr = base64.b64decode(open(os.path.join(td, "shadowrocket.txt")).read().strip())
 assert sr.startswith("http2://") and "@multi.example.org:443?peer=multi.example.org#" in sr
 PY_CHK_SUBS
 }
+
+@test "decoy_personalize.py builds unique Direct & CDN subdomain sections sharing parent brand identity" {
+    cp -a "${ANGUM_ROOT}/decoy"/. "$NGINX_DECOY_DIR/"
+    cp -a "${ANGUM_ROOT}/decoy"/. "$NGINX_DECOY_XRAY_DIR/"
+    cp -a "${ANGUM_ROOT}/decoy"/. "$NGINX_DECOY_CDN_DIR/"
+
+    python3 "${ANGUM_ROOT}/py/decoy_personalize.py" "$NGINX_DECOY_DIR" "nordic.example.com" >/dev/null
+    python3 "${ANGUM_ROOT}/py/decoy_personalize.py" "$NGINX_DECOY_XRAY_DIR" "api.nordic.example.com" --parent-domain "nordic.example.com" --section direct >/dev/null
+    python3 "${ANGUM_ROOT}/py/decoy_personalize.py" "$NGINX_DECOY_CDN_DIR" "cdn.nordic.example.com" --parent-domain "nordic.example.com" --section cdn >/dev/null
+
+    # Same parent brand "Cloud Nordi" across main + subdomains
+    grep -q "Cloud Nordi" "$NGINX_DECOY_DIR/index.html"
+    grep -q "Cloud Nordi" "$NGINX_DECOY_XRAY_DIR/index.html"
+    grep -q "Cloud Nordi" "$NGINX_DECOY_CDN_DIR/index.html"
+
+    # Distinct section titles, domains, parent portal links & hashed CSS filenames
+    grep -q "API & Protocol Gateway" "$NGINX_DECOY_XRAY_DIR/index.html"
+    grep -q "api.nordic.example.com" "$NGINX_DECOY_XRAY_DIR/index.html"
+    grep -q "https://nordic.example.com/" "$NGINX_DECOY_XRAY_DIR/index.html"
+
+    grep -q "Edge Telemetry & Distribution" "$NGINX_DECOY_CDN_DIR/index.html"
+    grep -q "cdn.nordic.example.com" "$NGINX_DECOY_CDN_DIR/index.html"
+    grep -q "https://nordic.example.com/" "$NGINX_DECOY_CDN_DIR/index.html"
+
+    local css_main css_dir css_cdn
+    css_main=$(basename "$(compgen -G "$NGINX_DECOY_DIR/assets/css/cloud.*.css" | head -n1)")
+    css_dir=$(basename "$(compgen -G "$NGINX_DECOY_XRAY_DIR/assets/css/cloud.*.css" | head -n1)")
+    css_cdn=$(basename "$(compgen -G "$NGINX_DECOY_CDN_DIR/assets/css/cloud.*.css" | head -n1)")
+    [ "$css_main" != "$css_dir" ]
+    [ "$css_dir" != "$css_cdn" ]
+    [ "$css_main" != "$css_cdn" ]
+}
+
+@test "rebuild_client_subscriptions embeds VLESS XHTTP (Direct + CDN, packet-up + xmux) into sub.txt, shadowrocket.txt and portal.html" {
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat << 'QR' > "$BATS_TEST_TMPDIR/bin/qrencode"
+#!/bin/sh
+echo '<svg viewBox="0 0 21 21" xmlns="http://www.w3.org/2000/svg"><path d="M0 0h21v21H0z"/></svg>'
+QR
+    chmod 755 "$BATS_TEST_TMPDIR/bin/qrencode"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="api.example.org"
+XRAY_CDN_DOMAIN="cdn.example.org"
+XRAY_PATH="/api/v2/sync-aabbcc"
+XRAY_CDN_PATH="/api/v2/edge-112233"
+XRAY_MODE="packet-up"
+XRAY_XMUX="on"
+SET
+    touch "$NGINX_DECOY_CONF" "$XRAY_CONF"
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+
+    run rebuild_client_subscriptions
+    [ "$status" -eq 0 ]
+
+    local tok_dir
+    tok_dir=$(dirname "$(find "$SUBS_DIR" -maxdepth 2 -name "sub.txt" | head -n 1)")
+    python3 - "$tok_dir" << 'PY_CHK_XRAY_SUBS'
+import base64, json, os, sys, urllib.parse
+td = sys.argv[1]
+sub_lines = base64.b64decode(open(os.path.join(td, "sub.txt")).read().strip()).decode("utf-8").splitlines()
+sr_lines = base64.b64decode(open(os.path.join(td, "shadowrocket.txt")).read().strip()).decode("utf-8").splitlines()
+portal = open(os.path.join(td, "portal.html"), encoding="utf-8").read()
+
+vless_lines = [l for l in sub_lines if l.startswith("vless://")]
+assert len(vless_lines) == 2, f"Expected 2 vless:// links (Direct + CDN), got {vless_lines}"
+assert any("api.example.org:443" in l for l in vless_lines)
+assert any("cdn.example.org:443" in l for l in vless_lines)
+
+for vl in vless_lines:
+    u = urllib.parse.urlparse(vl)
+    qs = urllib.parse.parse_qs(u.query)
+    assert qs["type"] == ["xhttp"]
+    assert qs["security"] == ["tls"]
+    assert qs["mode"] == ["packet-up"]
+    extra = json.loads(qs["extra"][0])
+    assert extra["scMaxEachPostBytes"] == 1000000
+    assert extra["xmux"]["maxConcurrency"] == "16-32"
+    assert extra["xmux"]["maxConnections"] == 0
+
+assert len([l for l in sr_lines if l.startswith("vless://")]) == 2
+assert "Xray VLESS + XHTTP" in portal and "Copy XHTTP Direct" in portal and "Copy XHTTP CDN" in portal
+PY_CHK_XRAY_SUBS
+}

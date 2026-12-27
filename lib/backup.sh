@@ -48,6 +48,9 @@ create_backup() {
         "var/lib/angum-certs" \
         "etc/systemd/system/angum-naive.service" \
         "var/www/angum-decoy" \
+        "var/www/angum-decoy-xray" \
+        "var/www/angum-decoy-cdn" \
+        "etc/systemd/system/angum-xray.service" \
         "etc/nginx/sites-available/angum-decoy.conf" \
         "etc/nginx/angum-subs.inc" \
         "etc/nginx/conf.d/angum-subs-map.conf" \

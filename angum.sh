@@ -7,7 +7,7 @@
 ANGUM_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 ANGUM_ROOT="$(cd "$(dirname "$ANGUM_SELF")" && pwd)"
 
-for _angum_mod in core vps awg naive openflux tunnels singbox watchdog clients backup diag updates cli api bot; do
+for _angum_mod in core vps awg naive xray openflux tunnels singbox watchdog clients backup diag updates cli api bot; do
     if [ ! -f "${ANGUM_ROOT}/lib/${_angum_mod}.sh" ]; then
         echo "Ошибка: отсутствует модуль ${ANGUM_ROOT}/lib/${_angum_mod}.sh" >&2
         exit 1
@@ -37,7 +37,7 @@ CLI_MODE=0
 _angum_skip_lock=0
 if [ "${1:-}" = "api" ]; then
     case "${2:-}" in
-        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check|node-info)
+        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check|node-info|xray-info)
             _angum_skip_lock=1
             ;;
     esac
@@ -64,9 +64,11 @@ while true; do
 
     HAS_AWG=0
     HAS_NAIVE=0
+    HAS_XRAY=0
     HAS_OPENFLUX=0
     [ -f "$WG_CONF" ] && HAS_AWG=1
     [ -f "$NAIVE_CADDYFILE" ] && HAS_NAIVE=1
+    [ -f "$XRAY_CONF" ] && HAS_XRAY=1
     [ -f "$OPENFLUX_CONF" ] && HAS_OPENFLUX=1
 
     # 1. Если не установлен ни один протокол
@@ -159,6 +161,17 @@ PY_EOF
 )
     fi
 
+    if [ "$HAS_XRAY" -eq 1 ]; then
+        IFS='|' read -r XRAY_TOTAL XRAY_ONLINE XRAY_PAUSED <<< "$(get_xray_clients_counts)"
+        local_cdn_tag=""
+        [ -n "${XRAY_CDN_DOMAIN:-}" ] && local_cdn_tag=" + CDN"
+        if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
+            XRAY_HEADER="${GREEN}РАБОТАЕТ (${XRAY_DOMAIN:-?}${local_cdn_tag})${NC}"
+        else
+            XRAY_HEADER="${RED}ОСТАНОВЛЕН (${XRAY_DOMAIN:-?}${local_cdn_tag})${NC}"
+        fi
+    fi
+
     if [ "$HAS_OPENFLUX" -eq 1 ]; then
         IFS='|' read -r OF_TOTAL OF_ONLINE OF_PAUSED <<< "$(get_openflux_clients_counts)"
         OF_RUNNING=$(_of_active_instances_count)
@@ -181,6 +194,7 @@ PY_EOF
     TITLE_PARTS=()
     [ "$HAS_AWG" -eq 1 ]      && TITLE_PARTS+=("AWG 3.1")
     [ "$HAS_NAIVE" -eq 1 ]    && TITLE_PARTS+=("NaiveProxy")
+    [ "$HAS_XRAY" -eq 1 ]     && TITLE_PARTS+=("Xray XHTTP")
     [ "$HAS_OPENFLUX" -eq 1 ] && TITLE_PARTS+=("OpenFlux")
     HEADER_TITLE="Angum - $(IFS='/'; echo "${TITLE_PARTS[*]}" | sed 's|/| / |g')"
 
@@ -190,6 +204,7 @@ PY_EOF
 
     [ "$HAS_AWG" -eq 1 ]      && echo -e " AmneziaWG 3.1: $AWGSTATUS"
     [ "$HAS_NAIVE" -eq 1 ]    && echo -e " NaiveProxy:    $NAIVE_HEADER"
+    [ "$HAS_XRAY" -eq 1 ]     && echo -e " Xray (XHTTP):  $XRAY_HEADER"
     [ "$HAS_OPENFLUX" -eq 1 ] && echo -e " OpenFlux:      $OPENFLUX_HEADER"
     echo -e " IP выхода:     ${GREEN}${EXIT_IP_HEADER}${NC}"
     [ -n "$SEC_EXIT_IP_HEADER" ] && echo -e " IP сайтов:     ${GREEN}${SEC_EXIT_IP_HEADER}${NC}"
@@ -200,6 +215,9 @@ PY_EOF
     fi
     if [ "$HAS_NAIVE" -eq 1 ]; then
         echo -e " Клиенты Naive: Всего: ${YELLOW}${NAIVE_TOTAL}${NC} | Онлайн: ${GREEN}${NAIVE_ONLINE}${NC} | Пауза: ${YELLOW}${NAIVE_PAUSED}${NC}"
+    fi
+    if [ "$HAS_XRAY" -eq 1 ]; then
+        echo -e " Клиенты Xray:  Всего: ${YELLOW}${XRAY_TOTAL}${NC} | Онлайн: ${GREEN}${XRAY_ONLINE}${NC} | Пауза: ${YELLOW}${XRAY_PAUSED}${NC}"
     fi
     if [ "$HAS_OPENFLUX" -eq 1 ]; then
         echo -e " Клиенты OF:    Всего: ${YELLOW}${OF_TOTAL}${NC} | Онлайн: ${GREEN}${OF_ONLINE}${NC} | Пауза: ${YELLOW}${OF_PAUSED}${NC}"
@@ -221,6 +239,11 @@ PY_EOF
     fi
     if [ "$HAS_NAIVE" -eq 1 ]; then
         menu_actions+=("naive_server_menu");     echo " ${#menu_actions[@]}. Настройки NaiveProxy и сайта-заглушки"
+        if [ "$HAS_XRAY" -eq 1 ]; then
+            menu_actions+=("xray_server_menu");  echo " ${#menu_actions[@]}. Настройки Xray (XHTTP)"
+        else
+            menu_actions+=("xray_server_menu");  echo " ${#menu_actions[@]}. Xray (XHTTP) — установить / настроить"
+        fi
     fi
     if [ "$HAS_OPENFLUX" -eq 1 ]; then
         menu_actions+=("openflux_server_menu");  echo " ${#menu_actions[@]}. Настройки OpenFlux (белые списки)"
