@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.5)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.7)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -664,7 +664,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.8.5"))
+        ver = html.escape(str(d.get("version") or "v4.8.7"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
