@@ -106,7 +106,7 @@ AWG
     [ "$(basename "$(readlink -f "$ANGUM_CURRENT_LINK")")" = "v4.6.0" ]
 }
 
-@test "rebuild_client_subscriptions generates Throne JSON, Incy JSON, Shadowrocket http2://, UA map, QR cache, and syncs GitHub client-routing rules" {
+@test "rebuild_client_subscriptions generates Throne JSON, Incy Base64 (incy.txt), themed portal with deeplinks, UA map without Shadowrocket, and syncs routing rules" {
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     cat << 'QR' > "$BATS_TEST_TMPDIR/bin/qrencode"
 #!/bin/sh
@@ -205,22 +205,26 @@ PY_SYNC_TEST
     [ -f "$NGINX_SUBS_MAP" ]
     grep -q 'Throne|NekoRay' "$NGINX_SUBS_MAP"
     grep -q 'Incy' "$NGINX_SUBS_MAP"
-    grep -q 'Shadowrocket' "$NGINX_SUBS_MAP"
+    grep -q '"incy.txt"' "$NGINX_SUBS_MAP"
+    ! grep -qi 'Shadowrocket' "$NGINX_SUBS_MAP"
     grep -q '\$angum_sub_file' "$NGINX_SUBS_INC"
     grep -q '/throne' "$NGINX_SUBS_INC"
     grep -q '/incy' "$NGINX_SUBS_INC"
-    grep -q '/shadowrocket' "$NGINX_SUBS_INC"
+    ! grep -qi 'shadowrocket' "$NGINX_SUBS_INC"
     [ -f "$SUBS_DIR/.qr_cache.json" ]
 
     local tok_dir
     tok_dir=$(dirname "$(find "$SUBS_DIR" -maxdepth 2 -name "throne.json" | head -n 1)")
     [ -f "$tok_dir/throne.json" ]
-    [ -f "$tok_dir/incy.json" ]
-    [ -f "$tok_dir/shadowrocket.txt" ]
+    [ -f "$tok_dir/incy.txt" ]
+    [ ! -f "$tok_dir/incy.json" ]
+    [ ! -f "$tok_dir/shadowrocket.txt" ]
 
-    python3 - "$tok_dir" << 'PY_CHK_SUBS'
+    python3 - "$tok_dir" "${ANGUM_ROOT}/py" << 'PY_CHK_SUBS'
 import base64, json, os, sys
-td = sys.argv[1]
+td, py_root = sys.argv[1:3]
+sys.path.insert(0, py_root)
+from decoy_personalize import generate_palette
 
 th = json.load(open(os.path.join(td, "throne.json"), encoding="utf-8"))
 ob_types = {o["type"] for o in th["outbounds"]}
@@ -229,15 +233,21 @@ wg_ob = next(o for o in th["outbounds"] if o["type"] == "wireguard")
 assert wg_ob["amnezia"]["jc"] == 6 and wg_ob["amnezia"]["s1"] == 18
 assert any("gosuslugi.ru" in r.get("domain_suffix", []) for r in th["route"]["rules"])
 
-inc = json.load(open(os.path.join(td, "incy.json"), encoding="utf-8"))
-assert inc["client"] == "incy" and len(inc["nodes"]) == 1
-assert inc["nodes"][0]["protocol"] == "amneziawg-3.1"
-assert inc["nodes"][0]["obfuscation"]["Jc"] == "6"
-assert "gosuslugi.ru" in inc["routing"]["direct_domains"]
-assert "youtube.com" in inc["routing"]["proxy_domains"]
+inc_lines = base64.b64decode(open(os.path.join(td, "incy.txt")).read().strip()).decode("utf-8").splitlines()
+assert len(inc_lines) == 1 and inc_lines[0].startswith("amneziawg://"), f"Unexpected incy.txt: {inc_lines}"
+awg_b64_part = inc_lines[0].split("://", 1)[1].split("#", 1)[0]
+awg_b64_part += "=" * (-len(awg_b64_part) % 4)
+awg_decoded = base64.urlsafe_b64decode(awg_b64_part).decode("utf-8")
+assert "Jc = 6" in awg_decoded and "S1 = 18" in awg_decoded and "HeaderProtectionKey" in awg_decoded
 
-sr = base64.b64decode(open(os.path.join(td, "shadowrocket.txt")).read().strip()).decode("utf-8")
-assert sr.startswith("http2://") and "@multi.example.org:443?peer=multi.example.org#" in sr
+portal = open(os.path.join(td, "portal.html"), encoding="utf-8").read()
+assert "Open in Karing" in portal and "karing://install-config?url=" in portal
+assert "Open in Throne" in portal and "throne://addsub/" in portal
+assert "Open in Incy" in portal and "incy://import/https://multi.example.org/s/" in portal
+assert "Shadowrocket" not in portal and "shadowrocket" not in portal
+assert "Unified Subscription" not in portal and "Auto-detects" not in portal
+pal = generate_palette("multi.example.org")
+assert pal["bg_950"] in portal and pal["a500"] in portal
 PY_CHK_SUBS
 }
 
@@ -273,7 +283,7 @@ PY_CHK_SUBS
     [ "$css_main" != "$css_cdn" ]
 }
 
-@test "rebuild_client_subscriptions embeds VLESS XHTTP (Direct + CDN, packet-up + xmux) into sub.txt, shadowrocket.txt and portal.html" {
+@test "rebuild_client_subscriptions embeds VLESS XHTTP (Direct + CDN, packet-up + xmux) into sub.txt, incy.txt and portal.html" {
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     cat << 'QR' > "$BATS_TEST_TMPDIR/bin/qrencode"
 #!/bin/sh
@@ -305,7 +315,7 @@ SET
 import base64, json, os, sys, urllib.parse
 td = sys.argv[1]
 sub_lines = base64.b64decode(open(os.path.join(td, "sub.txt")).read().strip()).decode("utf-8").splitlines()
-sr_lines = base64.b64decode(open(os.path.join(td, "shadowrocket.txt")).read().strip()).decode("utf-8").splitlines()
+incy_lines = base64.b64decode(open(os.path.join(td, "incy.txt")).read().strip()).decode("utf-8").splitlines()
 portal = open(os.path.join(td, "portal.html"), encoding="utf-8").read()
 
 vless_lines = [l for l in sub_lines if l.startswith("vless://")]
@@ -324,7 +334,8 @@ for vl in vless_lines:
     assert extra["xmux"]["maxConcurrency"] == "16-32"
     assert extra["xmux"]["maxConnections"] == 0
 
-assert len([l for l in sr_lines if l.startswith("vless://")]) == 2
+assert len([l for l in incy_lines if l.startswith("vless://")]) == 2
+assert not os.path.exists(os.path.join(td, "shadowrocket.txt"))
 assert "Xray VLESS + XHTTP" in portal and "Copy XHTTP Direct" in portal and "Copy XHTTP CDN" in portal
 PY_CHK_XRAY_SUBS
 }

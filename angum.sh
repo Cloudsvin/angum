@@ -37,7 +37,7 @@ CLI_MODE=0
 _angum_skip_lock=0
 if [ "${1:-}" = "api" ]; then
     case "${2:-}" in
-        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check|node-info|xray-info)
+        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check|node-info|xray-info|sharing-info)
             _angum_skip_lock=1
             ;;
     esac

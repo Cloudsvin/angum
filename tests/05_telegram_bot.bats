@@ -235,7 +235,7 @@ assert ids == [111, 222, 555], f"Expected [111, 222, 555], got {ids}"
 PY_TEST_NOTIFY
 }
 
-@test "v4.9.3+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+@test "v4.9.4+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
@@ -300,7 +300,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.3", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.9.4", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
@@ -352,7 +352,7 @@ bot.angum.api = fake_api
 # 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.9.3" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.9.4" in o_txt
 assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
 assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
@@ -433,7 +433,7 @@ assert any("Инженерные настройки Sing-box" in txt for _, _, t
 PY_TEST_V485
 }
 
-@test "v4.9.3 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
+@test "v4.9.4 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$ANGUM_BOT_EPHEMERAL" << 'PY_TEST_V488'
 import http.server, importlib.util, json, os, subprocess, sys, threading, time
 
@@ -468,7 +468,7 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTG)
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{srv.server_address[1]}", ANGUM_BOT_EPHEMERAL=eph_path)
-ev = json.dumps({"event": "angum_updated", "target": "v4.9.3", "detail": "from:v4.8.7"})
+ev = json.dumps({"event": "angum_updated", "target": "v4.9.4", "detail": "from:v4.8.7"})
 r = subprocess.run([sys.executable, bot_py, "--notify", ev, "--config", bot_conf], env=env, capture_output=True, text=True)
 srv.shutdown()
 
@@ -494,7 +494,7 @@ bot.angum.api = lambda *a, **kw: (
                  traffic=dict(dl_bytes=100, ul_bytes=50, total_bytes=150, awg_bytes=150, naive_bytes=0, openflux_bytes=0)),
             dict(name="bob", paused=False, online=False, last_seen=0, limit_gb=0, expire_date="",
                  traffic=dict(dl_bytes=200, ul_bytes=100, total_bytes=300, awg_bytes=0, naive_bytes=300, openflux_bytes=0)),
-        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.3", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
+        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.4", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(awg=dict(installed=True, active=True), naive=dict(installed=True, active=True), openflux=dict(installed=False)))
     )
@@ -517,7 +517,7 @@ assert "\n\n2. " in st_txt, f"Expected blank line before client 2 in stats:\n{st
 PY_TEST_V488
 }
 
-@test "v4.9.3 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
+@test "v4.9.4 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V490'
 import importlib.util, json, sys
 
@@ -543,7 +543,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.3", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
+            ok=True, version="v4.9.4", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(
                 awg=dict(installed=True, active=True),
@@ -620,4 +620,77 @@ assert "<b>Клиенты:</b> <b>12</b> (🟢 онлайн: <b>4</b>)" in hdr_t
 card_txt, _ = bot.render_client_card("ivan")
 assert "✅ Включён" in card_txt and "🟢 Активен" not in card_txt and "⚪ Не подключался" in card_txt, f"Unexpected card: {card_txt}"
 PY_TEST_V490
+}
+
+@test "v4.9.4 bot: UDP GRO toggle in AWG menu, Anti-Sharing menu & Owner ACL, and sharing alert notifications" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V494'
+import importlib.util, json, sys
+
+bot_py, bot_conf = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V494_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111, 222],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}, "222": {"name": "Admin", "role": "admin"}},
+    notifications=True, invites={},
+)
+mod.save_bot_config(bot_conf, cfg)
+bot = mod.AngumBot(bot_conf)
+
+edited = []
+alerts = []
+bot.tg.edit_message = lambda cid, mid, txt, **kw: (edited.append((cid, mid, txt, kw)), {"ok": True})[1]
+bot.tg.answer_callback = lambda cid, txt="", show_alert=False: (alerts.append((txt, show_alert)), {"ok": True})[1]
+
+state = {"udp_gro": False, "shr_on": True, "max_ips": 3, "pause_min": 15}
+def fake_api(*args, **kw):
+    cmd = args[0]
+    if cmd == "awg-info":
+        return dict(ok=True, installed=True, active=True, endpoint="1.2.3.4", port=51820, subnet="10.90.0.0/16", dns="1.1.1.1", s1="18", s2="18", s3="18", s4="18", jc="6", jmin="15", jmax="60", cps_set=False, cps_profile="Не используются", udp_gro=state["udp_gro"])
+    if cmd == "awg-udp-gro":
+        state["udp_gro"] = not state["udp_gro"]
+        return fake_api("awg-info")
+    if cmd == "sharing-info":
+        return dict(ok=True, enabled=state["shr_on"], max_ips=state["max_ips"], pause_min=state["pause_min"], paused_clients=[])
+    if cmd == "sharing-set":
+        if "--enabled" in args:
+            state["shr_on"] = not state["shr_on"]
+        if "--max-ips" in args:
+            state["max_ips"] = int(args[args.index("--max-ips") + 1])
+        return fake_api("sharing-info")
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+# 1. AWG menu shows UDP GRO & toggles it
+txt_a, kb_a = bot.render_awg_menu()
+assert "UDP GRO Forwarding" in txt_a and "ВЫКЛ" in txt_a
+assert any(b["callback_data"] == "awg:gro" for r in kb_a["inline_keyboard"] for b in r)
+bot.handle_callback({"id": "c1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "awg:gro"})
+assert state["udp_gro"] is True and "ВКЛ" in edited[-1][2]
+
+# 2. Maintenance menu has shr:menu, Owner can open it, regular Admin is blocked
+_, kb_m = bot.render_maintenance_menu()
+assert any(b["callback_data"] == "shr:menu" for r in kb_m["inline_keyboard"] for b in r)
+bot.handle_callback({"id": "c2", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": "shr:menu"})
+assert alerts and alerts[-1][1] is True
+
+bot.handle_callback({"id": "c3", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "shr:ips:4"})
+assert state["max_ips"] == 4 and "≥ 4 IP" in edited[-1][2]
+
+# 3. Sharing notification formatting in run_notify
+sent = []
+orig_send = mod.TelegramAPI.send_message
+mod.TelegramAPI.send_message = lambda self_tg, cid, txt, **kw: (sent.append((cid, txt)), {"ok": True, "result": {"message_id": 10}})[1]
+try:
+    rc = mod.run_notify(bot_conf, json.dumps({"event": "client_auto_paused", "target": "bob", "detail": "sharing:3:15:1.1.1.1,2.2.2.2,3.3.3.3"}))
+    assert rc == 0 and any("Анти-шеринг" in t and "1.1.1.1,2.2.2.2,3.3.3.3" in t and "15 мин." in t for _, t in sent)
+    sent.clear()
+    rc2 = mod.run_notify(bot_conf, json.dumps({"event": "client_auto_resumed", "target": "bob", "detail": "sharing_expired"}))
+    assert rc2 == 0 and any("временной паузы анти-шеринга" in t for _, t in sent)
+finally:
+    mod.TelegramAPI.send_message = orig_send
+PY_TEST_V494
 }

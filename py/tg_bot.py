@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.3)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.4)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -593,14 +593,36 @@ def run_notify(config_path: str, raw_payload: str) -> int:
     admin_msg = ""
     client_msg = ""
     if ev_type == "client_auto_paused":
-        reason_ru = "исчерпана месячная квота трафика" if detail == "quota" else (
-            "истёк срок действия" if detail == "expired" else detail
-        )
-        admin_msg = f"⚠️ <b>Авто-пауза клиента</b>\nКлиент: <code>{html.escape(target)}</code>\nПричина: {html.escape(reason_ru)}"
-        client_msg = f"⏸ <b>Доступ приостановлен</b>\nПрофиль: <code>{html.escape(target)}</code>\nПричина: {html.escape(reason_ru)}."
+        if detail.startswith("sharing:"):
+            sp = detail.split(":", 3)
+            ip_cnt = sp[1] if len(sp) > 1 else "3+"
+            p_min = sp[2] if len(sp) > 2 else "15"
+            ip_list = sp[3] if len(sp) > 3 else ""
+            admin_msg = (
+                f"🚨 <b>Анти-шеринг: авто-пауза клиента</b>\n"
+                f"Клиент: <code>{html.escape(target)}</code>\n"
+                f"Одновременных IP: <b>{html.escape(ip_cnt)}</b>\n"
+                + (f"IP-адреса: <code>{html.escape(ip_list)}</code>\n" if ip_list else "")
+                + f"Временная пауза: <b>{html.escape(p_min)} мин.</b>"
+            )
+            client_msg = (
+                f"⏸ <b>Доступ временно приостановлен ({html.escape(p_min)} мин.)</b>\n"
+                f"Профиль: <code>{html.escape(target)}</code>\n"
+                f"Причина: превышено число одновременных устройств ({html.escape(ip_cnt)} IP)."
+            )
+        else:
+            reason_ru = "исчерпана месячная квота трафика" if detail == "quota" else (
+                "истёк срок действия" if detail == "expired" else detail
+            )
+            admin_msg = f"⚠️ <b>Авто-пауза клиента</b>\nКлиент: <code>{html.escape(target)}</code>\nПричина: {html.escape(reason_ru)}"
+            client_msg = f"⏸ <b>Доступ приостановлен</b>\nПрофиль: <code>{html.escape(target)}</code>\nПричина: {html.escape(reason_ru)}."
     elif ev_type == "client_auto_resumed":
-        admin_msg = f"✅ <b>Авто-возобновление клиента</b>\nКлиент: <code>{html.escape(target)}</code>\nПричина: новый расчётный месяц (квота сброшена)"
-        client_msg = f"▶️ <b>Доступ возобновлён!</b>\nПрофиль <code>{html.escape(target)}</code> снова активен (квота на новый месяц сброшена)."
+        if detail == "sharing_expired":
+            admin_msg = f"✅ <b>Авто-возобновление клиента</b>\nКлиент: <code>{html.escape(target)}</code>\nПричина: истекло время временной паузы анти-шеринга"
+            client_msg = f"▶️ <b>Доступ возобновлён!</b>\nПрофиль <code>{html.escape(target)}</code> снова активен."
+        else:
+            admin_msg = f"✅ <b>Авто-возобновление клиента</b>\nКлиент: <code>{html.escape(target)}</code>\nПричина: новый расчётный месяц (квота сброшена)"
+            client_msg = f"▶️ <b>Доступ возобновлён!</b>\nПрофиль <code>{html.escape(target)}</code> снова активен (квота на новый месяц сброшена)."
     elif ev_type == "angum_updated":
         admin_msg = f"🚀 <b>Angum обновлён</b>\nНовая версия: <code>{html.escape(target)}</code> ({html.escape(detail)})"
     else:
@@ -751,7 +773,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.9.3"))
+        ver = html.escape(str(d.get("version") or "v4.9.4"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -1055,6 +1077,7 @@ class AngumBot:
             f"S1–S4: <code>{d.get('s1')}, {d.get('s2')}, {d.get('s3')}, {d.get('s4')}</code>",
             f"Junk: <code>Jc={d.get('jc')}, Jmin={d.get('jmin')}, Jmax={d.get('jmax')}</code>",
             f"Сигнатуры CPS: <b>{cps}</b>",
+            f"UDP GRO Forwarding: <b>{'🟢 ВКЛ' if d.get('udp_gro') else '⚪ ВЫКЛ'}</b>",
         ]
         toggle_btn = (
             {"text": "⏹ Остановить AWG", "callback_data": "awg:tog:stop"}
@@ -1067,6 +1090,7 @@ class AngumBot:
              {"text": "🌍 Endpoint", "callback_data": "awg:ep"},
              {"text": "🧭 DNS", "callback_data": "awg:dns"}],
             [{"text": "🔄 Перезапустить AWG", "callback_data": "awg:tog:restart"}, toggle_btn],
+            [{"text": "🔀 UDP GRO: " + ("Выкл" if d.get("udp_gro") else "Вкл"), "callback_data": "awg:gro"}],
             [{"text": "⬆️ Обновить модуль ядра и утилиты AWG 3.1", "callback_data": "awg:upd"}],
             [{"text": "🗑 Удалить AmneziaWG 3.1", "callback_data": "awg:unq"}],
             [{"text": "🏠 Меню", "callback_data": "m:home"}],
@@ -1590,13 +1614,41 @@ class AngumBot:
                 [{"text": "⬆️ Обновления компонентов", "callback_data": "upd:menu"},
                  {"text": "📜 Логи служб", "callback_data": "log:menu"}],
                 [{"text": "🛡 Защита VPS (SSH/F2B)", "callback_data": "vps:menu"},
-                 {"text": "⚡ OpenFlux", "callback_data": "of:menu"}],
+                 {"text": "🔒 Анти-шеринг", "callback_data": "shr:menu"}],
+                [{"text": "⚡ OpenFlux", "callback_data": "of:menu"}],
                 [{"text": "🔁 Рестарт служб", "callback_data": "rst:menu"},
                  {"text": "🔄 Reboot VPS", "callback_data": "mnt:rebq"}],
                 [{"text": "🏠 Меню", "callback_data": "m:home"}],
             ]
         }
         return txt, kb
+
+    def render_sharing_menu(self, data: dict = None):
+        d = data or self.angum.api("sharing-info")
+        if not d.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]
+            }
+        en = bool(d.get("enabled", True))
+        max_ips = int(d.get("max_ips", 3) or 3)
+        p_min = int(d.get("pause_min", 15) or 15)
+        paused = d.get("paused_clients") or []
+        lines = [
+            "🔒 <b>Контроль шеринга подписок (по одновременным IP)</b>\n",
+            f"Статус: <b>{'🟢 ВКЛЮЧЁН' if en else '⚪ ОТКЛЮЧЁН'}</b>",
+            f"Порог срабатывания: <b>≥ {max_ips} IP</b> (за 120 сек.)",
+            f"Временная авто-пауза: <b>{p_min} мин.</b> (+ алерт в бот)",
+        ]
+        if paused:
+            p_list = ", ".join(f"<code>{html.escape(x['name'])}</code> (~{max(1, int(x.get('resume_in_sec', 0)) // 60)}м)" for x in paused)
+            lines.append(f"\nНа паузе сейчас: {p_list}")
+        kb = [
+            [{"text": "⏸ Отключить защиту" if en else "▶️ Включить защиту", "callback_data": "shr:tog"}],
+            [{"text": f"{'✅ ' if max_ips == n else ''}{n} IP", "callback_data": f"shr:ips:{n}"} for n in (2, 3, 4, 5)],
+            [{"text": f"{'✅ ' if p_min == m else ''}{m} мин", "callback_data": f"shr:min:{m}"} for m in (5, 15, 30, 60)],
+            [{"text": "🔄 Обновить", "callback_data": "shr:menu"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}],
+        ]
+        return "\n".join(lines), {"inline_keyboard": kb}
 
     def render_backups_list_menu(self, data: dict = None):
         d = data or self.angum.api("backups-list")
@@ -2319,7 +2371,7 @@ class AngumBot:
             return
 
         is_own = self.is_owner(uid)
-        owner_only_prefixes = ("awg:", "nv:", "xr:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:")
+        owner_only_prefixes = ("awg:", "nv:", "xr:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:", "shr:")
         if data in ("m:diag", "m:diagfix", "cl:delallq", "cl:delall") or data.startswith(owner_only_prefixes):
             if not is_own:
                 self.tg.answer_callback(cb_id, "⛔ Доступно только Владельцу (Owner)", show_alert=True)
@@ -2634,6 +2686,10 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "obf":
                 txt, kb = self.render_awg_obf_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "gro":
+                res = self.angum.api("awg-udp-gro", "toggle")
+                txt, kb = self.render_awg_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "obfr":
                 self.tg.edit_message(chat_id, msg_id, "⏳ <i>Генерация и проверка новых параметров через ядро AWG 3.1...</i>")
@@ -3353,6 +3409,25 @@ class AngumBot:
                 logs = html.escape(str(res.get("logs", "") or "(пусто)"))[-3500:] if res.get("ok") else html.escape(str(res.get("error", "")))
                 kb = {"inline_keyboard": [[{"text": "🔄 Обновить", "callback_data": f"log:{act}"}, {"text": "⬅️ Логи", "callback_data": "log:menu"}]]}
                 self.tg.edit_message(chat_id, msg_id, f"📜 <b>Логи: <code>{html.escape(act)}</code></b>\n\n<pre>{logs}</pre>", reply_markup=kb)
+
+        elif data.startswith("shr:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else "menu"
+            if act == "menu":
+                txt, kb = self.render_sharing_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "tog":
+                res = self.angum.api("sharing-set", "--enabled", "toggle")
+                txt, kb = self.render_sharing_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "ips" and len(parts) > 2:
+                res = self.angum.api("sharing-set", "--max-ips", parts[2])
+                txt, kb = self.render_sharing_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "min" and len(parts) > 2:
+                res = self.angum.api("sharing-set", "--pause-min", parts[2])
+                txt, kb = self.render_sharing_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
 
         elif data.startswith("vps:"):
             parts = data.split(":")

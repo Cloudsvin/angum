@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.8.8).
+Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.9.4).
 Builds per-client static subscription artifacts served by Nginx:
-  - /s/<tok>              -> Auto-selected by User-Agent / ?format= (Karing, Shadowrocket, Throne, Incy, Browser Portal)
-  - /s/<tok>/portal       -> Standalone HTML portal with cached SVG QR codes & copy buttons
+  - /s/<tok>              -> Auto-selected by User-Agent / ?format= (Karing, Throne, Incy, Browser Portal)
+  - /s/<tok>/portal       -> Standalone HTML portal styled to match decoy palette with cached SVG QR codes
   - /s/<tok>/throne       -> Sing-box JSON profile for Throne (Naive + AWG 3.1 + GitHub client-routing/throne/rules.json)
-  - /s/<tok>/incy         -> Structured AWG 3.1 JSON profile for Incy (+ GitHub client-routing/incy/rules.json)
-  - /s/<tok>/shadowrocket -> Base64 subscription with http2:// scheme for Shadowrocket
+  - /s/<tok>/incy         -> Base64 URI subscription for Incy (VLESS XHTTP + AmneziaWG 3.1 amneziawg://)
   - /s/<tok>/awg.conf     -> Raw AmneziaWG 3.1 .conf
   - /s/<tok>/awg.vpn      -> Raw vpn:// URI for AmneziaVPN
 """
@@ -32,6 +31,10 @@ if PY_ROOT not in sys.path:
     sys.path.insert(0, PY_ROOT)
 
 from angum.routing_rules import load_client_routing_rules
+try:
+    from decoy_personalize import generate_palette as _decoy_generate_palette
+except Exception:
+    _decoy_generate_palette = None
 
 
 def fmt_b(b: float) -> str:
@@ -160,13 +163,32 @@ def make_xray_vless_uri(
     return f"vless://{xray_uuid}@{domain}:{int(port or 443)}?{q}#{frag}"
 
 
-def make_shadowrocket_naive_uri(user: str, password: str, domain: str, port: int, label: str) -> str:
-    """Shadowrocket expects http2://<base64(user:pass)>@host:port?peer=host#<label>."""
-    if not (user and password and domain):
+def make_incy_awg_uri(raw_awg_conf: str, label: str) -> str:
+    """Build amneziawg://<url-safe-base64(.conf)>#<label> URI for Incy subscription import."""
+    raw = (raw_awg_conf or "").strip()
+    if not raw:
         return ""
-    creds = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
-    frag = urllib.parse.quote(label or f"Naive-{user}", safe="-_.")
-    return f"http2://{creds}@{domain}:{port}?peer={domain}#{frag}"
+    b64 = base64.urlsafe_b64encode((raw + "\n").encode("utf-8")).decode("ascii").rstrip("=")
+    frag = urllib.parse.quote(label or "AWG", safe="-_.")
+    return f"amneziawg://{b64}#{frag}"
+
+
+def build_incy_sub_lines(client_name: str, nodes: list) -> list:
+    """Build URI lines supported by Incy (VLESS XHTTP Direct/CDN + AmneziaWG 3.1)."""
+    lines = []
+    for idx, node in enumerate(nodes):
+        if node.get("xray_direct_uri"):
+            lines.append(node["xray_direct_uri"])
+        if node.get("xray_cdn_uri"):
+            lines.append(node["xray_cdn_uri"])
+        raw_awg = node.get("awg_conf_raw", "")
+        if raw_awg:
+            n_lbl = node.get("label") or f"node{idx + 1}"
+            lbl = f"AWG-{n_lbl}-{client_name}" if n_lbl else f"AWG-{client_name}"
+            awg_u = make_incy_awg_uri(raw_awg, lbl)
+            if awg_u:
+                lines.append(awg_u)
+    return lines
 
 
 def build_throne_profile(client_name: str, nodes: list, routing_rules: dict) -> dict:
@@ -299,53 +321,6 @@ def build_throne_profile(client_name: str, nodes: list, routing_rules: dict) -> 
     }
 
 
-def build_incy_profile(client_name: str, nodes: list, routing_rules: dict, userinfo_hdr: str) -> dict:
-    """
-    Generate structured AWG 3.1 + client routing subscription profile for Incy.
-    Supports both 1 local node and multi-node deployments cleanly.
-    """
-    incy_nodes = []
-    for idx, node in enumerate(nodes):
-        awg = node.get("awg_parsed") or {}
-        if not (awg.get("endpoint") and awg.get("private_key")):
-            continue
-        incy_nodes.append({
-            "id": node.get("id") or f"node{idx + 1}",
-            "name": node.get("label") or f"AWG - {client_name}",
-            "protocol": "amneziawg-3.1",
-            "endpoint": awg["endpoint"],
-            "port": int(awg.get("port", 51820) or 51820),
-            "address": awg.get("address") or [],
-            "private_key": awg["private_key"],
-            "server_public_key": awg.get("server_public_key", ""),
-            "preshared_key": awg.get("preshared_key", ""),
-            "mtu": int(awg.get("mtu", 1280) or 1280),
-            "dns": awg.get("dns") or ["1.1.1.1", "1.0.0.1"],
-            "allowed_ips": awg.get("allowed_ips") or ["0.0.0.0/0"],
-            "persistent_keepalive": awg.get("persistent_keepalive", "20-30"),
-            "obfuscation": awg.get("obfuscation") or {},
-            "raw_conf": node.get("awg_conf_raw", ""),
-            "vpn_uri": node.get("awg_vpn_uri", ""),
-        })
-
-    return {
-        "schema": 1,
-        "client": "incy",
-        "profile_title": f"Angum - {client_name}",
-        "subscription_userinfo": userinfo_hdr,
-        "nodes": incy_nodes,
-        "routing": {
-            "mode": str(routing_rules.get("mode", "bypass_direct")),
-            "direct_domains": list(routing_rules.get("direct_domains") or []),
-            "proxy_domains": list(routing_rules.get("proxy_domains") or []),
-            "block_domains": list(routing_rules.get("block_domains") or []),
-            "direct_cidrs": list(routing_rules.get("direct_cidrs") or []),
-            "proxy_cidrs": list(routing_rules.get("proxy_cidrs") or []),
-            "rules": list(routing_rules.get("rules") or []),
-        },
-    }
-
-
 def write_nginx_subs_map(map_path: str) -> bool:
     """Write http-level Nginx map for User-Agent & ?format= smart subscription routing."""
     if not map_path:
@@ -356,9 +331,8 @@ def write_nginx_subs_map(map_path: str) -> bool:
     map_conf = """# Auto-generated by Angum — Smart Subscription User-Agent Routing
 map $http_user_agent $angum_ua_variant {
     default                                                     "sub.txt";
-    ~*Shadowrocket                                              "shadowrocket.txt";
     ~*(Throne|NekoRay)                                          "throne.json";
-    ~*Incy                                                      "incy.json";
+    ~*Incy                                                      "incy.txt";
     ~*(Karing|NekoBox|v2ray|Happ|sing-box|Clash|Mihomo|Exclave) "sub.txt";
     ~*Mozilla                                                   "portal.html";
 }
@@ -367,9 +341,8 @@ map $arg_format $angum_sub_file {
     default         $angum_ua_variant;
     "raw"           "sub.txt";
     "karing"        "sub.txt";
-    "shadowrocket"  "shadowrocket.txt";
     "throne"        "throne.json";
-    "incy"          "incy.json";
+    "incy"          "incy.txt";
     "portal"        "portal.html";
 }
 """
@@ -537,7 +510,6 @@ def build_subscriptions_for_local_server(
                     of_links[entry] = lnk
 
     throne_rules = load_client_routing_rules("throne", client_routing_dir, bundled_routing_dir)
-    incy_rules = load_client_routing_rules("incy", client_routing_dir, bundled_routing_dir)
     use_ua_map = write_nginx_subs_map(nginx_map)
 
     os.makedirs(subs_dir, exist_ok=True)
@@ -585,13 +557,11 @@ def build_subscriptions_for_local_server(
         sub_url = f"https://{domain}/s/{tok}"
         throne_url = f"https://{domain}/s/{tok}/throne"
         incy_url = f"https://{domain}/s/{tok}/incy"
-        sr_url = f"https://{domain}/s/{tok}/shadowrocket"
         awg_dl_url = f"https://{domain}/s/{tok}/awg.conf"
 
         n_pass = naive_pass.get(c, "")
         naive_label = f"Naive-{node_label}-{c}" if node_label else f"Naive-{c}"
         naive_uri = f"naive+https://{c}:{n_pass}@{domain}:{nport}?padding=true#{urllib.parse.quote(naive_label, safe='-_')}" if n_pass else ""
-        sr_naive_uri = make_shadowrocket_naive_uri(c, n_pass, domain, int(nport or 443), naive_label) if n_pass else ""
 
         xr_active = bool(xray_conf and os.path.isfile(xray_conf) and xray_domain and xray_path)
         xr_uuid = str(m.get("xray_uuid", "") or "").strip() if xr_active else ""
@@ -631,13 +601,14 @@ def build_subscriptions_for_local_server(
                 f.write(awg_uri + "\n")
             os.chmod(os.path.join(c_dir, "awg.vpn"), 0o640)
 
-        # Clean legacy singbox.json if left from older versions
-        old_sb_file = os.path.join(c_dir, "singbox.json")
-        if os.path.exists(old_sb_file):
-            try:
-                os.remove(old_sb_file)
-            except OSError:
-                pass
+        # Clean legacy subscription files from older versions
+        for legacy_fn in ("singbox.json", "shadowrocket.txt", "incy.json"):
+            old_f = os.path.join(c_dir, legacy_fn)
+            if os.path.exists(old_f):
+                try:
+                    os.remove(old_f)
+                except OSError:
+                    pass
 
         # Normalized multi-node list (1 local node in standalone; N nodes in Stage 2 Master)
         nodes_list = [{
@@ -662,26 +633,19 @@ def build_subscriptions_for_local_server(
             f.write(sub_b64)
         os.chmod(os.path.join(c_dir, "sub.txt"), 0o640)
 
-        # 2. Shadowrocket Base64 shadowrocket.txt (http2:// + VLESS XHTTP)
-        sr_lines = [u for u in (sr_naive_uri, xray_direct_uri, xray_cdn_uri) if u]
-        sr_b64 = base64.b64encode(("\n".join(sr_lines) + ("\n" if sr_lines else "")).encode("utf-8")).decode("ascii")
-        with open(os.path.join(c_dir, "shadowrocket.txt"), "w", encoding="utf-8") as f:
-            f.write(sr_b64)
-        os.chmod(os.path.join(c_dir, "shadowrocket.txt"), 0o640)
-
-        # 3. Throne Sing-box JSON (Naive + AWG 3.1 + client-routing/throne/rules.json)
+        # 2. Throne Sing-box JSON (Naive + AWG 3.1 + client-routing/throne/rules.json)
         throne_obj = build_throne_profile(c, nodes_list, throne_rules)
         with open(os.path.join(c_dir, "throne.json"), "w", encoding="utf-8") as f:
             json.dump(throne_obj, f, indent=2, ensure_ascii=False)
             f.write("\n")
         os.chmod(os.path.join(c_dir, "throne.json"), 0o640)
 
-        # 4. Incy AWG 3.1 + routing JSON (client-routing/incy/rules.json)
-        incy_obj = build_incy_profile(c, nodes_list, incy_rules, userinfo_hdr)
-        with open(os.path.join(c_dir, "incy.json"), "w", encoding="utf-8") as f:
-            json.dump(incy_obj, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.chmod(os.path.join(c_dir, "incy.json"), 0o640)
+        # 3. Incy Base64 URI subscription (VLESS XHTTP + AmneziaWG 3.1 amneziawg://)
+        incy_lines = build_incy_sub_lines(c, nodes_list)
+        incy_b64 = base64.b64encode(("\n".join(incy_lines) + ("\n" if incy_lines else "")).encode("utf-8")).decode("ascii")
+        with open(os.path.join(c_dir, "incy.txt"), "w", encoding="utf-8") as f:
+            f.write(incy_b64)
+        os.chmod(os.path.join(c_dir, "incy.txt"), 0o640)
 
         # 5. Web Portal HTML
         def qr_block(qid: str, svg_str: str, caption: str, open_by_default: bool = False) -> str:
@@ -696,28 +660,32 @@ def build_subscriptions_for_local_server(
             )
 
         karing_deep = "karing://install-config?url=" + urllib.parse.quote(sub_url, safe="")
+        throne_b64 = base64.b64encode(f"{sub_url}#Angum - {c}".encode("utf-8")).decode("ascii")
+        throne_deep = f"throne://addsub/{throne_b64}"
+        incy_deep = f"incy://import/{incy_url}"
         lim_txt = f"{fmt_b(dl_b + ul_b)} / {limit_gb:g} GiB" if limit_gb > 0 else f"{fmt_b(dl_b + ul_b)} / Unlimited"
         exp_txt = exp_date if exp_date else "No expiration"
 
         cards = []
-        if sub_lines:
+        if sub_lines or incy_lines:
             sub_qr = qr_cache.get_svg(sub_url)
             sub_qr_btn = '<button class="btn" onclick="tqr(\'qr-sub\')">QR Code</button>' if sub_qr else ""
+            incy_btn_html = f'<a class="btn primary" href="{html.escape(incy_deep)}">Open in Incy</a>' if incy_lines else ""
             cards.append(f"""<div class="card">
-              <h3>Unified Subscription (Karing / Throne / Incy / Shadowrocket)</h3>
-              <p class="muted">Auto-detects client app by User-Agent (or use dedicated format links below).</p>
+              <h3>Subscription</h3>
               <div class="row">
                 <a class="btn primary" href="{html.escape(karing_deep)}">Open in Karing</a>
-                <button class="btn" data-copy="{html.escape(sub_url, quote=True)}" data-msg="Subscription URL copied" onclick="cpBtn(this)">Copy Subscription URL</button>
-                {sub_qr_btn}
+                <a class="btn primary" href="{html.escape(throne_deep)}">Open in Throne</a>
+                {incy_btn_html}
               </div>
               <div class="row">
+                <button class="btn" data-copy="{html.escape(sub_url, quote=True)}" data-msg="Subscription URL copied" onclick="cpBtn(this)">Copy Subscription URL</button>
                 <button class="btn" data-copy="{html.escape(throne_url, quote=True)}" data-msg="Throne URL copied" onclick="cpBtn(this)">Throne (JSON)</button>
-                <button class="btn" data-copy="{html.escape(incy_url, quote=True)}" data-msg="Incy URL copied" onclick="cpBtn(this)">Incy (AWG + Rules)</button>
-                <button class="btn" data-copy="{html.escape(sr_url, quote=True)}" data-msg="Shadowrocket URL copied" onclick="cpBtn(this)">Shadowrocket</button>
+                <button class="btn" data-copy="{html.escape(incy_url, quote=True)}" data-msg="Incy URL copied" onclick="cpBtn(this)">Incy (Base64)</button>
+                {sub_qr_btn}
               </div>
               <code class="box">{html.escape(sub_url)}</code>
-              {qr_block("qr-sub", sub_qr, "Scan in Karing / Throne / Incy / Shadowrocket", open_by_default=True)}
+              {qr_block("qr-sub", sub_qr, "Scan in Karing / Throne / Incy", open_by_default=True)}
             </div>""")
         if naive_uri:
             naive_qr = qr_cache.get_svg(naive_uri)
@@ -799,22 +767,24 @@ def build_subscriptions_for_local_server(
 <meta name="robots" content="noindex,nofollow">
 <title>Profile — __CLIENT__</title>
 <style>
-:root{--bg:#0b0f19;--card:#121826;--bd:rgba(148,163,184,.18);--tx:#f1f5f9;--mt:#94a3b8;--ac:#38bdf8;}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:24px 16px}
+:root{--bg:__BG950__; --card:__BG800__; --surface:__BG900__; --bd:rgba(__RGB1__,.22); --bd-soft:rgba(255,255,255,.10); --tx:#f5f5f4; --mt:#a8a29e; --ac:__A500__; --ac-soft:__A300__; --ac-hi:__A400__; --btn-fg:__BTN_FG__;}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse 80% 50% at 50% -10%, rgba(__RGB1__,.15), transparent 65%), var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:24px 16px;min-height:100vh}
 .wrap{max-width:680px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:18px}
-h1{margin:0 0 6px;font-size:1.35rem}h3{margin:0 0 8px;font-size:1rem}.muted{color:var(--mt);font-size:.85rem;margin:0 0 12px}
-.meta{display:flex;flex-wrap:wrap;gap:10px;font-size:.84rem;color:var(--mt)}.pill{padding:4px 10px;border-radius:999px;background:rgba(56,189,248,.12);color:var(--ac);font-weight:600}
+.card{background:var(--card);border:1px solid var(--bd-soft);border-radius:16px;padding:18px;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+h1{margin:0 0 6px;font-size:1.35rem}h3{margin:0 0 8px;font-size:1rem;color:var(--ac-soft)}.muted{color:var(--mt);font-size:.85rem;margin:0 0 12px}
+.meta{display:flex;flex-wrap:wrap;gap:10px;font-size:.84rem;color:var(--mt)}.pill{padding:4px 10px;border-radius:999px;background:rgba(__RGB1__,.14);border:1px solid rgba(__RGB1__,.28);color:var(--ac-hi);font-weight:600}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.btn{display:inline-flex;align-items:center;padding:9px 14px;border-radius:10px;border:1px solid var(--bd);background:#1e293b;color:var(--tx);font-size:.85rem;font-weight:600;text-decoration:none;cursor:pointer}
-.btn.primary{background:var(--ac);color:#0b0f19;border-color:var(--ac)}
-.box{display:block;margin-top:10px;padding:10px;border-radius:10px;background:#090d16;border:1px solid var(--bd);font-family:ui-monospace,monospace;font-size:.76rem;word-break:break-all;color:#cbd5e1}
+.btn{display:inline-flex;align-items:center;padding:9px 14px;border-radius:10px;border:1px solid var(--bd-soft);background:var(--surface);color:var(--tx);font-size:.85rem;font-weight:600;text-decoration:none;cursor:pointer;transition:border-color .15s,opacity .15s}
+.btn:hover{border-color:var(--ac)}
+.btn.primary{background:var(--ac);color:var(--btn-fg);border-color:var(--ac)}
+.btn.primary:hover{opacity:.92}
+.box{display:block;margin-top:10px;padding:10px;border-radius:10px;background:var(--surface);border:1px solid var(--bd-soft);font-family:ui-monospace,monospace;font-size:.76rem;word-break:break-all;color:#d6d3d1}
 .qr-box{display:none;margin-top:12px;text-align:center}
 .qr-box.open{display:block}
 .qr-inner{display:inline-block;background:#fff;padding:12px;border-radius:12px;line-height:0;max-width:100%}
 .qr-inner svg{display:block;width:220px;height:220px;max-width:100%;height:auto}
 .qr-cap{margin-top:6px;font-size:.78rem;color:var(--mt)}
-#t{position:fixed;bottom:18px;right:18px;background:#0f172a;border:1px solid var(--ac);color:#e0f2fe;padding:10px 14px;border-radius:10px;font-size:.85rem;display:none}
+#t{position:fixed;bottom:18px;right:18px;background:var(--surface);border:1px solid var(--ac);color:var(--ac-soft);padding:10px 14px;border-radius:10px;font-size:.85rem;display:none}
 </style>
 </head>
 <body>
@@ -838,8 +808,25 @@ function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('o
 </script>
 </body></html>
 """
+        pal = (
+            _decoy_generate_palette(domain)
+            if (_decoy_generate_palette and domain)
+            else {
+                "bg_950": "#090706", "bg_900": "#120f0d", "bg_800": "#1a1512",
+                "a300": "#fcd34d", "a400": "#fbbf24", "a500": "#f59e0b",
+                "rgb1": "245, 158, 11", "btn_fg": "#090b0f",
+            }
+        )
         portal_html = (
             portal_tpl
+            .replace("__BG950__", pal.get("bg_950", "#090706"))
+            .replace("__BG900__", pal.get("bg_900", "#120f0d"))
+            .replace("__BG800__", pal.get("bg_800", "#1a1512"))
+            .replace("__A300__", pal.get("a300", "#fcd34d"))
+            .replace("__A400__", pal.get("a400", "#fbbf24"))
+            .replace("__A500__", pal.get("a500", "#f59e0b"))
+            .replace("__RGB1__", pal.get("rgb1", "245, 158, 11"))
+            .replace("__BTN_FG__", pal.get("btn_fg", "#090b0f"))
             .replace("__CLIENT__", html.escape(c))
             .replace("__LIM__", html.escape(lim_txt))
             .replace("__EXP__", html.escape(exp_txt))
@@ -890,16 +877,10 @@ function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('o
             f"    alias {c_dir}/throne.json;\n"
             f"}}\n"
             f"location = /s/{tok}/incy {{\n"
-            f"    default_type application/json;\n"
-            f"    add_header Content-Type \"application/json; charset=utf-8\" always;\n"
-            f"{common_hdrs}"
-            f"    alias {c_dir}/incy.json;\n"
-            f"}}\n"
-            f"location = /s/{tok}/shadowrocket {{\n"
             f"    default_type text/plain;\n"
             f"    add_header Content-Type \"text/plain; charset=utf-8\" always;\n"
             f"{common_hdrs}"
-            f"    alias {c_dir}/shadowrocket.txt;\n"
+            f"    alias {c_dir}/incy.txt;\n"
             f"}}"
         )
         if has_awg_conf:

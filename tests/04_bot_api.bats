@@ -454,7 +454,7 @@ PY_V492_STRUCT
 
 @test "v4.9.3 regressions: status clients_unique_online deduplication, traffic_flush xray_month_dl marker, and hot-sync rmu-before-adu" {
     # 1. Verify setup_traffic_accounting uses xray_month_dl marker (not stale angum-limit-actions)
-    grep -q 'grep -q "xray_month_dl" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'grep -q "sharing_guard_v1" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
     ! grep -q 'grep -q "angum-limit-actions" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
 
     # 2. Verify status returns deduplicated clients_unique_online across AWG + Xray
@@ -501,4 +501,41 @@ SET
     grep -q "api rmu .* bob" "$BATS_TEST_TMPDIR/xray_api_calls.log"
     grep -q "api adu " "$BATS_TEST_TMPDIR/xray_api_calls.log"
     ! grep -q "UNEXPECTED_SYSTEMCTL" "$BATS_TEST_TMPDIR/xray_api_calls.log"
+}
+
+@test "v4.9.4: awg-udp-gro API, sharing-info/sharing-set API, Xray access log, and Anti-Sharing >=3 IPs guard" {
+    # 1. awg-udp-gro toggle via API
+    sync_wg_config() { return 0; }
+    systemctl() { return 0; }
+    run angum_api_dispatch awg-info
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["udp_gro"] is False' "$output"
+
+    run angum_api_dispatch awg-udp-gro on
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["udp_gro"] is True' "$output"
+    grep -q "rx-udp-gro-forwarding on rx-gro-list off" "$WG_CONF"
+
+    run angum_api_dispatch awg-udp-gro toggle
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["udp_gro"] is False' "$output"
+    grep -q "rx-udp-gro-forwarding off" "$WG_CONF"
+
+    # 2. sharing-info & sharing-set API
+    run angum_api_dispatch sharing-info
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["enabled"] is True and d["max_ips"]==3 and d["pause_min"]==15' "$output"
+
+    run angum_api_dispatch sharing-set --max-ips 4 --pause-min 30 --enabled off
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["enabled"] is False and d["max_ips"]==4 and d["pause_min"]==30' "$output"
+
+    run angum_api_dispatch sharing-set --enabled on --max-ips 3 --pause-min 15
+    [ "$status" -eq 0 ]
+
+    # 3. Verify naive_stats Go source tracks client IPs and Xray config enables /run/angum-xray-access.log
+    grep -q 'json:"ips,omitempty"' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'header_up X-Real-IP {remote_host}' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q '/run/angum-xray-access.log' "$ANGUM_ROOT/lib/xray.sh"
+    grep -q 'sharing_guard_v1' "$ANGUM_ROOT/lib/clients.sh"
 }

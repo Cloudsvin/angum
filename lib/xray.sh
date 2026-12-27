@@ -388,7 +388,7 @@ if c_dom and c_path:
     inbounds.append(make_xhttp_inbound("vless-xhttp-cdn", int(c_port), c_path, active_clients))
 
 cfg = {
-    "log": {"loglevel": "warning"},
+    "log": {"loglevel": "warning", "access": "/run/angum-xray-access.log"},
     "stats": {},
     "api": {
         "tag": "api",

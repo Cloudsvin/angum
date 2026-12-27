@@ -725,6 +725,45 @@ type userStats struct {
 	ul       atomic.Int64
 	active   atomic.Int64
 	lastSeen atomic.Int64
+	ipMu     sync.Mutex
+	ips      map[string]int64
+}
+
+func (us *userStats) touchIP(ip string, now int64) {
+	if ip == "" {
+		return
+	}
+	us.ipMu.Lock()
+	if us.ips == nil {
+		us.ips = make(map[string]int64)
+	}
+	us.ips[ip] = now
+	us.ipMu.Unlock()
+}
+
+func (us *userStats) recentIPs(now int64, windowSec int64) []string {
+	us.ipMu.Lock()
+	defer us.ipMu.Unlock()
+	if len(us.ips) == 0 {
+		return nil
+	}
+	var out []string
+	for ip, ts := range us.ips {
+		if now-ts <= windowSec {
+			out = append(out, ip)
+		} else {
+			delete(us.ips, ip)
+		}
+	}
+	return out
+}
+
+func extractRemoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	return strings.Trim(host, "[]")
 }
 
 type statsStore struct {
@@ -760,10 +799,11 @@ func (s *statsStore) getOrCreate(user string) *userStats {
 }
 
 type userSnapshot struct {
-	DL       int64 `json:"dl"`
-	UL       int64 `json:"ul"`
-	Active   int64 `json:"active"`
-	LastSeen int64 `json:"last_seen"`
+	DL       int64    `json:"dl"`
+	UL       int64    `json:"ul"`
+	Active   int64    `json:"active"`
+	LastSeen int64    `json:"last_seen"`
+	IPs      []string `json:"ips,omitempty"`
 }
 
 type fileSnapshot struct {
@@ -795,6 +835,7 @@ func (s *statsStore) dump(path string) {
 			UL:       us.ul.Load(),
 			Active:   act,
 			LastSeen: us.lastSeen.Load(),
+			IPs:      us.recentIPs(snap.UpdatedAt, 150),
 		}
 	}
 	s.mu.RUnlock()
@@ -906,6 +947,7 @@ func (ns *NaiveStats) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 	sw := &statsResponseWriter{
 		ResponseWriter: w,
 		user:           user,
+		remoteIP:       extractRemoteIP(r),
 	}
 	if r.Body != nil {
 		r.Body = &statsReadCloser{
@@ -921,6 +963,7 @@ func (ns *NaiveStats) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 type statsResponseWriter struct {
 	http.ResponseWriter
 	user         string
+	remoteIP     string
 	us           atomic.Pointer[userStats]
 	activateOnce sync.Once
 	wroteHeader  bool
@@ -930,8 +973,10 @@ type statsResponseWriter struct {
 func (sw *statsResponseWriter) activate() {
 	sw.activateOnce.Do(func() {
 		us := globalStore.getOrCreate(sw.user)
+		now := time.Now().Unix()
 		us.active.Add(1)
-		us.lastSeen.Store(time.Now().Unix())
+		us.lastSeen.Store(now)
+		us.touchIP(sw.remoteIP, now)
 		globalStore.hasActivity.Store(true)
 		sw.us.Store(us)
 	})
@@ -965,8 +1010,10 @@ func (sw *statsResponseWriter) Write(p []byte) (int, error) {
 	n, err := sw.ResponseWriter.Write(p)
 	if n > 0 {
 		if us := sw.us.Load(); us != nil {
+			now := time.Now().Unix()
 			us.dl.Add(int64(n))
-			us.lastSeen.Store(time.Now().Unix())
+			us.lastSeen.Store(now)
+			us.touchIP(sw.remoteIP, now)
 		}
 	}
 	return n, err
@@ -1197,6 +1244,7 @@ ${_okey_line}    }
         }
         reverse_proxy h2c://127.0.0.1:${XRAY_CDN_PORT:-10444} {
             flush_interval -1
+            header_up X-Real-IP {remote_host}
             transport http {
                 versions h2c 2
                 read_timeout 0
@@ -1272,6 +1320,7 @@ ${XRAY_DOMAIN}:443 {
         }
         reverse_proxy h2c://127.0.0.1:${XRAY_DIRECT_PORT:-10443} {
             flush_interval -1
+            header_up X-Real-IP {remote_host}
             transport http {
                 versions h2c 2
                 read_timeout 0
@@ -1291,6 +1340,7 @@ ${_okey_line}    }
         }
         reverse_proxy h2c://127.0.0.1:${XRAY_CDN_PORT:-10444} {
             flush_interval -1
+            header_up X-Real-IP {remote_host}
             transport http {
                 versions h2c 2
                 read_timeout 0

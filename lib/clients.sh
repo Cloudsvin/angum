@@ -67,7 +67,7 @@ setup_traffic_accounting() {
     mkdir -p "$WORKDIR" "$NAIVE_DIR"
 
     if [ "$force" != "1" ] && [ -x "$WORKDIR/traffic_flush.sh" ] && \
-       grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
+       grep -q "sharing_guard_v1" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
        [ -f /etc/systemd/system/angum-traffic.timer ]; then
         return 0
     fi
@@ -118,7 +118,8 @@ def make_empty_client():
         "of_boot_id": "",
         "of_active": 0, "of_last_seen": 0,
         "xray_month_dl": 0, "xray_month_ul": 0,
-        "xray_last_seen": 0
+        "xray_last_seen": 0,
+        "recent_ips": {}
     }
 
 if os.path.exists(db_path):
@@ -135,6 +136,13 @@ if os.path.exists(db_path):
                           "of_seen_dl", "of_seen_ul", "of_seen_in", "of_seen_out"):
                     rec[k] = int(c_v.get(k, 0) or 0)
                 rec["of_boot_id"] = str(c_v.get("of_boot_id", "") or "")
+                raw_rips = c_v.get("recent_ips", {})
+                if isinstance(raw_rips, dict):
+                    rec["recent_ips"] = {
+                        str(ip_k): int(ip_ts)
+                        for ip_k, ip_ts in raw_rips.items()
+                        if isinstance(ip_ts, (int, float)) and (now_ts - int(ip_ts)) <= 120
+                    }
                 if same_month:
                     for k in ("awg_month_dl", "awg_month_ul", "naive_month_dl", "naive_month_ul",
                               "of_month_dl", "of_month_ul", "xray_month_dl", "xray_month_ul"):
@@ -145,10 +153,34 @@ if os.path.exists(db_path):
 
 clients = db["clients"]
 
+# sharing_guard_v1
+import ipaddress
+
 def ensure_client(c):
     if c not in clients:
         clients[c] = make_empty_client()
     return clients[c]
+
+def record_public_ip(c_rec, raw_ip, ts_val=None):
+    if not raw_ip:
+        return
+    ip_s = str(raw_ip).strip().strip("[]")
+    if not ip_s:
+        return
+    try:
+        ip_obj = ipaddress.ip_address(ip_s)
+        if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
+            return
+        norm_ip = str(ip_obj)
+    except ValueError:
+        return
+    t_use = int(ts_val) if ts_val else now_ts
+    if (now_ts - t_use) > 120:
+        return
+    rips = c_rec.setdefault("recent_ips", {})
+    prev = int(rips.get(norm_ip, 0) or 0)
+    if t_use > prev:
+        rips[norm_ip] = t_use
 
 pub_to_client = {}
 if os.path.exists(wg_conf):
@@ -207,6 +239,15 @@ if os.path.exists("/sys/class/net/wg0"):
                     c_rec = ensure_client(pub_to_client[parts[0]])
                     if hs_ts > c_rec["awg_last_seen"]:
                         c_rec["awg_last_seen"] = hs_ts
+        dump_out = subprocess.check_output(["awg", "show", "wg0", "dump"], stderr=subprocess.DEVNULL, text=True)
+        for line in dump_out.splitlines()[1:]:
+            parts = line.split("\t")
+            if len(parts) >= 5 and parts[0] in pub_to_client:
+                ep = parts[2].strip()
+                hs_t = int(parts[4] or 0)
+                if ep and ep != "(none)" and hs_t > 0 and (now_ts - hs_t) <= 120:
+                    ep_ip = ep.rsplit(":", 1)[0].strip("[]") if ":" in ep else ep
+                    record_public_ip(ensure_client(pub_to_client[parts[0]]), ep_ip, hs_t)
     except Exception:
         pass
 
@@ -243,6 +284,9 @@ if os.path.exists(naive_stats_path):
             live_ul = int(u_rec.get("ul", 0) or 0)
             delta_dl = (live_dl - c_rec["naive_seen_dl"]) if live_dl >= c_rec["naive_seen_dl"] else live_dl
             delta_ul = (live_ul - c_rec["naive_seen_ul"]) if live_ul >= c_rec["naive_seen_ul"] else live_ul
+            if proc_alive:
+                for u_ip in (u_rec.get("ips") or []):
+                    record_public_ip(c_rec, u_ip, now_ts)
             c_rec["naive_month_dl"] += delta_dl
             c_rec["naive_month_ul"] += delta_ul
             c_rec["naive_seen_dl"] = live_dl
@@ -393,6 +437,34 @@ if os.path.isfile(xray_cfg_p) and os.access(xray_bin_p, os.X_OK):
     except Exception:
         pass
 
+# Parse Xray tmpfs access log for Anti-Sharing IP tracking & auto-truncate if > 2 MiB
+xray_access_log = "/run/angum-xray-access.log"
+if os.path.isfile(xray_access_log):
+    try:
+        st_sz = os.path.getsize(xray_access_log)
+        with open(xray_access_log, "rb") as xf:
+            if st_sz > 262144:
+                xf.seek(st_sz - 262144)
+                xf.readline()
+            tail_lines = xf.read().decode("utf-8", errors="ignore").splitlines()
+        for xln in tail_lines:
+            m_ac = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[?[0-9a-fA-F.:]+\]?):\d+.*?email:\s*(\S+)", xln)
+            if not m_ac:
+                continue
+            ts_str, raw_ip, u_em = m_ac.group(1), m_ac.group(2), m_ac.group(3)
+            try:
+                line_ts = int(datetime.datetime.strptime(ts_str, "%Y/%m/%d %H:%M:%S").timestamp())
+            except Exception:
+                continue
+            if (now_ts - line_ts) <= 120:
+                record_public_ip(ensure_client(u_em), raw_ip, line_ts)
+        if st_sz > 2097152:
+            keep = tail_lines[-1000:]
+            with open(xray_access_log, "w", encoding="utf-8") as xf_w:
+                xf_w.write("\n".join(keep) + ("\n" if keep else ""))
+    except Exception:
+        pass
+
 tmp_db = f"{db_path}.tmp.{os.getpid()}"
 with open(tmp_db, "w", encoding="utf-8") as f:
     json.dump(db, f, indent=2, ensure_ascii=False)
@@ -412,15 +484,31 @@ os.replace(tmp_st, state_conf)
 meta_path = os.path.join(os.path.dirname(db_path), "client_meta.json")
 settings_path = os.path.join(os.path.dirname(db_path), "settings.conf")
 local_quota_enforce = True
+sharing_guard_on = True
+sharing_max_ips = 3
+sharing_pause_min = 15
 if os.path.exists(settings_path):
     try:
         with open(settings_path, "r", encoding="utf-8", errors="ignore") as sf_q:
             for ln in sf_q:
-                if ln.strip().startswith("ANGUM_LOCAL_QUOTA_ENFORCE="):
-                    qv = ln.split("=", 1)[1].strip().strip('"').lower()
+                s_ln = ln.strip()
+                if s_ln.startswith("ANGUM_LOCAL_QUOTA_ENFORCE="):
+                    qv = s_ln.split("=", 1)[1].strip().strip('"').lower()
                     if qv in ("off", "0", "false", "no"):
                         local_quota_enforce = False
-                    break
+                elif s_ln.startswith("SHARING_GUARD="):
+                    sv = s_ln.split("=", 1)[1].strip().strip('"').lower()
+                    sharing_guard_on = sv not in ("off", "0", "false", "no")
+                elif s_ln.startswith("SHARING_MAX_IPS="):
+                    try:
+                        sharing_max_ips = max(2, int(s_ln.split("=", 1)[1].strip().strip('"')))
+                    except Exception:
+                        pass
+                elif s_ln.startswith("SHARING_PAUSE_MIN="):
+                    try:
+                        sharing_pause_min = max(1, int(s_ln.split("=", 1)[1].strip().strip('"')))
+                    except Exception:
+                        pass
     except Exception:
         pass
 actions_path = "/run/angum-limit-actions.tmp"
@@ -456,21 +544,43 @@ if local_quota_enforce and os.path.exists(meta_path):
 
             is_expired = bool(exp_date and re.match(r"^\d{4}-\d{2}-\d{2}$", exp_date) and today_str > exp_date)
             is_over_quota = bool(limit_gb > 0 and c_tot >= int(limit_gb * 1073741824))
+            auto_resume_at = int(m_rec.get("auto_resume_at", 0) or 0)
+            active_ips = sorted(
+                ip_k for ip_k, ip_ts in (c_tr.get("recent_ips") or {}).items()
+                if (now_ts - int(ip_ts or 0)) <= 120
+            )
+            is_sharing = bool(sharing_guard_on and len(active_ips) >= sharing_max_ips)
 
             if month_rolled and auto_reason == "quota" and not is_expired and not is_over_quota:
                 m_rec["auto_paused_reason"] = ""
+                m_rec["auto_resume_at"] = 0
                 meta_changed = True
-                actions.append(("unpause", c_name, ""))
+                actions.append(("unpause", c_name, "monthly_reset"))
+            elif auto_reason == "sharing" and auto_resume_at > 0 and now_ts >= auto_resume_at and not is_expired and not is_over_quota:
+                m_rec["auto_paused_reason"] = ""
+                m_rec["auto_resume_at"] = 0
+                c_tr["recent_ips"] = {}
+                meta_changed = True
+                actions.append(("unpause", c_name, "sharing_expired"))
             elif is_expired:
                 if auto_reason != "expired":
                     m_rec["auto_paused_reason"] = "expired"
+                    m_rec["auto_resume_at"] = 0
                     meta_changed = True
                     actions.append(("pause", c_name, "expired"))
             elif is_over_quota:
                 if auto_reason != "quota":
                     m_rec["auto_paused_reason"] = "quota"
+                    m_rec["auto_resume_at"] = 0
                     meta_changed = True
                     actions.append(("pause", c_name, "quota"))
+            elif is_sharing:
+                if auto_reason != "sharing":
+                    m_rec["auto_paused_reason"] = "sharing"
+                    m_rec["auto_resume_at"] = now_ts + (sharing_pause_min * 60)
+                    meta_changed = True
+                    ip_sample = ",".join(active_ips[:5])
+                    actions.append(("pause", c_name, f"sharing:{len(active_ips)}:{sharing_pause_min}:{ip_sample}"))
 
         if meta_changed:
             tmp_m = f"{meta_path}.tmp.{os.getpid()}"
@@ -523,7 +633,7 @@ if [ -s /run/angum-limit-actions.tmp ] && [ -x /usr/local/bin/angum ]; then
         if [ "$_act" = "pause" ]; then
             /usr/local/bin/angum --pause-auto "$_cn" "$_rsn" >/dev/null 2>&1 || true
         elif [ "$_act" = "unpause" ]; then
-            /usr/local/bin/angum --unpause-auto "$_cn" >/dev/null 2>&1 || true
+            /usr/local/bin/angum --unpause-auto "$_cn" "$_rsn" >/dev/null 2>&1 || true
         fi
     done < /run/angum-limit-actions.tmp
     rm -f /run/angum-limit-actions.tmp 2>/dev/null || true
@@ -932,7 +1042,7 @@ _maybe_refresh_traffic_stats() {
     [ "${ANGUM_TESTING:-0}" = "1" ] && return 0
     [ "$EUID" -eq 0 ] || return 0
     if [ -f /etc/systemd/system/angum-traffic.timer ]; then
-        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v1" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
             setup_traffic_accounting "1" >/dev/null 2>&1 || true
         fi
     fi
@@ -954,7 +1064,7 @@ get_monthly_traffic() {
     cur_ym=$(date +"%Y-%m")
     now_ts=$(date +%s)
 
-    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v1" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
         setup_traffic_accounting "1"
     fi
 
@@ -1882,6 +1992,7 @@ toggle_pause_client() {
             fi
         fi
         _set_client_meta_field "$target" "auto_paused_reason" "" >/dev/null 2>&1 || true
+        _set_client_meta_field "$target" "auto_resume_at" "0" >/dev/null 2>&1 || true
         if [ -f "$XRAY_CONF" ] && declare -F _provision_xray_for_client >/dev/null 2>&1; then
             _provision_xray_for_client "$target" >/dev/null 2>&1 || true
         fi

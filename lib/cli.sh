@@ -462,22 +462,25 @@ handle_cli_args() {
             exit $?
             ;;
         --pause-auto)
-            local _pc="${2:-}" _pr="${3:-quota}"
+            local _pc="${2:-}" _pr="${3:-quota}" _meta_pr=""
             [ -n "$_pc" ] || exit 1
+            _meta_pr="$_pr"
+            [[ "$_pr" == sharing:* ]] && _meta_pr="sharing"
             load_settings 2>/dev/null || true
             toggle_pause_client "$_pc" "force_pause" >/dev/null 2>&1 || true
-            _set_client_meta_field "$_pc" "auto_paused_reason" "$_pr" >/dev/null 2>&1 || true
+            _set_client_meta_field "$_pc" "auto_paused_reason" "$_meta_pr" >/dev/null 2>&1 || true
             logger -t angum-limits "Auto-paused client ${_pc} (reason: ${_pr})" 2>/dev/null || true
             _angum_emit_event "client_auto_paused" "$_pc" "$_pr"
             exit 0
             ;;
         --unpause-auto)
-            local _uc="${2:-}"
+            local _uc="${2:-}" _ur="${3:-monthly_reset}"
             [ -n "$_uc" ] || exit 1
             load_settings 2>/dev/null || true
             toggle_pause_client "$_uc" "force_unpause" >/dev/null 2>&1 || true
-            logger -t angum-limits "Auto-resumed client ${_uc} (monthly quota reset)" 2>/dev/null || true
-            _angum_emit_event "client_auto_resumed" "$_uc" "monthly_reset"
+            _set_client_meta_field "$_uc" "auto_resume_at" "0" >/dev/null 2>&1 || true
+            logger -t angum-limits "Auto-resumed client ${_uc} (reason: ${_ur})" 2>/dev/null || true
+            _angum_emit_event "client_auto_resumed" "$_uc" "$_ur"
             exit 0
             ;;
         --check-update)

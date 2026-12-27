@@ -730,10 +730,10 @@ _api_cmd_awg_info() {
     python3 - \
         "$installed" "$active" "${SERVER_IP:-}" "${SERVER_PORT:-51820}" "${VPN_SUBNET:-10.90}" "${CLIENT_DNS:-1.1.1.1, 1.0.0.1}" \
         "${S1:-}" "${S2:-}" "${S3:-}" "${S4:-}" "${H1:-}" "${H2:-}" "${H3:-}" "${H4:-}" \
-        "${JC:-}" "${JMIN:-}" "${JMAX:-}" "${CONTENT_PADDING:-}" "$cps_set" "$cps_profile" "$tot" "$on" "$p" "$can_uninst" << 'PY_AWG_INFO'
+        "${JC:-}" "${JMIN:-}" "${JMAX:-}" "${CONTENT_PADDING:-}" "$cps_set" "$cps_profile" "$tot" "$on" "$p" "$can_uninst" "${AWG_UDP_GRO:-off}" << 'PY_AWG_INFO'
 import sys, json
 (inst, act, ip, port, sub, dns, s1, s2, s3, s4, h1, h2, h3, h4,
- jc, jmin, jmax, pad, cps, cps_prof, tot, on, p, can_un) = sys.argv[1:25]
+ jc, jmin, jmax, pad, cps, cps_prof, tot, on, p, can_un, udp_gro) = sys.argv[1:26]
 print(json.dumps({
     "ok": True,
     "installed": inst == "1",
@@ -748,12 +748,37 @@ print(json.dumps({
     "content_padding": pad,
     "cps_set": cps == "1",
     "cps_profile": cps_prof,
+    "udp_gro": (udp_gro == "on"),
     "clients_total": int(tot or 0),
     "clients_online": int(on or 0),
     "clients_paused": int(p or 0),
     "can_uninstall": can_un == "1"
 }, ensure_ascii=False))
 PY_AWG_INFO
+}
+
+_api_cmd_awg_udp_gro() {
+    [ -f "$WG_CONF" ] || { _api_json_err "AmneziaWG 3.1 не установлен"; return 1; }
+    local val="${1:-toggle}"
+    load_settings 2>/dev/null || true
+    case "$val" in
+        on|1|true)   AWG_UDP_GRO="on" ;;
+        off|0|false) AWG_UDP_GRO="off" ;;
+        toggle)      if [ "${AWG_UDP_GRO:-off}" = "on" ]; then AWG_UDP_GRO="off"; else AWG_UDP_GRO="on"; fi ;;
+        *)           _api_json_err "invalid udp_gro value (on|off|toggle)"; return 1 ;;
+    esac
+    save_settings
+    local wan_if
+    wan_if=$(get_wan_interface 2>/dev/null || true)
+    if [ -n "$wan_if" ] && command -v ethtool >/dev/null 2>&1; then
+        if [ "$AWG_UDP_GRO" = "on" ]; then
+            ethtool -K "$wan_if" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+        else
+            ethtool -K "$wan_if" rx-udp-gro-forwarding off >/dev/null 2>&1 || true
+        fi
+    fi
+    _api_awg_apply_server_conf >/dev/null 2>&1 || true
+    _api_cmd_awg_info
 }
 
 _api_cmd_awg_obf_random() {
@@ -2609,6 +2634,70 @@ _api_cmd_xray_uninstall() {
     _api_cmd_xray_info
 }
 
+
+# =============================================================================
+# Anti-Sharing Guard (Simultaneous IP Control) JSON API
+# =============================================================================
+
+_api_cmd_sharing_info() {
+    load_settings 2>/dev/null || true
+    python3 - "${SHARING_GUARD:-on}" "${SHARING_MAX_IPS:-3}" "${SHARING_PAUSE_MIN:-15}" "$CLIENT_META" << 'PY_SHR_INFO'
+import json, os, sys, time
+en, max_ips, pause_m, meta_p = sys.argv[1:5]
+paused_sharing = []
+if meta_p and os.path.isfile(meta_p):
+    try:
+        now = int(time.time())
+        mc = json.load(open(meta_p, "r", encoding="utf-8")).get("clients", {})
+        for cname, rec in mc.items():
+            if isinstance(rec, dict) and rec.get("auto_paused_reason") == "sharing":
+                rem_s = max(0, int(rec.get("auto_resume_at", 0) or 0) - now)
+                paused_sharing.append({"name": cname, "resume_in_sec": rem_s})
+    except Exception:
+        pass
+print(json.dumps({
+    "ok": True,
+    "enabled": en.lower() not in ("off", "0", "false", "no"),
+    "max_ips": int(max_ips or 3),
+    "pause_min": int(pause_m or 15),
+    "paused_clients": paused_sharing,
+}, ensure_ascii=False))
+PY_SHR_INFO
+}
+
+_api_cmd_sharing_set() {
+    load_settings 2>/dev/null || true
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --enabled)
+                case "${2:-}" in
+                    on|1|true)   SHARING_GUARD="on" ;;
+                    off|0|false) SHARING_GUARD="off" ;;
+                    toggle)      if [ "${SHARING_GUARD:-on}" = "on" ]; then SHARING_GUARD="off"; else SHARING_GUARD="on"; fi ;;
+                    *)           _api_json_err "invalid --enabled (on|off|toggle)"; return 1 ;;
+                esac
+                shift 2
+                ;;
+            --max-ips)
+                [[ "${2:-}" =~ ^[0-9]+$ ]] && (( 10#${2} >= 2 && 10#${2} <= 20 )) || { _api_json_err "max-ips must be 2..20"; return 1; }
+                SHARING_MAX_IPS="$2"
+                shift 2
+                ;;
+            --pause-min)
+                [[ "${2:-}" =~ ^[0-9]+$ ]] && (( 10#${2} >= 1 && 10#${2} <= 1440 )) || { _api_json_err "pause-min must be 1..1440"; return 1; }
+                SHARING_PAUSE_MIN="$2"
+                shift 2
+                ;;
+            *) shift ;;
+        esac
+    done
+    save_settings
+    if [ "${ANGUM_TESTING:-0}" != "1" ]; then
+        setup_traffic_accounting "1" >/dev/null 2>&1 || true
+    fi
+    _api_cmd_sharing_info
+}
+
 angum_api_dispatch() {
     local subcmd="${1:-}"
     shift || true
@@ -2637,6 +2726,7 @@ angum_api_dispatch() {
         awg-endpoint)           _api_cmd_awg_endpoint "$@" ;;
         awg-dns)                _api_cmd_awg_dns "$@" ;;
         awg-toggle)             _api_cmd_awg_toggle "$@" ;;
+        awg-udp-gro)            _api_cmd_awg_udp_gro "$@" ;;
         awg-update)             _api_cmd_awg_update ;;
         awg-uninstall)          _api_cmd_awg_uninstall ;;
         naive-info)             _api_cmd_naive_info ;;
@@ -2660,6 +2750,8 @@ angum_api_dispatch() {
         xray-restart)           _api_cmd_xray_restart ;;
         xray-update)            _api_cmd_xray_update ;;
         xray-uninstall)         _api_cmd_xray_uninstall ;;
+        sharing-info)           _api_cmd_sharing_info ;;
+        sharing-set)            _api_cmd_sharing_set "$@" ;;
         openflux-info)          _api_cmd_openflux_info ;;
         openflux-toggle)        _api_cmd_openflux_toggle "$@" ;;
         openflux-transport)     _api_cmd_openflux_transport "$@" ;;
