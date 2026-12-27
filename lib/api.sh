@@ -1923,11 +1923,6 @@ _api_cmd_restart() {
         naive)    [ -f "$NAIVE_CADDYFILE" ] && systemctl restart angum-naive.service >/dev/null 2>&1 || true ;;
         xray)     [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service >/dev/null 2>&1 || true ;;
         singbox)  reload_active_singbox >/dev/null 2>&1 || true ;;
-        xray)
-            ensure_xray_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Xray-core"; return 1; }
-            [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service >/dev/null 2>&1 || true
-            msg="Xray-core обновлён"
-            ;;
         openflux)
             if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
                 local _c
@@ -1950,7 +1945,7 @@ _api_cmd_restart() {
                 done < <(_of_list_clients)
             fi
             ;;
-        *) _api_json_err "unknown service target (use: all, awg, naive, singbox, openflux)"; return 1 ;;
+        *) _api_json_err "unknown service target (use: all, awg, naive, xray, singbox, openflux)"; return 1 ;;
     esac
     invalidate_exit_ip_cache
     python3 - "$target" << 'PY_API_RST'
@@ -2069,6 +2064,18 @@ _api_cmd_updates_run() {
             systemctl is-active --quiet angum-naive.service && systemctl restart angum-naive.service >/dev/null 2>&1 || true
             msg="NaiveProxy обновлён"
             ;;
+        xray)
+            ensure_xray_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Xray-core"; return 1; }
+            if [ -f "$XRAY_CONF" ]; then
+                rebuild_xray_config >/dev/null 2>&1 || true
+                local _xr_err=""
+                if ! _xr_err=$(_xray_restart_and_verify 2>&1 >/dev/null); then
+                    _api_json_err "${_xr_err:-Xray-core обновлён, но служба не запустилась}"
+                    return 1
+                fi
+            fi
+            msg="Xray-core обновлён"
+            ;;
         openflux)
             ensure_openflux_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления OpenFlux"; return 1; }
             [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ] && _api_cmd_openflux_restart >/dev/null 2>&1 || true
@@ -2108,7 +2115,7 @@ _api_cmd_updates_run() {
             apt_safe upgrade -y --with-new-pkgs >> "$LOG_FILE" 2>&1 || true
             ensure_kernel_dkms_sync >/dev/null 2>&1 || true
             [ -f "$WG_CONF" ] && update_system "nopause" >/dev/null 2>&1 || true
-            [ -x "$XRAY_BIN" ] && ensure_xray_bin "1" >/dev/null 2>&1 && { [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service >/dev/null 2>&1 || true; } || true
+            if [ -x "$XRAY_BIN" ]; then ensure_xray_bin "1" >/dev/null 2>&1 || true; [ -f "$XRAY_CONF" ] && { rebuild_xray_config >/dev/null 2>&1 || true; _xray_restart_and_verify >/dev/null 2>&1 || true; }; fi
             [ -x "$SINGBOX_BIN" ] && ensure_singbox_bin "1" >/dev/null 2>&1 && ensure_sb_geo_resources "1" >/dev/null 2>&1 && reload_active_singbox >/dev/null 2>&1 || true
             [ -x "$OPERA_BIN" ] && download_opera_proxy_bin "1" >/dev/null 2>&1 && systemctl is-active --quiet angum-opera.service && systemctl restart angum-opera.service >/dev/null 2>&1 || true
             [ -x "$PSIPHON_BIN" ] && update_psiphon_resources >/dev/null 2>&1 || true
@@ -2139,10 +2146,11 @@ _api_cmd_logs() {
         install)  [ -f "$LOG_FILE" ] && out=$(tail -n 60 "$LOG_FILE" 2>/dev/null) || out="(лог пуст)" ;;
         awg)      out=$(journalctl -u awg-quick@wg0 -n 60 --no-pager 2>&1 || true) ;;
         naive)    out=$(journalctl -u angum-naive.service -n 60 --no-pager 2>&1 || true) ;;
+        xray)     out=$(journalctl -u angum-xray.service -n 60 --no-pager 2>&1 || true) ;;
         singbox)  out=$(journalctl -u angum-singbox.service -n 60 --no-pager 2>&1 || true) ;;
         bot)      out=$(journalctl -u angum-bot.service -n 60 --no-pager 2>&1 || true) ;;
         watchdog) out=$(journalctl -t angum-watchdog -n 60 --no-pager 2>&1 || true) ;;
-        *)        _api_json_err "allowed: install, awg, naive, singbox, bot, watchdog"; return 1 ;;
+        *)        _api_json_err "allowed: install, awg, naive, xray, singbox, bot, watchdog"; return 1 ;;
     esac
     python3 - "$src" "$out" << 'PY_API_LOGS'
 import sys, re, json
@@ -2503,15 +2511,24 @@ _api_cmd_xray_decoys_rebuild() {
 
 _api_cmd_xray_restart() {
     [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    local err=""
     rebuild_xray_config >/dev/null 2>&1 || true
-    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    if ! err=$(_xray_restart_and_verify 2>&1 >/dev/null); then
+        _api_json_err "${err:-Ошибка запуска angum-xray.service}"
+        return 1
+    fi
     _api_cmd_xray_info
 }
 
 _api_cmd_xray_update() {
     [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    local err=""
     ensure_xray_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Xray-core"; return 1; }
-    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    rebuild_xray_config >/dev/null 2>&1 || true
+    if ! err=$(_xray_restart_and_verify 2>&1 >/dev/null); then
+        _api_json_err "${err:-Xray-core обновлён, но служба не запустилась}"
+        return 1
+    fi
     _api_cmd_xray_info
 }
 

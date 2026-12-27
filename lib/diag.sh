@@ -597,10 +597,10 @@ run_server_diagnostics() {
 	
     if [ -f "$XRAY_CONF" ]; then
         if systemctl is-active --quiet angum-xray.service 2>/dev/null && ss -tln 2>/dev/null | grep -qE "127\.0\.0\.1:${XRAY_DIRECT_PORT:-10443}([[:space:]]|$)"; then
-            echo -e " ${GREEN}[OK]${NC} Xray (XHTTP): работает (${XRAY_DOMAIN:-?} -> :${XRAY_DIRECT_PORT:-10443}${XRAY_CDN_DOMAIN:+, CDN: $XRAY_CDN_DOMAIN})"
+            echo -e "  ${GREEN}[OK]${NC}   Xray (XHTTP): работает (${XRAY_DOMAIN:-?} -> :${XRAY_DIRECT_PORT:-10443}${XRAY_CDN_DOMAIN:+, CDN: $XRAY_CDN_DOMAIN})"
         else
-            echo -e " ${RED}[FAIL]${NC} Xray (XHTTP): служба angum-xray.service не активна или не слушает :${XRAY_DIRECT_PORT:-10443}!"
-            ISSUES=$((ISSUES + 1))
+            echo -e "  ${RED}[FAIL] Xray (XHTTP): служба angum-xray.service не активна или не слушает :${XRAY_DIRECT_PORT:-10443}!${NC}"
+            ((issues++))
         fi
     fi
 

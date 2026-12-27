@@ -32,6 +32,11 @@ elif mode == "clear_awg":
         for k in ("awg_month_dl", "awg_month_ul", "awg_seen_dl", "awg_seen_ul", "awg_last_seen"):
             if k in c:
                 c[k] = 0
+elif mode == "clear_xray":
+    for c in db.get("clients", {}).values():
+        for k in ("xray_month_dl", "xray_month_ul", "xray_last_seen"):
+            if k in c:
+                c[k] = 0
 elif mode == "clear_openflux":
     for c in db.get("clients", {}).values():
         for k in ("of_month_dl", "of_month_ul", "of_seen_dl", "of_seen_ul",
@@ -987,6 +992,25 @@ show_client_qr() {
     if [ "$has_naive" -eq 1 ]; then
         qr_actions+=("naive");    echo -e " ${YELLOW}${#qr_actions[@]}.${NC} QR прямой ссылки NaiveProxy (naive+https://)"
     fi
+    if [ "$has_xray" -eq 1 ]; then
+        local xr_svc_st="${RED}ОСТАНОВЛЕН${NC}"
+        systemctl is-active --quiet angum-xray.service 2>/dev/null && xr_svc_st="${GREEN}РАБОТАЕТ${NC}"
+        echo -e "
+ ${GREEN}Протокол Xray (VLESS + XHTTP)${NC} — $xr_svc_st"
+        if [ -n "$XRAY_DIRECT_LINK" ]; then
+            echo -e " Direct (${CYAN}${XRAY_DOMAIN}${NC}, режим: ${XRAY_MODE:-packet-up}):"
+            echo -e " ${CYAN}••••••${NC}"
+            echo -e "${YELLOW}${XRAY_DIRECT_LINK}${NC}"
+            echo -e " ${CYAN}••••••${NC}"
+        fi
+        if [ -n "$XRAY_CDN_LINK" ]; then
+            echo -e " CDN (${CYAN}${XRAY_CDN_DOMAIN}${NC}, режим: packet-up):"
+            echo -e " ${CYAN}••••••${NC}"
+            echo -e "${YELLOW}${XRAY_CDN_LINK}${NC}"
+            echo -e " ${CYAN}••••••${NC}"
+        fi
+    fi
+
     if [ "$has_of" -eq 1 ]; then
         qr_actions+=("openflux"); echo -e " ${YELLOW}${#qr_actions[@]}.${NC} QR ссылки OpenFlux (openflux://)"
     fi
@@ -1170,9 +1194,9 @@ display_unified_client_card() {
     load_settings
     ensure_vpn_gen
 
-    local has_awg=0 has_naive=0 has_of=0
+    local has_awg=0 has_naive=0 has_xray=0 has_of=0
     local CLIENT_CONF="$CLIENTS_DIR/${CLIENT_NAME}.conf"
-    local AWG_LINK="" NAIVE_LINK="" NAIVE_PASS="" OF_LINK=""
+    local AWG_LINK="" NAIVE_LINK="" NAIVE_PASS="" XRAY_UUID="" XRAY_DIRECT_LINK="" XRAY_CDN_LINK="" OF_LINK=""
 
     if [ -f "$WG_CONF" ] && [ -f "$CLIENT_CONF" ]; then
         has_awg=1
@@ -1192,6 +1216,24 @@ display_unified_client_card() {
             has_naive=1
             NAIVE_PASS="${n_line#*:}"
             NAIVE_LINK="naive+https://${CLIENT_NAME}:${NAIVE_PASS}@${NAIVE_DOMAIN}:${NAIVE_PORT:-443}?padding=true#Naive-${CLIENT_NAME}"
+        fi
+    fi
+
+    if [ -f "$XRAY_CONF" ] && [ -n "${XRAY_DOMAIN:-}" ] && [ -n "${XRAY_PATH:-}" ]; then
+        XRAY_UUID=$(python3 - "$CLIENT_META" "$CLIENT_NAME" << 'PY_DUC_XR' 2>/dev/null || true
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], "r", encoding="utf-8")).get("clients", {}).get(sys.argv[2], {}).get("xray_uuid", ""))
+except Exception:
+    pass
+PY_DUC_XR
+)
+        if [ -n "$XRAY_UUID" ] && declare -F _xray_build_client_uri >/dev/null 2>&1; then
+            has_xray=1
+            XRAY_DIRECT_LINK=$(_xray_build_client_uri "$CLIENT_NAME" "$XRAY_UUID" "$XRAY_DOMAIN" "${NAIVE_PORT:-443}" "$XRAY_PATH" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "direct" "${NODE_LABEL:-}")
+            if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -n "${XRAY_CDN_PATH:-}" ]; then
+                XRAY_CDN_LINK=$(_xray_build_client_uri "$CLIENT_NAME" "$XRAY_UUID" "$XRAY_CDN_DOMAIN" "443" "$XRAY_CDN_PATH" "packet-up" "${XRAY_XMUX:-on}" "cdn" "${NODE_LABEL:-}")
+            fi
         fi
     fi
 
@@ -1374,6 +1416,9 @@ get_all_unified_clients() {
                 if (u !~ /^#/) print u
             }' "$NAIVE_USERS" 2>/dev/null
         fi
+        if [ -f "$XRAY_CONF" ] && declare -F _xray_list_clients >/dev/null 2>&1; then
+            _xray_list_clients
+        fi
         if [ -f "$OPENFLUX_CONF" ]; then
             _of_list_clients
         fi
@@ -1382,7 +1427,7 @@ get_all_unified_clients() {
 
 get_client_proto_and_state() {
     local c_name="$1"
-    local has_awg=0 has_naive=0 has_of=0 paused=0
+    local has_awg=0 has_naive=0 has_xray=0 has_of=0 paused=0
 
     if [ -f "$WG_CONF" ] && (grep -qE "^# Client: ${c_name}( \[PAUSED\])?$" "$WG_CONF" 2>/dev/null || [ -f "$CLIENTS_DIR/${c_name}.conf" ]); then
         has_awg=1
@@ -1392,6 +1437,24 @@ get_client_proto_and_state() {
         has_naive=1
         grep -qE "^#PAUSED#${c_name}:" "$NAIVE_USERS" 2>/dev/null && paused=1
     fi
+    if [ -f "$XRAY_CONF" ] && [ -f "$CLIENT_META" ]; then
+        local _xr_st
+        _xr_st=$(python3 - "$CLIENT_META" "$c_name" << 'PY_XR_ST' 2>/dev/null || echo "0|0"
+import json, sys
+try:
+    rec = json.load(open(sys.argv[1], "r", encoding="utf-8")).get("clients", {}).get(sys.argv[2], {})
+    has_u = 1 if rec.get("xray_uuid") else 0
+    is_p = 1 if rec.get("xray_paused") else 0
+    print(f"{has_u}|{is_p}")
+except Exception:
+    print("0|0")
+PY_XR_ST
+)
+        if [[ "$_xr_st" == "1|"* ]]; then
+            has_xray=1
+            [[ "$_xr_st" == "1|1" ]] && paused=1
+        fi
+    fi
     if [ -f "$OPENFLUX_CONF" ] && [ -f "$OPENFLUX_CLIENTS_DIR/${c_name}/client.conf" ]; then
         has_of=1
         _of_read_client_conf "$c_name" && [ "$OF_C_PAUSED" = "1" ] && paused=1
@@ -1400,6 +1463,7 @@ get_client_proto_and_state() {
     local p_arr=()
     [ "$has_awg" -eq 1 ]   && p_arr+=("AWG")
     [ "$has_naive" -eq 1 ] && p_arr+=("Naive")
+    [ "$has_xray" -eq 1 ]  && p_arr+=("Xray")
     [ "$has_of" -eq 1 ]    && p_arr+=("OF")
 
     local p_str="Н/Д"
@@ -1413,7 +1477,7 @@ get_client_proto_and_state() {
 
     local st_str="ACTIVE"
     [ "$paused" -eq 1 ] && st_str="PAUSED"
-    echo "${p_str}|${st_str}|${has_awg}|${has_naive}|${has_of}"
+    echo "${p_str}|${st_str}|${has_awg}|${has_naive}|${has_of}|${has_xray}"
 }
 
 list_clients() {
@@ -1444,7 +1508,7 @@ list_clients() {
         local has_o_arr=()
         local m_lim m_exp m_tok m_rsn meta_badge
         for c_name in "${ALL_CLIENTS[@]}"; do
-            IFS='|' read -r proto_b state_b has_a has_n has_o <<< "$(get_client_proto_and_state "$c_name")"
+            IFS='|' read -r proto_b state_b has_a has_n has_o has_x <<< "$(get_client_proto_and_state "$c_name")"
             IFS='|' read -r m_lim m_exp m_tok m_rsn <<< "$(get_client_meta_summary "$c_name")"
             states+=("$state_b")
             protos+=("$proto_b")
@@ -1675,7 +1739,7 @@ toggle_pause_client() {
     local target="$1"
     local force_mode="${2:-}"
     local proto_b state_b has_a has_n has_o
-    IFS='|' read -r proto_b state_b has_a has_n has_o <<< "$(get_client_proto_and_state "$target")"
+    IFS='|' read -r proto_b state_b has_a has_n has_o has_x <<< "$(get_client_proto_and_state "$target")"
 
     local action="pause"
     if [ "$force_mode" = "force_pause" ]; then
@@ -1788,7 +1852,7 @@ delete_all_clients() {
     if [ "$silent" != "silent" ]; then
         local confirm
         echo -e " Вы действительно хотите удалить ВСЕХ клиентов"
-        read -r -p "  AWG 3.1, NaiveProxy и OpenFlux? (y/n): " confirm
+        read -r -p "  AWG 3.1, NaiveProxy, Xray и OpenFlux? (y/n): " confirm
         [[ ! "$confirm" =~ ^[yY]$ ]] && return
     fi
 
@@ -1827,10 +1891,14 @@ delete_all_clients() {
 
     rm -f "$WORKDIR/client_traffic.json" "$TRAFFIC_STATE" "$CLIENT_META" 2>/dev/null || true
     rm -rf "${SUBS_DIR:?}"/* 2>/dev/null || true
+    if [ -f "$XRAY_CONF" ] && declare -F rebuild_xray_config >/dev/null 2>&1; then
+        rebuild_xray_config >/dev/null 2>&1 || true
+        _xray_restart_and_verify >/dev/null 2>&1 || true
+    fi
     rebuild_client_subscriptions >/dev/null 2>&1 || true
 
     if [ "$silent" != "silent" ]; then
-        echo -e "${GREEN}Все клиенты (AWG 3.1, NaiveProxy и OpenFlux) удалены!${NC}"
+        echo -e "${GREEN}Все клиенты (AWG 3.1, NaiveProxy, Xray и OpenFlux) удалены!${NC}"
         read -r -p " Нажмите Enter, чтобы продолжить..."
     fi
 }
@@ -1840,7 +1908,7 @@ sync_existing_clients_across_protocols() {
     [ ${#ALL_CLIENTS[@]} -eq 0 ] && return 0
     local c_name proto_b state_b has_a has_n has_o
     for c_name in "${ALL_CLIENTS[@]}"; do
-        IFS='|' read -r proto_b state_b has_a has_n has_o <<< "$(get_client_proto_and_state "$c_name")"
+        IFS='|' read -r proto_b state_b has_a has_n has_o has_x <<< "$(get_client_proto_and_state "$c_name")"
         if [ -f "$WG_CONF" ] && [ "$has_a" -eq 0 ]; then
             _provision_awg_for_client "$c_name"
             [ "$state_b" = "PAUSED" ] && toggle_pause_client "$c_name" "force_pause"
@@ -1856,6 +1924,10 @@ sync_existing_clients_across_protocols() {
             fi
         fi
     done
+    if [ -f "$XRAY_CONF" ] && declare -F rebuild_xray_config >/dev/null 2>&1; then
+        rebuild_xray_config >/dev/null 2>&1 || true
+        systemctl is-active --quiet angum-xray.service 2>/dev/null && _xray_restart_and_verify >/dev/null 2>&1 || true
+    fi
 }
 
 show_status() {
@@ -1924,33 +1996,39 @@ def fmt_b(b):
 def fmt_last_seen(c_rec):
     awg_ts = int(c_rec.get("awg_last_seen", 0) or 0)
     naive_ts = int(c_rec.get("naive_last_seen", 0) or 0)
+    xr_ts = int(c_rec.get("xray_last_seen", 0) or 0)
     of_ts = int(c_rec.get("of_last_seen", 0) or 0)
     naive_act = int(c_rec.get("naive_active", 0) or 0)
     of_act = int(c_rec.get("of_active", 0) or 0)
 
     awg_online = (awg_ts > 0 and (now_ts - awg_ts) <= 180)
     naive_online = (naive_act > 0 or (naive_ts > 0 and (now_ts - naive_ts) <= 180))
+    xr_online = (xr_ts > 0 and (now_ts - xr_ts) <= 180)
     of_online = (of_act > 0 or (of_ts > 0 and (now_ts - of_ts) <= 180))
 
-    if awg_online or naive_online or of_online:
+    if awg_online or naive_online or xr_online or of_online:
         srcs = []
         if awg_online:
             srcs.append("AWG")
         if naive_online:
             srcs.append(f"Naive:{naive_act}" if naive_act > 0 else "Naive")
+        if xr_online:
+            srcs.append("Xray")
         if of_online:
             srcs.append("OpenFlux")
-        best_ts = max(awg_ts, naive_ts, of_ts, now_ts if (naive_act > 0 or of_act > 0) else 0)
+        best_ts = max(awg_ts, naive_ts, xr_ts, of_ts, now_ts if (naive_act > 0 or of_act > 0) else 0)
         dt_s = datetime.datetime.fromtimestamp(best_ts).strftime("%d.%m.%Y %H:%M:%S")
         return f"{GREEN}ОНЛАЙН сейчас{NC} ({dt_s}, {' + '.join(srcs)})"
 
-    best_ts = max(awg_ts, naive_ts, of_ts)
+    best_ts = max(awg_ts, naive_ts, xr_ts, of_ts)
     if best_ts <= 0:
         return f"{YELLOW}Еще не подключался{NC}"
     if best_ts == awg_ts:
         proto_src = "AWG"
     elif best_ts == naive_ts:
         proto_src = "Naive"
+    elif best_ts == xr_ts:
+        proto_src = "Xray"
     else:
         proto_src = "OpenFlux"
     diff = max(0, now_ts - best_ts)
@@ -1973,12 +2051,16 @@ for idx, c_name in enumerate(client_list, 1):
     naive_ul = int(c_rec.get("naive_month_ul", 0) or 0)
     naive_tot = naive_dl + naive_ul
 
+    xr_dl = int(c_rec.get("xray_month_dl", 0) or 0)
+    xr_ul = int(c_rec.get("xray_month_ul", 0) or 0)
+    xr_tot = xr_dl + xr_ul
+
     of_dl = int(c_rec.get("of_month_dl", 0) or 0)
     of_ul = int(c_rec.get("of_month_ul", 0) or 0)
     of_tot = of_dl + of_ul
 
-    tot_dl = awg_dl + naive_dl + of_dl
-    tot_ul = awg_ul + naive_ul + of_ul
+    tot_dl = awg_dl + naive_dl + xr_dl + of_dl
+    tot_ul = awg_ul + naive_ul + xr_ul + of_ul
     tot_all = tot_dl + tot_ul
 
     last_str = fmt_last_seen(c_rec)
@@ -2010,6 +2092,7 @@ for idx, c_name in enumerate(client_list, 1):
     print(f"    Трафик:      {CYAN}↓ {fmt_b(tot_dl)} | ↑ {fmt_b(tot_ul)} | ↓↑ {fmt_b(tot_all)}{NC}")
     print(f"    ├─ AWG:      ↓ {fmt_b(awg_dl)} | ↑ {fmt_b(awg_ul)} | ↓↑ {fmt_b(awg_tot)}")
     print(f"    ├─ Naive:    ↓ {fmt_b(naive_dl)} | ↑ {fmt_b(naive_ul)} | ↓↑ {fmt_b(naive_tot)}")
+    print(f"    ├─ Xray:     ↓ {fmt_b(xr_dl)} | ↑ {fmt_b(xr_ul)} | ↓↑ {fmt_b(xr_tot)}")
     print(f"    └─ OpenFlux: ↓ {fmt_b(of_dl)} | ↑ {fmt_b(of_ul)} | ↓↑ {fmt_b(of_tot)}\n")
 PY_EOF
 

@@ -412,9 +412,8 @@ cfg = {
             "tag": "singbox-out",
             "protocol": "socks",
             "settings": {
-                "servers": [
-                    {"address": "127.0.0.1", "port": 10881}
-                ]
+                "address": "127.0.0.1",
+                "port": 10881,
             },
         },
         {"tag": "direct", "protocol": "freedom"},
@@ -438,6 +437,37 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, conf_p)
 PY_XRAY_CFG
+}
+
+_xray_validate_config() {
+    [ -f "$XRAY_CONF" ] || { echo "Конфиг Xray не найден: $XRAY_CONF" >&2; return 1; }
+    if [ -x "$XRAY_BIN" ]; then
+        local test_out
+        if ! test_out=$("$XRAY_BIN" run -test -c "$XRAY_CONF" 2>&1); then
+            echo "Ошибка валидации конфига Xray: ${test_out}" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+_xray_restart_and_verify() {
+    _xray_validate_config || return 1
+    local err_msg=""
+    if ! err_msg=$(systemctl restart angum-xray.service 2>&1); then
+        echo "Не удалось перезапустить angum-xray.service: ${err_msg}" >&2
+        return 1
+    fi
+    if [ "${ANGUM_TESTING:-0}" != "1" ]; then
+        sleep 1
+    fi
+    if ! systemctl is-active --quiet angum-xray.service 2>/dev/null; then
+        local j_err=""
+        j_err=$(journalctl -u angum-xray.service -n 5 --no-pager 2>/dev/null | tr '\n' ' ' | cut -c1-300 || true)
+        echo "Служба angum-xray.service не активна после запуска${j_err:+: $j_err}" >&2
+        return 1
+    fi
+    return 0
 }
 
 setup_xray_service() {
@@ -509,7 +539,7 @@ PY_ADU
         fi
     fi
 
-    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    _xray_restart_and_verify >/dev/null 2>&1 || true
     return 0
 }
 
@@ -621,7 +651,7 @@ _core_install_xray() {
     rebuild_naive_caddyfile || return 1
     reload_or_restart_naive >/dev/null 2>&1 || true
 
-    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    _xray_restart_and_verify || return 1
     setup_traffic_accounting >/dev/null 2>&1 || true
     rebuild_client_subscriptions >/dev/null 2>&1 || true
     return 0
@@ -673,7 +703,7 @@ _core_set_xray_cdn_domain() {
         deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
         rebuild_naive_caddyfile || return 1
         reload_or_restart_naive >/dev/null 2>&1 || true
-        systemctl restart angum-xray.service >/dev/null 2>&1 || true
+        _xray_restart_and_verify || return 1
         rebuild_client_subscriptions >/dev/null 2>&1 || true
         return 0
     fi
@@ -696,7 +726,7 @@ _core_set_xray_cdn_domain() {
     deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
     rebuild_naive_caddyfile || return 1
     reload_or_restart_naive >/dev/null 2>&1 || true
-    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    _xray_restart_and_verify || return 1
     rebuild_client_subscriptions >/dev/null 2>&1 || true
     return 0
 }
@@ -732,7 +762,7 @@ _core_rotate_xray_paths() {
     rebuild_xray_config || return 1
     rebuild_naive_caddyfile || return 1
     reload_or_restart_naive >/dev/null 2>&1 || true
-    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+    _xray_restart_and_verify || return 1
     rebuild_client_subscriptions >/dev/null 2>&1 || true
     return 0
 }
@@ -750,6 +780,7 @@ _core_uninstall_xray() {
     XRAY_CDN_PATH=""
     XRAY_ORIGIN_KEY=""
     save_settings
+    _modify_client_traffic_db "clear_xray" >/dev/null 2>&1 || true
     systemctl daemon-reload >/dev/null 2>&1 || true
     if [ -f "$NAIVE_CADDYFILE" ]; then
         deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
@@ -836,7 +867,7 @@ install_xray_server() {
             echo -e " ${YELLOW}Xray настроен, проверьте статус: journalctl -u angum-xray -n 30${NC}"
         fi
     else
-        echo -e " ${RED}Ошибка установки Xray (XHTTP)! Проверьте $LOG_FILE${NC}"
+        echo -e " ${RED}Ошибка установки Xray (XHTTP)! Проверьте $LOG_FILE и journalctl -u angum-xray -n 30${NC}"
     fi
     [ "$mode" = "standalone" ] && read -r -p " Нажмите Enter..."
     return 0
@@ -1000,11 +1031,17 @@ xray_server_menu() {
                 sleep 1
                 ;;
             9)
-                rebuild_xray_config && systemctl restart angum-xray.service && echo -e " ${GREEN}Xray перезапущен!${NC}"
+                if rebuild_xray_config && _xray_restart_and_verify; then
+                    echo -e " ${GREEN}Xray перезапущен!${NC}"
+                else
+                    echo -e " ${RED}Ошибка запуска Xray! Проверьте journalctl -u angum-xray -n 30${NC}"
+                fi
                 sleep 1
                 ;;
             10)
-                ensure_xray_bin "1" && systemctl restart angum-xray.service
+                if ensure_xray_bin "1" && [ -f "$XRAY_CONF" ] && rebuild_xray_config; then
+                    _xray_restart_and_verify || echo -e " ${RED}Ошибка запуска Xray после обновления!${NC}"
+                fi
                 read -r -p " Нажмите Enter..."
                 ;;
             11)

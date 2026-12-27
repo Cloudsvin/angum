@@ -1167,6 +1167,11 @@ PY_EOF
         reload_or_restart_naive
     fi
 
+    if [ -f "$XRAY_CONF" ] && declare -F rebuild_xray_config >/dev/null 2>&1; then
+        rebuild_xray_config >/dev/null 2>&1 || true
+        _xray_restart_and_verify >/dev/null 2>&1 || true
+    fi
+
     if [ -f "$OPENFLUX_CONF" ] && (( of_cnt > 0 )); then
         [ "$skip_sb_reload" != "1" ] && reload_active_singbox >/dev/null 2>&1 || true
         if [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
@@ -1691,6 +1696,7 @@ restore_backup() {
     systemctl stop awg-quick@extwg2 2>/dev/null || true
     systemctl stop angum-singbox.service 2>/dev/null || true
     systemctl stop angum-naive.service 2>/dev/null || true
+    systemctl stop angum-xray.service 2>/dev/null || true
     systemctl stop angum-psiphon.service 2>/dev/null || true
     systemctl stop angum-opera.service 2>/dev/null || true
     local _c_of
@@ -1699,7 +1705,7 @@ restore_backup() {
     done < <(_of_list_clients)
 
     echo -e " Очистка старых профилей и распаковка резервной копии..."
-    rm -rf "$CLIENTS_DIR" "$NAIVE_DIR" "$CONF_DIR" "$NAIVE_CADDY_DIR" "$WORKDIR/warp" "$OPENFLUX_DIR" "$SUBS_DIR" "$NGINX_DECOY_DIR" 2>/dev/null || true
+    rm -rf "$CLIENTS_DIR" "$NAIVE_DIR" "$XRAY_DIR" "$CONF_DIR" "$NAIVE_CADDY_DIR" "$WORKDIR/warp" "$OPENFLUX_DIR" "$SUBS_DIR" "$NGINX_DECOY_DIR" "$NGINX_DECOY_XRAY_DIR" "$NGINX_DECOY_CDN_DIR" 2>/dev/null || true
     rm -f /etc/wireguard/extwg1.conf /etc/wireguard/extwg2.conf \
           "$PSIPHON_CONF" "$OPERA_CONF" "$WARP_CONF" \
           "$NGINX_SUBS_INC" "$CLIENT_META" \
@@ -1987,6 +1993,17 @@ PY_EOF
         systemctl restart angum-naive.service 2>/dev/null || true
     fi
 
+    if [ -f "$XRAY_CONF" ] && declare -F rebuild_xray_config >/dev/null 2>&1; then
+        ensure_xray_bin "0" >/dev/null 2>&1 || true
+        rebuild_xray_config >/dev/null 2>&1 || true
+        setup_xray_service
+        deploy_xray_decoys >/dev/null 2>&1 || true
+        deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
+        rebuild_naive_caddyfile >/dev/null 2>&1 || true
+        reload_or_restart_naive >/dev/null 2>&1 || true
+        _xray_restart_and_verify >/dev/null 2>&1 || true
+    fi
+
     if [ -f "$OPENFLUX_CONF" ]; then
         local _c_of _of_started=0
         while IFS= read -r _c_of; do
@@ -2020,6 +2037,7 @@ PY_EOF
     local restore_ok=1
     [ -f "$WG_CONF" ] && ! systemctl is-active --quiet awg-quick@wg0 && restore_ok=0
     [ -f "$NAIVE_CADDYFILE" ] && ! systemctl is-active --quiet angum-naive.service && restore_ok=0
+    [ -f "$XRAY_CONF" ] && ! systemctl is-active --quiet angum-xray.service && restore_ok=0
     if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
         local _c_chk
         while IFS= read -r _c_chk; do

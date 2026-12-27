@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.0)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.1)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -751,7 +751,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.9.0"))
+        ver = html.escape(str(d.get("version") or "v4.9.1"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -2865,8 +2865,13 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, guide, reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад к Xray", "callback_data": "xr:menu"}]]})
             elif act == "rst":
                 res = self.angum.api("xray-restart")
-                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
-                self.tg.edit_message(chat_id, msg_id, f"🔁 Xray перезапущен!\n\n{txt}", reply_markup=kb)
+                if res.get("ok"):
+                    txt, kb = self.render_xray_menu(res)
+                    self.tg.edit_message(chat_id, msg_id, f"🔁 Xray перезапущен!\n\n{txt}", reply_markup=kb)
+                else:
+                    err_s = html.escape(str(res.get("error", "Ошибка запуска Xray")))
+                    txt, kb = self.render_xray_menu()
+                    self.tg.edit_message(chat_id, msg_id, f"❌ <b>Ошибка перезапуска Xray:</b>\n<code>{err_s}</code>\n\n{txt}", reply_markup=kb)
             elif act == "upd":
                 self.tg.edit_message(chat_id, msg_id, "⏳ <i>Обновление бинарника Xray-core (SHA-256)...</i>")
                 res = self.angum.api("xray-update", timeout=180)
@@ -3328,9 +3333,10 @@ class AngumBot:
                         [{"text": "Установка (install.log)", "callback_data": "log:install"},
                          {"text": "AmneziaWG", "callback_data": "log:awg"}],
                         [{"text": "NaiveProxy", "callback_data": "log:naive"},
-                         {"text": "Sing-box", "callback_data": "log:singbox"}],
-                        [{"text": "Watchdog", "callback_data": "log:watchdog"},
-                         {"text": "Telegram-бот", "callback_data": "log:bot"}],
+                         {"text": "🛰 Xray (XHTTP)", "callback_data": "log:xray"}],
+                        [{"text": "Sing-box", "callback_data": "log:singbox"},
+                         {"text": "Watchdog", "callback_data": "log:watchdog"}],
+                        [{"text": "Telegram-бот", "callback_data": "log:bot"}],
                         [{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}],
                     ]
                 }

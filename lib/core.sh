@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.9.0"
+        ANGUM_VERSION="v4.9.1"
     fi
 fi
 
@@ -932,6 +932,19 @@ _angum_reexec_after_update() {
     exec "$SHORTCUT_BIN"
 }
 
+_restart_bot_after_update() {
+    systemctl is-active --quiet angum-bot.service 2>/dev/null || return 0
+    if grep -q "angum-bot.service" /proc/self/cgroup 2>/dev/null; then
+        if command -v systemd-run >/dev/null 2>&1; then
+            systemd-run --quiet --no-block --on-active=2s systemctl restart angum-bot.service >/dev/null 2>&1 && return 0
+        fi
+        nohup bash -c 'sleep 2; systemctl restart angum-bot.service' >/dev/null 2>&1 </dev/null &
+        return 0
+    fi
+    systemctl restart angum-bot.service >/dev/null 2>&1 || true
+    return 0
+}
+
 self_update_angum() {
     local requested_tag="${1:-}"
     local call_mode="${2:-cli}" # cli | menu
@@ -1078,10 +1091,8 @@ self_update_angum() {
     done < <(find "$ANGUM_RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
 
     rm -rf "$tmp_upd_dir"
-    if systemctl is-active --quiet angum-bot.service 2>/dev/null; then
-        systemctl restart angum-bot.service >/dev/null 2>&1 || true
-    fi
     _angum_emit_event "angum_updated" "$target_tag" "from:${ANGUM_VERSION}"
+    _restart_bot_after_update
     echo -e " ${GREEN}Angum успешно обновлён: ${YELLOW}${ANGUM_VERSION}${GREEN} -> ${YELLOW}${target_tag}${NC}"
     if [ "${NAIVE_DECOY_MODE:-builtin}" = "builtin" ] && [ -f "$NAIVE_CADDYFILE" ]; then
         echo -e " ${CYAN}Подсказка: встроенная заглушка в релизе обновлена.${NC}"
@@ -1109,9 +1120,7 @@ rollback_angum() {
         [ -f "${prev_dir}/py/decoy_personalize.py" ] && cp -f "${prev_dir}/py/decoy_personalize.py" "$WORKDIR/decoy_personalize.py" && chmod 700 "$WORKDIR/decoy_personalize.py"
     fi
 
-    if systemctl is-active --quiet angum-bot.service 2>/dev/null; then
-        systemctl restart angum-bot.service >/dev/null 2>&1 || true
-    fi
+    _restart_bot_after_update
     echo -e " ${GREEN}Откат выполнен: активна версия ${YELLOW}${prev_rel}${GREEN}!${NC}"
     return 0
 }

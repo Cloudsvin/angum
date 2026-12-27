@@ -15,6 +15,11 @@ maintenance_menu() {
             nv_svc_st="${RED}ОСТАНОВЛЕНА${NC}"
             systemctl is-active --quiet angum-naive.service && nv_svc_st="${GREEN}РАБОТАЕТ${NC}"
         fi
+        local xr_svc_st="${YELLOW}НЕ УСТАНОВЛЕНА${NC}"
+        if [ -f "$XRAY_CONF" ]; then
+            xr_svc_st="${RED}ОСТАНОВЛЕНА${NC}"
+            systemctl is-active --quiet angum-xray.service 2>/dev/null && xr_svc_st="${GREEN}РАБОТАЕТ${NC}"
+        fi
         local of_svc_st="${YELLOW}НЕ УСТАНОВЛЕНА${NC}"
         if [ -f "$OPENFLUX_CONF" ]; then
             local _of_t _of_on _of_p _of_r
@@ -72,6 +77,7 @@ maintenance_menu() {
         echo -e "${CYAN}=========================================================${NC}"
         [ -f "$WG_CONF" ]         && echo -e " Протокол AWG 3.1:     $svc_st"
         [ -f "$NAIVE_CADDYFILE" ] && echo -e " Протокол NaiveProxy:  $nv_svc_st"
+        [ -f "$XRAY_CONF" ]       && echo -e " Протокол Xray XHTTP:  $xr_svc_st"
         [ -f "$OPENFLUX_CONF" ]   && echo -e " Протокол OpenFlux:    $of_svc_st"
         echo -e " Ядро Linux:           ${YELLOW}$(uname -r)${NC}"
         echo -e " Фаервол UFW:          $ufw_hdr"
@@ -340,19 +346,39 @@ force_cleanup_tails() {
 }
 
 view_logs() {
-    clear
-    echo -e "${CYAN}=========================================================${NC}"
-    echo -e " Логи установки и работы ($LOG_FILE)"
-    echo -e "${CYAN}=========================================================${NC}"
-
-    if [ -f "$LOG_FILE" ]; then
-        tail -n 100 "$LOG_FILE"
-    else
-        echo -e "${YELLOW}Файл логов не найден. Установка еще не проводилась.${NC}"
-    fi
-
-    echo -e "\n${CYAN}=========================================================${NC}"
-    read -r -p " Нажмите Enter для возврата в меню..."
+    while true; do
+        clear
+        echo -e "${CYAN}=========================================================${NC}"
+        echo -e " Просмотр логов установки и служб"
+        echo -e "${CYAN}=========================================================${NC}"
+        echo " 1. Лог установки и операций ($LOG_FILE)"
+        echo " 2. AmneziaWG 3.1 (awg-quick@wg0)"
+        echo " 3. NaiveProxy / Caddy (angum-naive.service)"
+        echo " 4. Xray (XHTTP) (angum-xray.service)"
+        echo " 5. Sing-box (angum-singbox.service)"
+        echo " 6. Watchdog (angum-watchdog)"
+        echo " 7. Telegram-бот (angum-bot.service)"
+        echo " 0. Назад в меню"
+        echo -e "${CYAN}=========================================================${NC}"
+        local l_ch
+        read -r -p " Выберите источник (0-7, Enter - 1): " l_ch
+        case "${l_ch:-1}" in
+            0) return ;;
+            1)
+                clear
+                [ -f "$LOG_FILE" ] && tail -n 100 "$LOG_FILE" || echo -e "${YELLOW}Файл логов не найден.${NC}"
+                ;;
+            2) clear; journalctl -u awg-quick@wg0 -n 80 --no-pager 2>&1 || true ;;
+            3) clear; journalctl -u angum-naive.service -n 80 --no-pager 2>&1 || true ;;
+            4) clear; journalctl -u angum-xray.service -n 80 --no-pager 2>&1 || true ;;
+            5) clear; journalctl -u angum-singbox.service -n 80 --no-pager 2>&1 || true ;;
+            6) clear; journalctl -t angum-watchdog -n 80 --no-pager 2>&1 || true ;;
+            7) clear; journalctl -u angum-bot.service -n 80 --no-pager 2>&1 || true ;;
+            *) continue ;;
+        esac
+        echo -e "\n${CYAN}=========================================================${NC}"
+        read -r -p " Нажмите Enter для возврата..."
+    done
 }
 
 handle_cli_args() {
@@ -375,6 +401,11 @@ handle_cli_args() {
             echo -e "${CYAN}=========================================================${NC}"
             echo -e " AmneziaWG 3.1: $awg_st"
             echo -e " NaiveProxy:    $naive_st"
+            if [ -f "$XRAY_CONF" ]; then
+                local xray_st="${RED}ОСТАНОВЛЕН${NC}"
+                systemctl is-active --quiet angum-xray.service 2>/dev/null && xray_st="${GREEN}РАБОТАЕТ (${XRAY_DOMAIN:-?}${XRAY_CDN_DOMAIN:+, CDN: $XRAY_CDN_DOMAIN})${NC}"
+                echo -e " Xray (XHTTP):  $xray_st"
+            fi
             if [ -f "$OPENFLUX_CONF" ]; then
                 local _of_t _of_on _of_p _of_r of_st="${RED}ОСТАНОВЛЕН${NC}"
                 IFS='|' read -r _of_t _of_on _of_p <<< "$(get_openflux_clients_counts)"

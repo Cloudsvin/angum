@@ -1683,7 +1683,7 @@ uninstall_awg_server() {
         return 1
     fi
 
-    if [ ! -f "$NAIVE_CADDYFILE" ] && [ ! -f "$OPENFLUX_CONF" ]; then
+    if [ ! -f "$NAIVE_CADDYFILE" ] && [ ! -f "$XRAY_CONF" ] && [ ! -f "$OPENFLUX_CONF" ]; then
         echo -e " ${YELLOW}Внимание: другие протоколы (NaiveProxy / OpenFlux) не установлены.${NC}"
         echo -e " ${YELLOW}Удаление AWG 3.1 приведет к полному удалению VPN-сервера.${NC}"
         uninstall
@@ -1692,6 +1692,7 @@ uninstall_awg_server() {
 
     local rem_protos=()
     [ -f "$NAIVE_CADDYFILE" ] && rem_protos+=("NaiveProxy")
+    [ -f "$XRAY_CONF" ]       && rem_protos+=("Xray XHTTP")
     [ -f "$OPENFLUX_CONF" ]   && rem_protos+=("OpenFlux")
     local rem_str="${rem_protos[0]}"
     [ ${#rem_protos[@]} -gt 1 ] && rem_str="${rem_protos[0]} и ${rem_protos[1]}"

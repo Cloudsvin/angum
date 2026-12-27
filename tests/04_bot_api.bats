@@ -248,7 +248,7 @@ import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 assert "StatsService" in cfg["api"]["services"] and "HandlerService" in cfg["api"]["services"]
 sb_out = next(o for o in cfg["outbounds"] if o["tag"] == "singbox-out")
-assert sb_out["protocol"] == "socks" and sb_out["settings"]["servers"][0]["port"] == 10881
+assert sb_out["protocol"] == "socks" and "servers" not in sb_out["settings"] and sb_out["settings"]["address"] == "127.0.0.1" and sb_out["settings"]["port"] == 10881
 d_in = next(i for i in cfg["inbounds"] if i["tag"] == "vless-xhttp-direct")
 assert d_in["port"] == 10443 and d_in["streamSettings"]["network"] == "xhttp"
 assert any(c["email"] == "bob" for c in d_in["settings"]["clients"])
@@ -291,4 +291,59 @@ PY_XCFG
     python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["installed"] is False' "$output"
     [ ! -f "$XRAY_CONF" ]
     [ -f "$NAIVE_CADDYFILE" ]
+}
+
+@test "v4.9.1 regressions: updates-run xray, logs xray, restart xray target, and diag Xray alignment + issue counter" {
+    touch "$NAIVE_CADDYFILE"
+    printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"
+    chmod 755 "$XRAY_BIN"
+    systemctl() { return 0; }
+    ensure_xray_bin() { touch "$BATS_TEST_TMPDIR/xray_updated"; return 0; }
+    _xray_restart_and_verify() { return 0; }
+    rebuild_xray_config() { return 0; }
+    touch "$XRAY_CONF"
+
+    # restart xray must NOT invoke ensure_xray_bin
+    run angum_api_dispatch restart xray
+    [ "$status" -eq 0 ]
+    [ ! -f "$BATS_TEST_TMPDIR/xray_updated" ]
+
+    # updates-run xray must succeed and invoke ensure_xray_bin
+    run angum_api_dispatch updates-run xray
+    [ "$status" -eq 0 ]
+    [ -f "$BATS_TEST_TMPDIR/xray_updated" ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["target"]=="xray"' "$output"
+
+    # logs xray must be accepted
+    journalctl() { echo "mock xray log line"; }
+    run angum_api_dispatch logs xray
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["source"]=="xray" and "mock xray log line" in d["logs"]' "$output"
+
+    # Verify diag.sh uses lowercase ((issues++)) and exact 9-col alignment matching [OK] and [FAIL]
+    python3 - "$ANGUM_ROOT/lib/diag.sh" << 'PY_DIAG_CHK'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+assert "ISSUES=" not in txt, "Uppercase ISSUES bug still present in lib/diag.sh!"
+m_ok = re.search(r'echo -e "(\s+)\$\{GREEN\}\[OK\]\$\{NC\}(\s+)Xray \(XHTTP\)', txt)
+m_fl = re.search(r'echo -e "(\s+)\$\{RED\}\[FAIL\](\s+)Xray \(XHTTP\)', txt)
+assert m_ok and m_fl, "Xray diag lines not found or wrong format"
+col_ok = len(m_ok.group(1)) + len("[OK]") + len(m_ok.group(2))
+col_fl = len(m_fl.group(1)) + len("[FAIL]") + len(m_fl.group(2))
+assert col_ok == 9 and col_fl == 9, f"Misaligned Xray status lines: ok={col_ok}, fail={col_fl}"
+PY_DIAG_CHK
+}
+
+@test "v4.9.1 regressions: clients.sh get_client_proto_and_state includes Xray and _restart_bot_after_update helper exists" {
+    ensure_client_meta_record "bob" "0" >/dev/null
+    touch "$XRAY_CONF"
+    run get_client_proto_and_state "bob"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Xray"* ]]
+    [[ "$output" == *"|1" ]]
+
+    declare -F _restart_bot_after_update >/dev/null
+    grep -q 'systemd-run' "$ANGUM_ROOT/lib/core.sh"
+    grep -q 'clear_xray' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'Xray:' "$ANGUM_ROOT/lib/clients.sh"
 }
