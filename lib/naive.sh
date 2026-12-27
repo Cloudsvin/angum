@@ -586,24 +586,25 @@ ensure_caddy_naive_bin() {
         return 1
     }
 
-    local avail_mb=0 temp_swap="/tmp/angum_build.swap" created_swap=0
-    avail_mb=$(awk '/^(MemAvailable|SwapFree):/ {sum += $2} END {print int(sum / 1024)}' /proc/meminfo 2>/dev/null || echo 2048)
-    if (( avail_mb < 1800 )); then
-        echo -e " ${YELLOW}Доступно оперативной памяти: ${avail_mb} МБ.${NC}"
-        echo -e " ${YELLOW}Создание временного swap(1.5 ГБ) для компиляции Go...${NC}"
-        if dd if=/dev/zero of="$temp_swap" bs=1M count=1536 status=none 2>/dev/null && \
-           chmod 600 "$temp_swap" && mkswap "$temp_swap" >/dev/null 2>&1 && swapon "$temp_swap" 2>/dev/null; then
-            created_swap=1
-        else
-            rm -f "$temp_swap" 2>/dev/null || true
-        fi
+    local build_base free_disk_mb
+    build_base=$(_get_disk_build_base)
+    free_disk_mb=$(df -Pm "$build_base" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+    if (( free_disk_mb < 2200 )); then
+        echo -e " ${RED}Недостаточно места на диске в ${build_base}: свободно ${free_disk_mb} МБ (нужно от 2200 МБ для сборки Go/Caddy).${NC}"
+        return 1
     fi
 
+    local temp_swap=""
+    temp_swap=$(_setup_build_swap_if_needed "$build_base" 1800 1536)
+
     local tmp_dir
-    tmp_dir=$(mktemp -d "$SESSION_TMP/naive-build.XXXXXX") || {
-        [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+    tmp_dir=$(mktemp -d "${build_base}/angum-naive-build.XXXXXX") || {
+        _cleanup_build_env "" "$temp_swap"
         return 1
     }
+    chmod 700 "$tmp_dir"
+    mkdir -p "$tmp_dir/tmp" "$tmp_dir/go" "$tmp_dir/gocache" "$tmp_dir/cache"
+    ANGUM_BUILD_DIR="$tmp_dir"
 
     mkdir -p "$tmp_dir/naive_stats"
     cat << 'GO_MOD_EOF' > "$tmp_dir/naive_stats/go.mod"
@@ -992,28 +993,33 @@ var (
 )
 GO_EOF
 
-    export GOPATH="$tmp_dir/go"
-    export GOCACHE="$tmp_dir/gocache"
-    export GOTOOLCHAIN=auto
+    local go_env=(
+        "TMPDIR=$tmp_dir/tmp"
+        "GOTMPDIR=$tmp_dir/tmp"
+        "GOPATH=$tmp_dir/go"
+        "GOMODCACHE=$tmp_dir/go/pkg/mod"
+        "GOCACHE=$tmp_dir/gocache"
+        "XDG_CACHE_HOME=$tmp_dir/cache"
+        "GOTOOLCHAIN=auto"
+        "GOGC=50"
+    )
 
-    echo -e "${CYAN} [1/2]${NC} Установка сборщика xcaddy..."
-    if ! go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest >> "$LOG_FILE" 2>&1; then
-        rm -rf "$tmp_dir"
-        [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+    echo -e "${CYAN} [1/2]${NC} Установка сборщика xcaddy (каталог сборки: ${build_base})..."
+    if ! ( cd "$tmp_dir" && env "${go_env[@]}" go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest >> "$LOG_FILE" 2>&1 ); then
+        _cleanup_build_env "$tmp_dir" "$temp_swap"
         echo -e "${RED} Ошибка установки xcaddy! Проверьте лог: $LOG_FILE${NC}"
         return 1
     fi
 
     echo -e "${CYAN} [2/2]${NC} Компиляция Caddy с forwardproxy + naive_stats..."
     echo -e "       (может занять 1–3 мин)..."
-    if "$GOPATH/bin/xcaddy" build \
+    if ( cd "$tmp_dir" && env "${go_env[@]}" "$tmp_dir/go/bin/xcaddy" build \
         --with github.com/caddyserver/forwardproxy@caddy2=github.com/klzgrad/forwardproxy@naive \
         --with angum.local/naive_stats="$tmp_dir/naive_stats" \
-        --output "${NAIVE_BIN}.tmp.$$" >> "$LOG_FILE" 2>&1; then
+        --output "${NAIVE_BIN}.tmp.$$" >> "$LOG_FILE" 2>&1 ); then
         chmod 755 "${NAIVE_BIN}.tmp.$$"
         mv -f "${NAIVE_BIN}.tmp.$$" "$NAIVE_BIN"
-        rm -rf "$tmp_dir"
-        [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+        _cleanup_build_env "$tmp_dir" "$temp_swap"
         local built_sha
         built_sha=$(git ls-remote "https://github.com/klzgrad/forwardproxy.git" refs/heads/naive 2>/dev/null | awk '{print substr($1,1,7)}' | head -n1)
         set_resource_version "NAIVE_SRV_VER" "${built_sha:-source-built}"
@@ -1021,8 +1027,7 @@ GO_EOF
         return 0
     fi
 
-    rm -rf "$tmp_dir"
-    [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+    _cleanup_build_env "$tmp_dir" "$temp_swap"
     echo -e " ${RED}Ошибка сборки angum-naive из исходников! Проверьте $LOG_FILE${NC}"
     return 1
 }

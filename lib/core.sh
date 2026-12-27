@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.8.5"
+        ANGUM_VERSION="v4.8.7"
     fi
 fi
 
@@ -183,9 +183,15 @@ cleanup() {
         fi
     fi
     ip link del dev "angumtst$$" 2>/dev/null || true
-    if [ -f "/tmp/angum_build.swap" ]; then
-        swapoff "/tmp/angum_build.swap" 2>/dev/null || true
-        rm -f "/tmp/angum_build.swap" 2>/dev/null || true
+    local _sw
+    for _sw in "${ANGUM_BUILD_SWAP:-}" "/var/tmp/angum_build.swap" "${WORKDIR:-/opt/angum}/.build/angum_build.swap" "/tmp/angum_build.swap"; do
+        [ -n "$_sw" ] && [ -f "$_sw" ] || continue
+        swapoff "$_sw" 2>/dev/null || true
+        rm -f "$_sw" 2>/dev/null || true
+    done
+    if [ -n "${ANGUM_BUILD_DIR:-}" ] && [ -d "$ANGUM_BUILD_DIR" ]; then
+        chmod -R u+w "$ANGUM_BUILD_DIR" 2>/dev/null || true
+        rm -rf "$ANGUM_BUILD_DIR" 2>/dev/null || true
     fi
     [ -n "${SESSION_TMP:-}" ] && rm -rf "$SESSION_TMP" 2>/dev/null || true
     rm -rf "$WORKDIR"/wg_sync.$$.* \
@@ -224,6 +230,66 @@ install_shortcut() {
             ln -sfn "$script_path" "$SHORTCUT_BIN" 2>/dev/null || true
         fi
     fi
+}
+
+_get_disk_build_base() {
+    local base="${ANGUM_BUILD_BASE:-/var/tmp}"
+    local fs_type=""
+    if [ -d "$base" ]; then
+        fs_type=$(stat -f -c %T "$base" 2>/dev/null || echo "")
+    fi
+    if [ ! -d "$base" ] || [[ "$fs_type" == "tmpfs" || "$fs_type" == "ramfs" ]]; then
+        base="${WORKDIR:-/opt/angum}/.build"
+        mkdir -p "$base" && chmod 700 "$base"
+    fi
+    echo "$base"
+}
+
+_cleanup_build_env() {
+    local b_dir="${1:-}"
+    local b_swap="${2:-}"
+    if [ -n "$b_dir" ] && [ -d "$b_dir" ]; then
+        chmod -R u+w "$b_dir" 2>/dev/null || true
+        rm -rf "$b_dir" 2>/dev/null || true
+    fi
+    if [ -n "$b_swap" ] && [ -f "$b_swap" ]; then
+        swapoff "$b_swap" 2>/dev/null || true
+        rm -f "$b_swap" 2>/dev/null || true
+    fi
+    [ "${ANGUM_BUILD_DIR:-}" = "$b_dir" ] && ANGUM_BUILD_DIR=""
+    [ "${ANGUM_BUILD_SWAP:-}" = "$b_swap" ] && ANGUM_BUILD_SWAP=""
+}
+
+_setup_build_swap_if_needed() {
+    local build_base="$1"
+    local min_avail_mb="${2:-1800}"
+    local target_swap_mb="${3:-1536}"
+    local avail_mb free_disk_mb swap_mb swap_path
+
+    avail_mb=$(awk '/^(MemAvailable|SwapFree):/ {sum += $2} END {print int(sum / 1024)}' /proc/meminfo 2>/dev/null || echo 2048)
+    if (( avail_mb >= min_avail_mb )); then
+        return 0
+    fi
+
+    free_disk_mb=$(df -Pm "$build_base" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+    swap_mb="$target_swap_mb"
+    if (( free_disk_mb < swap_mb + 2000 )); then
+        swap_mb=$(( free_disk_mb - 2000 ))
+    fi
+    if (( swap_mb < 512 )); then
+        return 0
+    fi
+
+    swap_path="${build_base}/angum_build.swap"
+    echo -e " ${YELLOW}Доступно ОЗУ/Swap: ${avail_mb} МБ. Создание временного дискового swap (${swap_mb} МБ в ${build_base})...${NC}" >&2
+    if dd if=/dev/zero of="$swap_path" bs=1M count="$swap_mb" status=none 2>/dev/null && \
+       chmod 600 "$swap_path" && mkswap "$swap_path" >/dev/null 2>&1 && swapon "$swap_path" 2>/dev/null; then
+        ANGUM_BUILD_SWAP="$swap_path"
+        echo "$swap_path"
+        return 0
+    fi
+    rm -f "$swap_path" 2>/dev/null || true
+    return 0
 }
 
 write_atomic() {

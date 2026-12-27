@@ -316,28 +316,29 @@ PY_OF_ZIP
         return 1
     }
 
-    local avail_mb=0 temp_swap="/tmp/angum_build.swap" created_swap=0
-    avail_mb=$(awk '/^(MemAvailable|SwapFree):/ {sum += $2} END {print int(sum / 1024)}' /proc/meminfo 2>/dev/null || echo 2048)
-    if (( avail_mb < 1800 )); then
-        echo -e " ${YELLOW}Доступно ОЗУ: ${avail_mb} МБ. Создание временного swap (1.5 ГБ) для сборки Go...${NC}"
-        if dd if=/dev/zero of="$temp_swap" bs=1M count=1536 status=none 2>/dev/null && \
-           chmod 600 "$temp_swap" && mkswap "$temp_swap" >/dev/null 2>&1 && swapon "$temp_swap" 2>/dev/null; then
-            created_swap=1
-        else
-            rm -f "$temp_swap" 2>/dev/null || true
-        fi
+    local build_base free_disk_mb
+    build_base=$(_get_disk_build_base)
+    free_disk_mb=$(df -Pm "$build_base" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+    if (( free_disk_mb < 1500 )); then
+        echo -e " ${RED}Недостаточно места на диске в ${build_base}: свободно ${free_disk_mb} МБ (нужно от 1500 МБ для сборки OpenFlux).${NC}"
+        return 1
     fi
 
+    local temp_swap=""
+    temp_swap=$(_setup_build_swap_if_needed "$build_base" 1800 1536)
+
     local tmp_dir
-    tmp_dir=$(mktemp -d "$SESSION_TMP/openflux-build.XXXXXX") || {
-        [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+    tmp_dir=$(mktemp -d "${build_base}/angum-openflux-build.XXXXXX") || {
+        _cleanup_build_env "" "$temp_swap"
         return 1
     }
+    chmod 700 "$tmp_dir"
+    mkdir -p "$tmp_dir/tmp" "$tmp_dir/go" "$tmp_dir/gocache" "$tmp_dir/cache"
+    ANGUM_BUILD_DIR="$tmp_dir"
 
-    echo -e " ${CYAN}[1/2]${NC} Клонирование репозитория OpenFlux..."
+    echo -e " ${CYAN}[1/2]${NC} Клонирование репозитория OpenFlux (каталог сборки: ${build_base})..."
     if ! git clone --depth 1 "https://github.com/p1neappleXpress/OpenFlux.git" "$tmp_dir/src" >> "$LOG_FILE" 2>&1; then
-        rm -rf "$tmp_dir"
-        [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+        _cleanup_build_env "$tmp_dir" "$temp_swap"
         echo -e " ${RED}Ошибка клонирования p1neappleXpress/OpenFlux! Проверьте $LOG_FILE${NC}"
         return 1
     fi
@@ -346,22 +347,27 @@ PY_OF_ZIP
     built_ver="${remote_tag:-$(git -C "$tmp_dir/src" rev-parse --short=7 HEAD 2>/dev/null || echo "source-built")}"
 
     echo -e " ${CYAN}[2/2]${NC} Компиляция бинарника OpenFlux (1–2 мин)..."
-    export GOPATH="$tmp_dir/go"
-    export GOCACHE="$tmp_dir/gocache"
-    export GOTOOLCHAIN=auto
+    local go_env=(
+        "TMPDIR=$tmp_dir/tmp"
+        "GOTMPDIR=$tmp_dir/tmp"
+        "GOPATH=$tmp_dir/go"
+        "GOMODCACHE=$tmp_dir/go/pkg/mod"
+        "GOCACHE=$tmp_dir/gocache"
+        "XDG_CACHE_HOME=$tmp_dir/cache"
+        "GOTOOLCHAIN=auto"
+        "GOGC=50"
+    )
 
-    if ( cd "$tmp_dir/src" && go mod tidy >> "$LOG_FILE" 2>&1 && go build -o "${OPENFLUX_BIN}.tmp.$$" . >> "$LOG_FILE" 2>&1 ); then
+    if ( cd "$tmp_dir/src" && env "${go_env[@]}" go mod tidy >> "$LOG_FILE" 2>&1 && env "${go_env[@]}" go build -o "${OPENFLUX_BIN}.tmp.$$" . >> "$LOG_FILE" 2>&1 ); then
         chmod 755 "${OPENFLUX_BIN}.tmp.$$"
         mv -f "${OPENFLUX_BIN}.tmp.$$" "$OPENFLUX_BIN"
-        rm -rf "$tmp_dir"
-        [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+        _cleanup_build_env "$tmp_dir" "$temp_swap"
         set_resource_version "OPENFLUX_VER" "$built_ver"
         echo -e " ${GREEN}OpenFlux (${built_ver}) успешно собран!${NC}"
         return 0
     fi
 
-    rm -rf "$tmp_dir"
-    [ "$created_swap" -eq 1 ] && { swapoff "$temp_swap" 2>/dev/null || true; rm -f "$temp_swap"; }
+    _cleanup_build_env "$tmp_dir" "$temp_swap"
     echo -e " ${RED}Ошибка компиляции OpenFlux! Проверьте $LOG_FILE${NC}"
     return 1
 }
