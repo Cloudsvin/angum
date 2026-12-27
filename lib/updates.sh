@@ -260,7 +260,7 @@ external_resources_menu() {
         echo -e "${CYAN}=========================================================${NC}"
 
         local u_opt
-        read -r -p " Выберите действие (0-11${prev_angum_rel:+, R}): " u_opt
+        read -r -p " Выберите действие (0-12${prev_angum_rel:+, R}): " u_opt
         case "${u_opt:-0}" in
             1)
                 echo -e "\n${CYAN} Обновление всех установленных компонентов${NC}"
@@ -290,9 +290,12 @@ external_resources_menu() {
                     fi
                 fi
                 if [ -x "$XRAY_BIN" ] || [ -f "$XRAY_CONF" ]; then
-                    if [ "$rem_xray" != "недоступен" ] && { [ "$loc_xray" != "$rem_xray" ] || [ ! -x "$XRAY_BIN" ]; }; then
+                    if [ "$rem_xray" = "недоступен" ] && [ -x "$XRAY_BIN" ]; then
+                        echo -e " ${YELLOW}[WARN]${NC} Xray-core: нет связи с GitHub, обновление пропущено."
+                    elif [ "$loc_xray" != "$rem_xray" ] || [ ! -x "$XRAY_BIN" ]; then
                         if ensure_xray_bin "1" && [ -f "$XRAY_CONF" ]; then
-                            systemctl restart angum-xray.service 2>/dev/null || true
+                            rebuild_xray_config >/dev/null 2>&1 || true
+                            _xray_restart_and_verify || echo -e " ${RED}[FAIL] Xray-core обновлён, но служба не запустилась!${NC}"
                         fi
                     else
                         echo -e " ${GREEN}[OK]${NC} Xray-core актуален."
@@ -442,6 +445,17 @@ external_resources_menu() {
                             [ -n "$_c_of" ] && systemctl is-active --quiet "angum-openflux@${_c_of}.service" && \
                                 _of_refresh_client_link "$_c_of" >/dev/null 2>&1 || true
                         done < <(_of_list_clients)
+                    fi
+                fi
+                read -r -p " Нажмите Enter..."
+                ;;
+            12)
+                if ensure_xray_bin "1" && [ -f "$XRAY_CONF" ]; then
+                    rebuild_xray_config >/dev/null 2>&1 || true
+                    if _xray_restart_and_verify; then
+                        echo -e " ${GREEN}Xray-core обновлён и успешно перезапущен!${NC}"
+                    else
+                        echo -e " ${RED}Ошибка запуска Xray после обновления! Проверьте journalctl -u angum-xray -n 30${NC}"
                     fi
                 fi
                 read -r -p " Нажмите Enter..."

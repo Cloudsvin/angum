@@ -971,14 +971,18 @@ show_client_qr() {
     local naive_link="${3:-}"
     local of_link="${4:-}"
     local sub_link="${5:-}"
+    local xray_direct_link="${6:-}"
+    local xray_cdn_link="${7:-}"
 
-    local has_awg=0 has_naive=0 has_of=0 has_sub=0
+    local has_awg=0 has_naive=0 has_xray_d=0 has_xray_c=0 has_of=0 has_sub=0
     [ -n "$conf_file" ] && [ -f "$conf_file" ] && has_awg=1
     [ -n "$naive_link" ] && has_naive=1
+    [ -n "$xray_direct_link" ] && has_xray_d=1
+    [ -n "$xray_cdn_link" ] && has_xray_c=1
     [ -n "$of_link" ] && has_of=1
     [ -n "$sub_link" ] && has_sub=1
 
-    (( has_awg + has_naive + has_of + has_sub == 0 )) && return 0
+    (( has_awg + has_naive + has_xray_d + has_xray_c + has_of + has_sub == 0 )) && return 0
 
     local qr_actions=()
     echo -e " Какой QR-код показать для сканирования с экрана?"
@@ -992,29 +996,16 @@ show_client_qr() {
     if [ "$has_naive" -eq 1 ]; then
         qr_actions+=("naive");    echo -e " ${YELLOW}${#qr_actions[@]}.${NC} QR прямой ссылки NaiveProxy (naive+https://)"
     fi
-    if [ "$has_xray" -eq 1 ]; then
-        local xr_svc_st="${RED}ОСТАНОВЛЕН${NC}"
-        systemctl is-active --quiet angum-xray.service 2>/dev/null && xr_svc_st="${GREEN}РАБОТАЕТ${NC}"
-        echo -e "
- ${GREEN}Протокол Xray (VLESS + XHTTP)${NC} — $xr_svc_st"
-        if [ -n "$XRAY_DIRECT_LINK" ]; then
-            echo -e " Direct (${CYAN}${XRAY_DOMAIN}${NC}, режим: ${XRAY_MODE:-packet-up}):"
-            echo -e " ${CYAN}••••••${NC}"
-            echo -e "${YELLOW}${XRAY_DIRECT_LINK}${NC}"
-            echo -e " ${CYAN}••••••${NC}"
-        fi
-        if [ -n "$XRAY_CDN_LINK" ]; then
-            echo -e " CDN (${CYAN}${XRAY_CDN_DOMAIN}${NC}, режим: packet-up):"
-            echo -e " ${CYAN}••••••${NC}"
-            echo -e "${YELLOW}${XRAY_CDN_LINK}${NC}"
-            echo -e " ${CYAN}••••••${NC}"
-        fi
+    if [ "$has_xray_d" -eq 1 ]; then
+        qr_actions+=("xray");     echo -e " ${YELLOW}${#qr_actions[@]}.${NC} QR ссылки Xray XHTTP Direct (vless://)"
     fi
-
+    if [ "$has_xray_c" -eq 1 ]; then
+        qr_actions+=("xray_cdn"); echo -e " ${YELLOW}${#qr_actions[@]}.${NC} QR ссылки Xray XHTTP CDN (vless://)"
+    fi
     if [ "$has_of" -eq 1 ]; then
         qr_actions+=("openflux"); echo -e " ${YELLOW}${#qr_actions[@]}.${NC} QR ссылки OpenFlux (openflux://)"
     fi
-    if (( has_awg + has_naive + has_of + has_sub >= 2 )); then
+    if (( has_awg + has_naive + has_xray_d + has_xray_c + has_of + has_sub >= 2 )); then
         qr_actions+=("all");      echo -e " ${YELLOW}${#qr_actions[@]}.${NC} Показать ВСЕ QR-коды подряд"
     fi
     echo -e " ${YELLOW}0.${NC} Не показывать (Enter)"
@@ -1044,6 +1035,14 @@ show_client_qr() {
             echo -e "\n${CYAN}--- QR-код NaiveProxy (TCP HTTP/2) ---${NC}"
             printf '%s' "$naive_link" | qrencode -8 -l L -m 2 -t ansiutf8
             ;;
+        xray)
+            echo -e "\n${CYAN}--- QR-код Xray VLESS + XHTTP (Direct) ---${NC}"
+            printf '%s' "$xray_direct_link" | qrencode -8 -l L -m 2 -t ansiutf8
+            ;;
+        xray_cdn)
+            echo -e "\n${CYAN}--- QR-код Xray VLESS + XHTTP (CDN) ---${NC}"
+            printf '%s' "$xray_cdn_link" | qrencode -8 -l L -m 2 -t ansiutf8
+            ;;
         openflux)
             echo -e "\n${CYAN}--- QR-код OpenFlux (openflux://) ---${NC}"
             printf '%s' "$of_link" | qrencode -8 -l L -m 2 -t ansiutf8
@@ -1061,6 +1060,14 @@ show_client_qr() {
                 echo -e "\n${CYAN}--- QR-код NaiveProxy (TCP HTTP/2) ---${NC}"
                 printf '%s' "$naive_link" | qrencode -8 -l L -m 2 -t ansiutf8
             fi
+            if [ "$has_xray_d" -eq 1 ]; then
+                echo -e "\n${CYAN}--- QR-код Xray VLESS + XHTTP (Direct) ---${NC}"
+                printf '%s' "$xray_direct_link" | qrencode -8 -l L -m 2 -t ansiutf8
+            fi
+            if [ "$has_xray_c" -eq 1 ]; then
+                echo -e "\n${CYAN}--- QR-код Xray VLESS + XHTTP (CDN) ---${NC}"
+                printf '%s' "$xray_cdn_link" | qrencode -8 -l L -m 2 -t ansiutf8
+            fi
             if [ "$has_of" -eq 1 ]; then
                 echo -e "\n${CYAN}--- QR-код OpenFlux (openflux://) ---${NC}"
                 printf '%s' "$of_link" | qrencode -8 -l L -m 2 -t ansiutf8
@@ -1069,7 +1076,6 @@ show_client_qr() {
     esac
     read -r -p $'\n Нажмите Enter, чтобы продолжить...'
 }
-
 _provision_awg_for_client() {
     local CLIENT_NAME="$1"
     [ ! -f "$WG_CONF" ] && return 1
@@ -1288,6 +1294,24 @@ PY_DUC_XR
         echo -e " ${CYAN}••••••${NC}"
     fi
 
+    if [ "$has_xray" -eq 1 ]; then
+        local xr_svc_st="${RED}ОСТАНОВЛЕН${NC}"
+        systemctl is-active --quiet angum-xray.service 2>/dev/null && xr_svc_st="${GREEN}РАБОТАЕТ${NC}"
+        echo -e "\n ${GREEN}Протокол Xray (VLESS + XHTTP)${NC} — $xr_svc_st"
+        if [ -n "$XRAY_DIRECT_LINK" ]; then
+            echo -e " Direct (${CYAN}${XRAY_DOMAIN}${NC}, режим: ${XRAY_MODE:-packet-up}):"
+            echo -e " ${CYAN}••••••${NC}"
+            echo -e " ${YELLOW}${XRAY_DIRECT_LINK}${NC}"
+            echo -e " ${CYAN}••••••${NC}"
+        fi
+        if [ -n "$XRAY_CDN_LINK" ]; then
+            echo -e " CDN (${CYAN}${XRAY_CDN_DOMAIN}${NC}, режим: packet-up):"
+            echo -e " ${CYAN}••••••${NC}"
+            echo -e " ${YELLOW}${XRAY_CDN_LINK}${NC}"
+            echo -e " ${CYAN}••••••${NC}"
+        fi
+    fi
+
     if [ "$has_of" -eq 1 ]; then
         local of_svc_st="${RED}ОСТАНОВЛЕН${NC}"
         if systemctl is-active --quiet "angum-openflux@${CLIENT_NAME}.service" 2>/dev/null; then
@@ -1314,7 +1338,7 @@ PY_DUC_XR
     fi
 
     echo ""
-    show_client_qr "${CLIENT_CONF}" "${AWG_LINK}" "${NAIVE_LINK}" "${OF_LINK}" "${SUB_LINK}"
+    show_client_qr "${CLIENT_CONF}" "${AWG_LINK}" "${NAIVE_LINK}" "${OF_LINK}" "${SUB_LINK}" "${XRAY_DIRECT_LINK}" "${XRAY_CDN_LINK}"
 }
 
 create_client() {
@@ -1500,7 +1524,7 @@ list_clients() {
         echo -e " Клиенты: список, управление, конфиги, QR"
         echo -e "${CYAN}=========================================================${NC}"
 
-        local i=1 c_name proto_b state_b has_a has_n has_o st_label
+        local i=1 c_name proto_b state_b has_a has_n has_o has_x st_label
         local states=()
         local protos=()
         local has_a_arr=()
@@ -1738,7 +1762,7 @@ list_clients() {
 toggle_pause_client() {
     local target="$1"
     local force_mode="${2:-}"
-    local proto_b state_b has_a has_n has_o
+    local proto_b state_b has_a has_n has_o has_x
     IFS='|' read -r proto_b state_b has_a has_n has_o has_x <<< "$(get_client_proto_and_state "$target")"
 
     local action="pause"
@@ -1906,7 +1930,7 @@ delete_all_clients() {
 sync_existing_clients_across_protocols() {
     mapfile -t ALL_CLIENTS < <(get_all_unified_clients)
     [ ${#ALL_CLIENTS[@]} -eq 0 ] && return 0
-    local c_name proto_b state_b has_a has_n has_o
+    local c_name proto_b state_b has_a has_n has_o has_x
     for c_name in "${ALL_CLIENTS[@]}"; do
         IFS='|' read -r proto_b state_b has_a has_n has_o has_x <<< "$(get_client_proto_and_state "$c_name")"
         if [ -f "$WG_CONF" ] && [ "$has_a" -eq 0 ]; then

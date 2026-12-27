@@ -235,7 +235,7 @@ assert ids == [111, 222, 555], f"Expected [111, 222, 555], got {ids}"
 PY_TEST_NOTIFY
 }
 
-@test "v4.9.1+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+@test "v4.9.2+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
@@ -300,7 +300,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.1", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.9.2", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
@@ -352,7 +352,7 @@ bot.angum.api = fake_api
 # 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.9.1" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.9.2" in o_txt
 assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
 assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
@@ -433,7 +433,7 @@ assert any("Инженерные настройки Sing-box" in txt for _, _, t
 PY_TEST_V485
 }
 
-@test "v4.9.1 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
+@test "v4.9.2 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$ANGUM_BOT_EPHEMERAL" << 'PY_TEST_V488'
 import http.server, importlib.util, json, os, subprocess, sys, threading, time
 
@@ -468,7 +468,7 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTG)
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{srv.server_address[1]}", ANGUM_BOT_EPHEMERAL=eph_path)
-ev = json.dumps({"event": "angum_updated", "target": "v4.9.1", "detail": "from:v4.8.7"})
+ev = json.dumps({"event": "angum_updated", "target": "v4.9.2", "detail": "from:v4.8.7"})
 r = subprocess.run([sys.executable, bot_py, "--notify", ev, "--config", bot_conf], env=env, capture_output=True, text=True)
 srv.shutdown()
 
@@ -494,7 +494,7 @@ bot.angum.api = lambda *a, **kw: (
                  traffic=dict(dl_bytes=100, ul_bytes=50, total_bytes=150, awg_bytes=150, naive_bytes=0, openflux_bytes=0)),
             dict(name="bob", paused=False, online=False, last_seen=0, limit_gb=0, expire_date="",
                  traffic=dict(dl_bytes=200, ul_bytes=100, total_bytes=300, awg_bytes=0, naive_bytes=300, openflux_bytes=0)),
-        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.1", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
+        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.2", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(awg=dict(installed=True, active=True), naive=dict(installed=True, active=True), openflux=dict(installed=False)))
     )
@@ -517,7 +517,7 @@ assert "\n\n2. " in st_txt, f"Expected blank line before client 2 in stats:\n{st
 PY_TEST_V488
 }
 
-@test "v4.9.1 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
+@test "v4.9.2 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V490'
 import importlib.util, json, sys
 
@@ -543,7 +543,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.1", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
+            ok=True, version="v4.9.2", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(
                 awg=dict(installed=True, active=True),

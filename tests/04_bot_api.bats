@@ -347,3 +347,107 @@ PY_DIAG_CHK
     grep -q 'clear_xray' "$ANGUM_ROOT/lib/clients.sh"
     grep -q 'Xray:' "$ANGUM_ROOT/lib/clients.sh"
 }
+
+@test "v4.9.2 regressions: Xray online status in API, NAIVE_DOMAIN collision guard, updates-run all includes Naive+OpenFlux, and atomic Caddyfile without CDN ACME spam" {
+    touch "$NAIVE_CADDYFILE"
+    printf '#!/bin/sh\nexit 0\n' > "$XRAY_BIN"
+    chmod 755 "$XRAY_BIN"
+    systemctl() { return 0; }
+    reload_or_restart_naive() { return 0; }
+    deploy_nginx_decoy() {
+        : > "$NGINX_DECOY_CONF"
+        _append_xray_nginx_servers "${1:-}"
+        return 0
+    }
+    setup_traffic_accounting() { return 0; }
+    rebuild_client_subscriptions() { return 0; }
+
+    # 1. Install Xray + CDN and verify atomic Caddyfile has @xray_cdn_host (NO separate cdn.example.org:443 ACME site block)
+    run angum_api_dispatch xray-install "api.example.org" "1"
+    [ "$status" -eq 0 ]
+    run angum_api_dispatch xray-cdn "cdn.example.org"
+    [ "$status" -eq 0 ]
+    grep -q "@xray_cdn_host" "$NAIVE_CADDYFILE"
+    grep -q "host cdn.example.org" "$NAIVE_CADDYFILE"
+    grep -q "@xray_cdn_via_origin" "$NAIVE_CADDYFILE"
+    ! grep -q "^cdn\.example\.org:443" "$NAIVE_CADDYFILE"
+
+    # 2. NAIVE_DOMAIN must reject collision with XRAY_DOMAIN and XRAY_CDN_DOMAIN
+    run angum_api_dispatch naive-domain "api.example.org"
+    [ "$status" -ne 0 ]
+    run angum_api_dispatch naive-domain "cdn.example.org"
+    [ "$status" -ne 0 ]
+
+    # 3. Client active ONLY via Xray (xray_last_seen within 180s) must report online=true
+    python3 - "$WORKDIR/client_traffic.json" << 'PY_XR_ON'
+import json, sys, time
+now = int(time.time())
+db = dict(
+    schema=4, ym="2026-12", naive_boot_id="",
+    clients=dict(
+        bob=dict(
+            awg_month_dl=0, awg_month_ul=0, awg_last_seen=0,
+            naive_month_dl=0, naive_month_ul=0, naive_active=0, naive_last_seen=0,
+            of_month_dl=0, of_month_ul=0, of_active=0, of_last_seen=0,
+            xray_month_dl=4096, xray_month_ul=2048, xray_last_seen=now - 10,
+        )
+    )
+)
+json.dump(db, open(sys.argv[1], "w", encoding="utf-8"))
+PY_XR_ON
+    run angum_api_dispatch client-info "bob"
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); c=d["client"]; assert d["ok"] and c["online"] is True and c["traffic"]["xray_bytes"]==6144' "$output"
+
+    # 4. updates-run all must invoke NaiveProxy, Xray, and OpenFlux updaters too
+    touch "$OPENFLUX_CONF"
+    sed -i 's/^OPENFLUX_ENABLED=.*/OPENFLUX_ENABLED="on"/' "$SETTINGS_CONF" 2>/dev/null || true
+    echo 'OPENFLUX_ENABLED="on"' >> "$SETTINGS_CONF"
+    apt_safe() { return 0; }
+    ensure_kernel_dkms_sync() { return 0; }
+    update_system() { return 0; }
+    ensure_caddy_naive_bin() { touch "$BATS_TEST_TMPDIR/upd_naive"; return 0; }
+    ensure_xray_bin() { touch "$BATS_TEST_TMPDIR/upd_xray"; return 0; }
+    ensure_openflux_bin() { touch "$BATS_TEST_TMPDIR/upd_of"; return 0; }
+    _api_cmd_openflux_restart() { return 0; }
+    self_update_angum() { return 0; }
+    run angum_api_dispatch updates-run all
+    [ "$status" -eq 0 ]
+    [ -f "$BATS_TEST_TMPDIR/upd_naive" ]
+    [ -f "$BATS_TEST_TMPDIR/upd_xray" ]
+    [ -f "$BATS_TEST_TMPDIR/upd_of" ]
+}
+
+@test "v4.9.2 regressions: clients.sh Xray display is in display_unified_client_card (not show_client_qr), QR supports Xray, updates.sh has case 12, no literal newlines" {
+    python3 - "$ANGUM_ROOT" << 'PY_V492_STRUCT'
+import os, re, sys
+root = sys.argv[1]
+
+cl = open(os.path.join(root, "lib/clients.sh"), encoding="utf-8").read()
+qr_blk = cl[cl.index("show_client_qr() {"):cl.index("_provision_awg_for_client() {")]
+duc_blk = cl[cl.index("display_unified_client_card() {"):cl.index("create_client() {")]
+
+# Xray protocol print block must live ONLY in display_unified_client_card, never in show_client_qr
+assert "Протокол Xray (VLESS + XHTTP)" not in qr_blk, "Misplaced Xray display block still inside show_client_qr!"
+assert "Протокол Xray (VLESS + XHTTP)" in duc_blk, "Xray display block missing from display_unified_client_card!"
+# show_client_qr must support xray and xray_cdn options
+assert 'qr_actions+=("xray")' in qr_blk and 'qr_actions+=("xray_cdn")' in qr_blk
+assert 'show_client_qr "${CLIENT_CONF}" "${AWG_LINK}" "${NAIVE_LINK}" "${OF_LINK}" "${SUB_LINK}" "${XRAY_DIRECT_LINK}" "${XRAY_CDN_LINK}"' in duc_blk
+# No global leak of has_x
+for fn in ("list_clients()", "toggle_pause_client()", "sync_existing_clients_across_protocols()"):
+    s = cl.index(fn)
+    hdr = cl[s:s+900]
+    assert "has_o has_x" in hdr, f"has_x not declared local in {fn}"
+
+# updates.sh must have case 12) and prompt (0-12...)
+upd = open(os.path.join(root, "lib/updates.sh"), encoding="utf-8").read()
+assert "(0-12" in upd
+assert re.search(r"^\s+12\)\s*$", upd, re.M), "Missing case 12) in lib/updates.sh"
+
+# No literal multiline echo -e " or $' in naive.sh, clients.sh, diag.sh
+for rel in ("lib/clients.sh", "lib/naive.sh", "lib/diag.sh"):
+    for idx, ln in enumerate(open(os.path.join(root, rel), encoding="utf-8").read().splitlines(), 1):
+        assert not ln.rstrip().endswith('echo -e "'), f"Literal newline in echo -e at {rel}:{idx}"
+        assert not ln.rstrip().endswith("$'"), f"Literal newline in $'...' at {rel}:{idx}"
+PY_V492_STRUCT
+}

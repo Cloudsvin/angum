@@ -377,6 +377,7 @@ for c in target_names:
     online = bool(
         (awg_ls > 0 and (now_ts - awg_ls) <= 180) or
         nv_act > 0 or (nv_ls > 0 and (now_ts - nv_ls) <= 180) or
+        (xr_ls > 0 and (now_ts - xr_ls) <= 180) or
         of_act > 0 or (of_ls > 0 and (now_ts - of_ls) <= 180)
     )
 
@@ -928,6 +929,14 @@ _api_cmd_naive_domain() {
         return 1
     fi
     load_settings 2>/dev/null || true
+    if [ -n "${XRAY_DOMAIN:-}" ] && [ "${new_dom,,}" = "${XRAY_DOMAIN,,}" ]; then
+        _api_json_err "Домен NaiveProxy не может совпадать с субдоменом Xray (${XRAY_DOMAIN})"
+        return 1
+    fi
+    if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ "${new_dom,,}" = "${XRAY_CDN_DOMAIN,,}" ]; then
+        _api_json_err "Домен NaiveProxy не может совпадать с CDN-субдоменом Xray (${XRAY_CDN_DOMAIN})"
+        return 1
+    fi
     NAIVE_DOMAIN="$new_dom"
     save_settings
     if [ "${NAIVE_DECOY_MODE:-builtin}" = "builtin" ]; then
@@ -2115,7 +2124,9 @@ _api_cmd_updates_run() {
             apt_safe upgrade -y --with-new-pkgs >> "$LOG_FILE" 2>&1 || true
             ensure_kernel_dkms_sync >/dev/null 2>&1 || true
             [ -f "$WG_CONF" ] && update_system "nopause" >/dev/null 2>&1 || true
+            if [ -x "$NAIVE_BIN" ] || [ -f "$NAIVE_CADDYFILE" ]; then ensure_caddy_naive_bin "1" >/dev/null 2>&1 && [ -f "$NAIVE_CADDYFILE" ] && { rebuild_naive_caddyfile >/dev/null 2>&1 || true; systemctl is-active --quiet angum-naive.service && systemctl restart angum-naive.service >/dev/null 2>&1 || true; } || true; fi
             if [ -x "$XRAY_BIN" ]; then ensure_xray_bin "1" >/dev/null 2>&1 || true; [ -f "$XRAY_CONF" ] && { rebuild_xray_config >/dev/null 2>&1 || true; _xray_restart_and_verify >/dev/null 2>&1 || true; }; fi
+            if [ -x "$OPENFLUX_BIN" ] || [ -f "$OPENFLUX_CONF" ]; then ensure_openflux_bin "1" >/dev/null 2>&1 && [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ] && _api_cmd_openflux_restart >/dev/null 2>&1 || true; fi
             [ -x "$SINGBOX_BIN" ] && ensure_singbox_bin "1" >/dev/null 2>&1 && ensure_sb_geo_resources "1" >/dev/null 2>&1 && reload_active_singbox >/dev/null 2>&1 || true
             [ -x "$OPERA_BIN" ] && download_opera_proxy_bin "1" >/dev/null 2>&1 && systemctl is-active --quiet angum-opera.service && systemctl restart angum-opera.service >/dev/null 2>&1 || true
             [ -x "$PSIPHON_BIN" ] && update_psiphon_resources >/dev/null 2>&1 || true

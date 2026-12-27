@@ -1147,7 +1147,23 @@ rebuild_naive_caddyfile() {
         stats_directive="        naive_stats"$'\n'
     fi
 
-    write_atomic "$NAIVE_CADDYFILE" 600 <<EOF
+    local has_xray_blk=0 has_cdn_blk=0
+    local _x_path="" _c_path="" _okey_line=""
+    if [ -n "${XRAY_DOMAIN:-}" ] && [ -n "${XRAY_PATH:-}" ] && { [ -f "$XRAY_CONF" ] || [ "${XRAY_ENABLED:-off}" = "on" ]; }; then
+        has_xray_blk=1
+        _x_path="${XRAY_PATH%/}"
+        [[ "$_x_path" != /* ]] && _x_path="/$_x_path"
+        if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -n "${XRAY_CDN_PATH:-}" ]; then
+            has_cdn_blk=1
+            _c_path="${XRAY_CDN_PATH%/}"
+            [[ "$_c_path" != /* ]] && _c_path="/$_c_path"
+            [ -n "${XRAY_ORIGIN_KEY:-}" ] && _okey_line="        header X-Origin-Key ${XRAY_ORIGIN_KEY}"$'\n'
+        fi
+    fi
+
+    # Build entire Caddyfile atomically in a single stream (no partial writes via cat >>)
+    {
+        cat <<EOF
 {
     admin unix//run/angum-naive.sock
     persist_config off
@@ -1161,6 +1177,55 @@ rebuild_naive_caddyfile() {
     tls {
         protocols tls1.2 tls1.3
     }
+EOF
+        if [ "$has_cdn_blk" -eq 1 ]; then
+            # Handle CDN requests arriving at Origin (:443) with Host: XRAY_CDN_DOMAIN
+            # without creating a separate auto-HTTPS site block that would spam ACME errors behind CDN.
+            cat <<EOF
+    @xray_cdn_host {
+        host ${XRAY_CDN_DOMAIN}
+        path ${_c_path} ${_c_path}/*
+${_okey_line}    }
+    handle @xray_cdn_host {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy h2c://127.0.0.1:${XRAY_CDN_PORT:-10444} {
+            flush_interval -1
+            transport http {
+                versions h2c 2
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+    handle {
+        route {
+${stats_directive}            forward_proxy {
+${auth_lines}                hide_ip
+                hide_via
+                probe_resistance ${NAIVE_PROBE_HOST}
+                upstream http://127.0.0.1:10881
+            }
+            header {
+                -Via
+                defer
+            }
+            reverse_proxy 127.0.0.1:8480 {
+                header_up Host {host}
+                header_up X-Real-IP {remote_host}
+                header_up -Via
+                header_up -X-Forwarded-For
+                header_up -X-Forwarded-Proto
+                header_up -X-Forwarded-Host
+                header_down -Via
+            }
+        }
+    }
+}
+EOF
+        else
+            cat <<EOF
     route {
 ${stats_directive}        forward_proxy {
 ${auth_lines}            hide_ip
@@ -1184,37 +1249,10 @@ ${auth_lines}            hide_ip
     }
 }
 EOF
-
-    if [ -n "${XRAY_DOMAIN:-}" ] && [ -n "${XRAY_PATH:-}" ] && { [ -f "$XRAY_CONF" ] || [ "${XRAY_ENABLED:-off}" = "on" ]; }; then
-        local _x_path="${XRAY_PATH%/}"
-        [[ "$_x_path" != /* ]] && _x_path="/$_x_path"
-        local _cdn_block_in_direct=""
-        if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -n "${XRAY_CDN_PATH:-}" ]; then
-            local _c_path="${XRAY_CDN_PATH%/}"
-            [[ "$_c_path" != /* ]] && _c_path="/$_c_path"
-            local _okey_line=""
-            [ -n "${XRAY_ORIGIN_KEY:-}" ] && _okey_line="        header X-Origin-Key ${XRAY_ORIGIN_KEY}"$'
-'
-            _cdn_block_in_direct="    @xray_cdn_via_origin {
-        path ${_c_path} ${_c_path}/*
-${_okey_line}    }
-    handle @xray_cdn_via_origin {
-        request_body {
-            max_size 2MB
-        }
-        reverse_proxy h2c://127.0.0.1:${XRAY_CDN_PORT:-10444} {
-            flush_interval -1
-            transport http {
-                versions h2c 2
-                read_timeout 0
-                write_timeout 0
-            }
-        }
-    }
-"
         fi
 
-        cat << EOF >> "$NAIVE_CADDYFILE"
+        if [ "$has_xray_blk" -eq 1 ]; then
+            cat <<EOF
 
 ${XRAY_DOMAIN}:443 {
     tls {
@@ -1236,35 +1274,13 @@ ${XRAY_DOMAIN}:443 {
             }
         }
     }
-${_cdn_block_in_direct}    handle {
-        reverse_proxy 127.0.0.1:8480 {
-            header_up Host {host}
-            header_up X-Real-IP {remote_host}
-            header_up -Via
-            header_up -X-Forwarded-For
-            header_up -X-Forwarded-Proto
-            header_up -X-Forwarded-Host
-            header_down -Via
-        }
-    }
-}
 EOF
-        if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -n "${XRAY_CDN_PATH:-}" ]; then
-            local _c_path="${XRAY_CDN_PATH%/}"
-            [[ "$_c_path" != /* ]] && _c_path="/$_c_path"
-            local _okey_line=""
-            [ -n "${XRAY_ORIGIN_KEY:-}" ] && _okey_line="        header X-Origin-Key ${XRAY_ORIGIN_KEY}"$'
-'
-            cat << EOF >> "$NAIVE_CADDYFILE"
-
-${XRAY_CDN_DOMAIN}:443 {
-    tls {
-        protocols tls1.2 tls1.3
-    }
-    @xray_cdn {
+            if [ "$has_cdn_blk" -eq 1 ]; then
+                cat <<EOF
+    @xray_cdn_via_origin {
         path ${_c_path} ${_c_path}/*
 ${_okey_line}    }
-    handle @xray_cdn {
+    handle @xray_cdn_via_origin {
         request_body {
             max_size 2MB
         }
@@ -1277,6 +1293,9 @@ ${_okey_line}    }
             }
         }
     }
+EOF
+            fi
+            cat <<EOF
     handle {
         reverse_proxy 127.0.0.1:8480 {
             header_up Host {host}
@@ -1291,10 +1310,8 @@ ${_okey_line}    }
 }
 EOF
         fi
-        chmod 600 "$NAIVE_CADDYFILE"
-    fi
+    } | write_atomic "$NAIVE_CADDYFILE" 600
 }
-
 _core_uninstall_naive() {
     [ -f "$NAIVE_CADDYFILE" ] || return 1
     load_settings 2>/dev/null || true
