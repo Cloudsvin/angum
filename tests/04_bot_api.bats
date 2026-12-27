@@ -7,6 +7,7 @@ setup() {
     cat << 'SET' > "$SETTINGS_CONF"
 SERVER_IP="1.2.3.4"
 SERVER_PORT="51820"
+HEADER_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 NAIVE_DOMAIN="bot.example.org"
 NAIVE_PORT="443"
 SB_MAIN_POOL="opera,psiphon"
@@ -14,7 +15,18 @@ SB_SITES_POOL="wg1"
 SET
     touch "$NGINX_DECOY_CONF"
     printf "bob:SecretPass123\n" > "$NAIVE_USERS"
-    printf "# Client: bob\n[Peer]\n" > "$WG_CONF"
+    cat << 'WG' > "$WG_CONF"
+[Interface]
+PrivateKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+Address = 10.90.0.1/16
+ListenPort = 51820
+HeaderProtectionKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+
+# Client: bob
+[Peer]
+PublicKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+AllowedIPs = 10.90.0.2/32
+WG
     cat << 'AWG' > "$CLIENTS_DIR/bob.conf"
 [Interface]
 Address = 10.90.0.2/32
@@ -37,7 +49,7 @@ AWG
 
     run angum_api_dispatch client-info "bob"
     [ "$status" -eq 0 ]
-    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); c=d["client"]; assert d["ok"] and c["protocols"]["awg"] and c["protocols"]["naive"] and c["awg_vpn_uri"].startswith("vpn://") and c["naive_uri"].startswith("naive+https://bob:") and c["sub_url"].startswith("https://bot.example.org/s/")' "$output"
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); c=d["client"]; assert d["ok"] and c["protocols"]["awg"] and c["protocols"]["naive"] and c["awg_vpn_uri"].startswith("vpn://") and c["naive_uri"].startswith("naive+https://bob:") and "?padding=true" in c["naive_uri"] and c["sub_url"].startswith("https://bot.example.org/s/")' "$output"
 }
 
 @test "angum api client-quota, client-expire, client-set-meta and client-rotate-sub update JSON state" {
@@ -89,4 +101,52 @@ HK
     [ -f "$ANGUM_EVENTS_LOG" ]
     [ -f "$BATS_TEST_TMPDIR/hook_received.json" ]
     python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); assert d["event"]=="client_auto_paused" and d["target"]=="bob" and d["detail"]=="quota"' "$BATS_TEST_TMPDIR/hook_received.json"
+}
+
+@test "_api_awg_apply_server_conf preserves ListenPort, HeaderProtectionKey and paused peers" {
+    sync_wg_config() { return 0; }
+    systemctl() { return 0; }
+    load_settings
+    printf "\n#PAUSED# [Peer]\n#PAUSED# PublicKey = DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=\n" >> "$WG_CONF"
+
+    run _api_awg_apply_server_conf
+    [ "$status" -eq 0 ]
+    grep -q "^ListenPort = 51820$" "$WG_CONF"
+    grep -q "^HeaderProtectionKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=$" "$WG_CONF"
+    grep -q "^# Client: bob$" "$WG_CONF"
+    grep -q "^#PAUSED# \[Peer\]$" "$WG_CONF"
+}
+
+@test "awg-sync-clients delete_all clears only AWG peers and preserves NaiveProxy users" {
+    sync_wg_config() { return 0; }
+    systemctl() { return 0; }
+    rebuild_client_subscriptions() { return 0; }
+
+    run angum_api_dispatch awg-sync-clients delete_all
+    [ "$status" -eq 0 ]
+    ! grep -q "^# Client: bob" "$WG_CONF"
+    [ ! -f "$CLIENTS_DIR/bob.conf" ]
+    grep -q "^bob:SecretPass123$" "$NAIVE_USERS"
+}
+
+@test "sites-domain-add, sites-domain-del-idx (long domain), sb-eng-info and backups-list return valid JSON" {
+    reload_active_singbox() { return 0; }
+    local long_dom="very-long-subdomain-for-telegram-callback-limit-test-example.org"
+    : > "$SB_DOM_SITES"
+
+    run angum_api_dispatch sites-domain-add "$long_dom"
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and sys.argv[2] in d["custom_domains"]' "$output" "$long_dom"
+
+    run angum_api_dispatch sites-domain-del-idx "0"
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and sys.argv[2] not in d["custom_domains"]' "$output" "$long_dom"
+
+    run angum_api_dispatch sb-eng-info
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and "tun_stack" in d and "torrent_block" in d' "$output"
+
+    run angum_api_dispatch backups-list
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and isinstance(d["backups"], list)' "$output"
 }

@@ -89,3 +89,65 @@ setup() {
     [ -x "$IPOPTS_GUARD_BIN" ]
     [ -f "$IPOPTS_GUARD_SVC" ]
 }
+
+@test "naive decoy API blocks Nginx proxy injection, git flag injection, and arbitrary VPS file paths" {
+    touch "$NAIVE_CADDYFILE"
+    deploy_nginx_decoy() { return 0; }
+
+    run _api_cmd_naive_decoy_proxy "https://evil.com;include /etc/passwd;"
+    [ "$status" -ne 0 ]
+
+    run _api_cmd_naive_decoy_proxy "https://example.org/app"
+    [ "$status" -eq 0 ]
+
+    run _api_cmd_naive_decoy_git "https://evil.com/repo --upload-pack=id"
+    [ "$status" -ne 0 ]
+
+    run _api_cmd_naive_decoy_git "https://evil.com/../../etc/passwd"
+    [ "$status" -ne 0 ]
+
+    run _api_cmd_naive_decoy_archive "/etc/passwd" "--uploaded-only"
+    [ "$status" -ne 0 ]
+}
+
+@test "self_update_angum fails closed when SHA256SUMS is missing" {
+    local mock_dl="$BATS_TEST_TMPDIR/mock_nosha"
+    mkdir -p "$mock_dl/pkg/angum-v4.9.9"
+    cp -a "$ANGUM_ROOT/angum.sh" "$ANGUM_ROOT/lib" "$ANGUM_ROOT/py" "$ANGUM_ROOT/decoy" "$mock_dl/pkg/angum-v4.9.9/"
+    echo "4.9.9" > "$mock_dl/pkg/angum-v4.9.9/VERSION"
+    tar -czf "$mock_dl/angum-v4.9.9.tar.gz" -C "$mock_dl/pkg" "angum-v4.9.9"
+
+    ANGUM_REPO="testorg/angum"
+    ANGUM_DOWNLOAD_BASE="file://${mock_dl}"
+    curl() {
+        local url="" out=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -o) out="$2"; shift 2 ;;
+                --connect-timeout|--max-time) shift 2 ;;
+                -*) shift ;;
+                *) url="$1"; shift ;;
+            esac
+        done
+        local src_f="${url#file://}"
+        [ -f "$src_f" ] && cp -f "$src_f" "$out"
+    }
+
+    run self_update_angum "v4.9.9" "cli"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"SHA256SUMS"* ]]
+}
+
+@test "_get_disk_build_base avoids tmpfs and NaiveProxy/OpenFlux builds isolate Go temp dirs on disk" {
+    stat() { echo "tmpfs"; }
+    run _get_disk_build_base
+    [ "$status" -eq 0 ]
+    [ "$output" = "${WORKDIR}/.build" ]
+    [ -d "${WORKDIR}/.build" ]
+
+    ! grep -q 'temp_swap="/tmp/angum_build.swap"' "$ANGUM_ROOT/lib/naive.sh" "$ANGUM_ROOT/lib/openflux.sh"
+    grep -q 'GOTMPDIR=' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'GOMODCACHE=' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'GOGC=50' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'GOTMPDIR=' "$ANGUM_ROOT/lib/openflux.sh"
+}

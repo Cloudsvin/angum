@@ -78,3 +78,18 @@ _set_valid_awg_params() {
     run _vps_validate_ufw_port_spec "10000:20000/udp"; [ "$status" -eq 0 ]
     run _vps_validate_ufw_port_spec "20000:10000/tcp"; [ "$status" -ne 0 ]
 }
+
+@test "_awg_apply_cps_preset applies unified RakNet preset 5 and clear cleanly" {
+    _set_valid_awg_params
+    _awg_apply_cps_preset 5
+    [[ "$I1" == "<b 0x01><t><r 4><b 0x00ffff00fefefefefdfdfdfd12345678><r 8>" ]]
+    [[ "$I3" == "<b 0x0700ffff00fefefefefdfdfdfd12345678><r 14>" ]]
+    run validate_cps_safety
+    [ "$status" -eq 0 ]
+
+    _awg_apply_cps_preset clear
+    [ -z "$I1" ] && [ -z "$I2" ] && [ -z "$I3" ]
+
+    run _awg_apply_cps_preset "99"
+    [ "$status" -ne 0 ]
+}

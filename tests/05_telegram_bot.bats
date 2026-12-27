@@ -6,13 +6,13 @@ setup() {
     export ANGUM_CLIENT_META="$CLIENT_META"
 }
 
-@test "tg_bot.py --pair accepts plain /start and rejects invalid codes, and Bash _bot_run_interactive_pairing returns 0" {
+@test "tg_bot.py --pair requires valid 6-char code, rejects plain /start & bad codes, and Bash _bot_run_interactive_pairing returns 0" {
     python3 - "${ANGUM_ROOT}/angum.sh" "$BOT_CONF" "$BATS_TEST_TMPDIR" << 'PY_TEST_PAIR'
-import http.server, json, os, subprocess, sys, threading
+import http.server, json, os, re, subprocess, sys, threading
 
 angum_sh, bot_conf, tmpdir = sys.argv[1:4]
 sent_msgs = []
-state = dict(sent_updates=False)
+state = dict(pair_code="", sent_updates=False)
 
 class MockTG(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -31,7 +31,7 @@ class MockTG(http.server.BaseHTTPRequestHandler):
         elif method == "getUpdates":
             if body.get("timeout", 0) == 0:
                 resp = {"ok": True, "result": []}
-            elif not state["sent_updates"]:
+            elif not state["sent_updates"] and state["pair_code"]:
                 state["sent_updates"] = True
                 resp = {
                     "ok": True,
@@ -47,9 +47,17 @@ class MockTG(http.server.BaseHTTPRequestHandler):
                         {
                             "update_id": 101,
                             "message": {
+                                "chat": {"id": 888888, "type": "private"},
+                                "from": {"id": 888888, "first_name": "BareStart"},
+                                "text": "/start"
+                            }
+                        },
+                        {
+                            "update_id": 102,
+                            "message": {
                                 "chat": {"id": 219347995, "type": "private"},
                                 "from": {"id": 219347995, "first_name": "Owner", "username": "owner_u"},
-                                "text": "/start"
+                                "text": f"/start {state['pair_code']}"
                             }
                         }
                     ]
@@ -77,18 +85,33 @@ bash_cmd = (
     f'systemctl() {{ return 1; }}; '
     f'_bot_run_interactive_pairing "12345:TEST_TOKEN_ABCDEF0123456789" "owner"'
 )
-r = subprocess.run(["bash", "-c", bash_cmd], capture_output=True, text=True, env=env, timeout=20)
+proc = subprocess.Popen(
+    ["bash", "-c", bash_cmd],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+)
+out_lines = []
+for ln in proc.stdout:
+    out_lines.append(ln)
+    clean_ln = re.sub(r"\x1b\[[0-9;]*m", "", ln)
+    m = re.search(r"Одноразовый код:\s*([A-Z0-9]{6})", clean_ln)
+    if m:
+        state["pair_code"] = m.group(1)
+proc.wait(timeout=20)
+stderr_txt = proc.stderr.read()
 srv.shutdown()
 
-assert r.returncode == 0, f"Bash _bot_run_interactive_pairing failed! rc={r.returncode}\nOUT={r.stdout}\nERR={r.stderr}"
-assert "Пользователь подтверждён" in r.stdout
-assert "219347995" in r.stdout
+stdout_txt = "".join(out_lines)
+assert proc.returncode == 0, f"Bash _bot_run_interactive_pairing failed! rc={proc.returncode}\nOUT={stdout_txt}\nERR={stderr_txt}"
+assert "Пользователь подтверждён" in stdout_txt
+assert "219347995" in stdout_txt
 cfg = json.load(open(bot_conf, "r", encoding="utf-8"))
 assert cfg["owner_id"] == 219347995
 assert cfg["admins"] == [219347995]
 assert 777777 not in cfg["admins"]
+assert 888888 not in cfg["admins"]
 assert any(m["chat_id"] == 219347995 and "Владельцем" in m["text"] for m in sent_msgs)
 assert any(m["chat_id"] == 777777 and "ожидает подтверждения" in m["text"] for m in sent_msgs)
+assert any(m["chat_id"] == 888888 and "ожидает подтверждения" in m["text"] for m in sent_msgs)
 PY_TEST_PAIR
 }
 
@@ -123,7 +146,7 @@ ivan_rec = dict(
     protocols=dict(awg=True, naive=True, openflux=False),
     limit_gb=100, expire_date="2027-01-01", tg_id="555", note="",
     sub_token="abc123", sub_url="https://test.org/s/abc123", portal_url="https://test.org/s/abc123/portal",
-    awg_conf_path="", awg_vpn_uri="vpn://dummy", naive_uri="naive+https://ivan:pw@test.org:443", openflux_uri="",
+    awg_conf_path="", awg_vpn_uri="vpn://dummy", naive_uri="naive+https://ivan:pw@test.org:443?padding=true", openflux_uri="",
     traffic=dict(dl_bytes=1024, ul_bytes=512, total_bytes=1536),
 )
 mock_clients = dict(ivan=ivan_rec)
@@ -212,8 +235,8 @@ assert ids == [111, 222, 555], f"Expected [111, 222, 555], got {ids}"
 PY_TEST_NOTIFY
 }
 
-@test "v4.8.0 bot: role ACLs (Admin gets Restart only), concise /start status, ephemeral QR/links cleanup, ANSI strip, and routing constructor" {
-    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V480'
+@test "v4.8.7+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
 bot_py, bot_conf = sys.argv[1], sys.argv[2]
@@ -227,7 +250,7 @@ assert mod.strip_ansi(r"\033[0;32mВалиден до 05.03.2027\033[0m") == "В
 assert mod.strip_ansi("[0;31mОшибка[0m") == "Ошибка"
 
 cfg = dict(
-    schema=1, token="12345:TEST_TOKEN_V480_0123456789",
+    schema=1, token="12345:TEST_TOKEN_V485_0123456789",
     bot_username="angum_test_bot", owner_id=111, admins=[111, 222],
     admin_meta={"111": {"name": "Owner", "role": "owner"}, "222": {"name": "Admin", "role": "admin"}},
     notifications=True, invites={},
@@ -277,14 +300,14 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.8.0", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.8.7", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
             protocols=dict(
                 awg=dict(installed=True, active=True, clients_total=5),
                 naive=dict(installed=True, active=True, decoy_active=True, clients_total=5),
-                openflux=dict(installed=False),
+                openflux=dict(installed=True, enabled=True, running_channels=2, clients_total=5),
                 singbox=dict(active=True, main_pool=["wg1"], sites_pool=["opera"]),
             ),
         )
@@ -293,7 +316,7 @@ def fake_api(*args, **kw):
             name="ivan", paused=False, auto_paused_reason="", online=True, last_seen=int(time.time()),
             protocols=dict(awg=True, naive=True, openflux=False), limit_gb=0, expire_date="", tg_id="", note="",
             sub_token="tok1", sub_url="https://angum.top/s/tok1", portal_url="https://angum.top/s/tok1/portal",
-            awg_conf_path="", awg_vpn_uri="vpn://abc", naive_uri="naive+https://ivan:pw@angum.top:443", openflux_uri="",
+            awg_conf_path="", awg_vpn_uri="vpn://abc", naive_uri="naive+https://ivan:pw@angum.top:443?padding=true", openflux_uri="",
             traffic=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
         ))
     if cmd == "routing-status":
@@ -315,31 +338,38 @@ def fake_api(*args, **kw):
         d["main_pool"] = [x for x in args[1].split(",") if x]
         d["sites_pool"] = [x for x in args[2].split(",") if x]
         return d
+    if cmd == "sb-eng-info":
+        return dict(
+            ok=True, singbox_version="v1.11.4", urltest_interval="60s", urltest_tolerance=100,
+            tun_stack="system", client_dns="1.1.1.1, 1.0.0.1", torrent_block=True,
+            watchdog_active=True, geo_autoupdate_active=True, srs_count=14, geoblock_domains=420,
+        )
     if cmd == "restart":
         return dict(ok=True, restarted=args[1])
     return dict(ok=True)
 bot.angum.api = fake_api
 
-# 1. Owner /start -> concise status + all Owner buttons + NO standalone "Создать клиента"
+# 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.8.0" in o_txt
-assert "AWG:" in o_txt and "Naive:" in o_txt and "Заглушка:" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.8.7" in o_txt
+assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
+assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
 o_cbs = [b["callback_data"] for row in o_kw["reply_markup"]["inline_keyboard"] for b in row]
 assert "new:start" not in o_cbs
-for must in ("cl:0", "m:home", "awg:menu", "nv:menu", "rt:show", "bkp:menu", "m:diag", "rst:menu", "adm:menu"):
+for must in ("cl:0", "m:stats", "awg:menu", "nv:menu", "of:menu", "rt:show", "spd:menu", "mnt:menu", "adm:menu", "m:home"):
     assert must in o_cbs, f"Missing Owner button {must}"
 
-# 2. Admin /start -> ONLY Clients, Refresh, Restart
+# 2. Admin /start -> Clients, Stats, Speedtest, Restart, Refresh
 sent.clear()
 bot.handle_message({"chat": {"id": 222, "type": "private"}, "from": {"id": 222}, "text": "/start"})
 _, _, a_txt, a_kw = sent[-1]
 a_cbs = [b["callback_data"] for row in a_kw["reply_markup"]["inline_keyboard"] for b in row]
-assert a_cbs == ["cl:0", "m:home", "rst:menu"], f"Unexpected Admin buttons: {a_cbs}"
+assert a_cbs == ["cl:0", "m:stats", "spd:menu", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
 
 # 3. Admin blocked from Owner-only sections, allowed to Restart
-for forbidden in ("awg:menu", "nv:menu", "rt:show", "tun:menu", "st:menu", "bkp:menu", "m:diag", "adm:menu"):
+for forbidden in ("awg:menu", "nv:menu", "of:menu", "rt:show", "sbe:menu", "tun:menu", "st:menu", "bkp:menu", "m:diag", "mnt:menu", "upd:menu", "log:menu", "vps:menu", "adm:menu", "cl:delallq"):
     alerts.clear()
     bot.handle_callback({"id": "cb_f", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": forbidden})
     assert alerts and alerts[-1][2] is True and "Владельцу" in alerts[-1][1], f"Admin not blocked on {forbidden}"
@@ -348,7 +378,7 @@ edited.clear()
 bot.handle_callback({"id": "cb_r", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": "rst:go:all"})
 assert any("выполнен" in txt for _, _, txt, _ in edited)
 
-# 4. Bug 1 fix: QR & links messages are tracked and deleted on menu refresh/navigation
+# 4. Ephemeral QR & links messages are tracked and deleted on menu refresh/navigation
 sent.clear(); deleted.clear()
 bot.handle_callback({"id": "cb_q", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "c:qr:ivan:sub"})
 qr_mid = sent[-1][1]
@@ -356,12 +386,12 @@ assert qr_mid in bot.ephemeral_msgs.get(111, [])
 bot.handle_callback({"id": "cb_h", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "m:home"})
 assert (111, qr_mid) in deleted, f"QR message {qr_mid} was not deleted on refresh!"
 
-# 5. Routing constructor v4.8.1: 3-column colored grid, noop headers, channel popup, draft toggle + apply
+# 5. Routing constructor: 3-column colored grid + Engineering settings button (sbe:menu) + Home row
 edited.clear()
 bot.handle_callback({"id": "cb_rt", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:show"})
 rt_txt, rt_kb = edited[-1][2], edited[-1][3]["reply_markup"]["inline_keyboard"]
 assert "Конструктор маршрутизации Sing-box" in rt_txt
-assert len(rt_kb) == 9 and all(len(row) == 3 for row in rt_kb), f"Expected 9x3 grid, got {[len(r) for r in rt_kb]}"
+assert len(rt_kb) == 10 and all(len(row) == 3 for row in rt_kb[:9]) and len(rt_kb[9]) == 1, f"Expected 9x3 + 1 grid, got {[len(r) for r in rt_kb]}"
 
 # Row 0: blue noop headers
 assert [b["text"] for b in rt_kb[0]] == ["Канал", "Основной IP", "IP Сайтов"]
@@ -372,13 +402,12 @@ assert [rt_kb[i][0]["text"] for i in range(1, 7)] == ["Opera", "Psiphon", "WARP 
 assert all(rt_kb[i][0].get("style") == "primary" for i in range(1, 7))
 assert rt_kb[1][2]["text"] == "⭐" and rt_kb[4][1]["text"] == "⭐"
 
-# Rows 7..8: action rows with green Применить
+# Rows 7..9: action rows with green Применить, Engineering settings, and Home
 assert [b["text"] for b in rt_kb[7]] == ["🔄 Обновить", "🔧 Туннели", "Применить"]
 assert rt_kb[7][2].get("style") == "success"
-assert [b["text"] for b in rt_kb[8]] == ["↩️ Сброс", "🎯 Сайты", "🏠 Меню"]
-
-rt_cbs = [b["callback_data"] for row in rt_kb for b in row]
-assert not any("eng" in c or "dns" in c or "watchdog" in c for c in rt_cbs)
+assert [b["text"] for b in rt_kb[8]] == ["↩️ Сброс", "🎯 Сайты", "🛠 Настройки"]
+assert rt_kb[8][2]["callback_data"] == "sbe:menu"
+assert [b["text"] for b in rt_kb[9]] == ["🏠 Меню"]
 
 # Test noop does not edit message
 edited_before = len(edited)
@@ -396,5 +425,10 @@ assert alerts[-1][2] is True and "Opera Proxy (EU)" in alerts[-1][1] and "48 м�
 bot.handle_callback({"id": "cb_tm", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:tm:opera"})
 bot.handle_callback({"id": "cb_ap", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:apply"})
 assert applied_pools == [("opera,wg1", "opera")], f"Unexpected applied pools: {applied_pools}"
-PY_TEST_V480
+
+# Test Sing-box engineering menu opens for Owner
+edited.clear()
+bot.handle_callback({"id": "cb_sbe", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "sbe:menu"})
+assert any("Инженерные настройки Sing-box" in txt for _, _, txt, _ in edited)
+PY_TEST_V485
 }

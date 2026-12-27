@@ -20,7 +20,7 @@ setup() {
     grep -q "nordic-edge.example.com" "$NGINX_DECOY_DIR/status.html"
 }
 
-@test "rebuild_client_subscriptions builds SVG QR portal without singbox.json" {
+@test "rebuild_client_subscriptions builds SVG QR portal without singbox.json and uses safe data-copy" {
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     cat << 'QR' > "$BATS_TEST_TMPDIR/bin/qrencode"
 #!/bin/sh
@@ -59,6 +59,8 @@ AWG
     [ -f "$portal_file" ]
     grep -q 'id="qr-sub"' "$portal_file"
     grep -q "<svg" "$portal_file"
+    grep -q 'data-copy=' "$portal_file"
+    grep -q 'onclick="cpBtn(this)"' "$portal_file"
 }
 
 @test "self_update_angum and rollback_angum atomically switch releases with SHA-256 verification" {
