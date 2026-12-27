@@ -1115,7 +1115,7 @@ os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, cur_p)
 PY_META_MERGE
             fi
-        ) 202>"/run/angum-traffic.lock"
+        ) 202>"${TRAFFIC_LOCK:-/run/angum-traffic.lock}"
     fi
 
     if [ -f "$tmp_ext/opt/angum/client_traffic.json" ]; then
@@ -1143,7 +1143,7 @@ os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, cur_p)
 PY_EOF
             fi
-        ) 202>"/run/angum-traffic.lock"
+        ) 202>"${TRAFFIC_LOCK:-/run/angum-traffic.lock}"
     fi
 
     rm -rf "$tmp_ext"

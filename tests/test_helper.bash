@@ -42,6 +42,8 @@ setup_angum_env() {
     BOT_CONF="$WORKDIR/bot.json"
     BOT_HOOK_SCRIPT="$WORKDIR/bot_hook.sh"
     EXIT_IP_CACHE="$BATS_TEST_TMPDIR/exit-ip.cache"
+    LOCK_FILE="$BATS_TEST_TMPDIR/angum-installer.lock"
+    TRAFFIC_LOCK="$BATS_TEST_TMPDIR/angum-traffic.lock"
     SUBS_DIR="$BATS_TEST_TMPDIR/subs"
     NGINX_SUBS_INC="$BATS_TEST_TMPDIR/angum-subs.inc"
     IPOPTS_GUARD_BIN="$BATS_TEST_TMPDIR/angum-ipopts-guard"

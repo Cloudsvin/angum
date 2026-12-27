@@ -54,7 +54,7 @@ except Exception:
         pass
     raise
 PY_EOF
-    ) 202>"/run/angum-traffic.lock"
+    ) 202>"${TRAFFIC_LOCK:-/run/angum-traffic.lock}"
 }
 
 setup_traffic_accounting() {
@@ -560,7 +560,7 @@ os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, meta_path)
 print(rec["sub_token"])
 PY_META_ENSURE
-    ) 202>"/run/angum-traffic.lock"
+    ) 202>"${TRAFFIC_LOCK:-/run/angum-traffic.lock}"
 }
 
 _remove_client_meta_record() {
@@ -582,7 +582,7 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, meta_path)
 PY_META_RM
-    ) 202>"/run/angum-traffic.lock"
+    ) 202>"${TRAFFIC_LOCK:-/run/angum-traffic.lock}"
 }
 
 _set_client_meta_field() {
@@ -625,7 +625,7 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, meta_path)
 PY_META_SET
-    ) 202>"/run/angum-traffic.lock"
+    ) 202>"${TRAFFIC_LOCK:-/run/angum-traffic.lock}"
 }
 
 get_client_meta_summary() {
