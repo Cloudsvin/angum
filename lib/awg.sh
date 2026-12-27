@@ -433,6 +433,47 @@ generate_mobile_dns_i1() {
     printf '<r 2><b 0x%s><rc %s><b 0x%s>' "$hex" "$label" "$qtail"
 }
 
+_awg_apply_cps_preset() {
+    local preset="$1"
+    case "$preset" in
+        1)
+            I1="<b 0x000100082112a442><r 12><b 0x80280004><r 4>"
+            I2="<b 0x0001001c2112a442><r 12><b 0x00060009><rc 9><b 0x00000080280004><r 4>"
+            I3="<b 0x8002><t><r 16>"
+            I4=""; I5=""
+            ;;
+        2)
+            I1="<b 0x16feff0000000000000000003a0100002e000000000000002efefd><t><r 28><b 0x000004c02bc02f0100>"
+            I2="<b 0x16fefd00000000000000010020><r 32>"
+            I3=""; I4=""; I5=""
+            ;;
+        3)
+            I1="<b 0x23000020000000000000000000000000000000000000000000000000000000000000000000000000><t><r 4>"
+            I2="<b 0xffffffff><t><r 12>"
+            I3="<b 0xfeff0001><r 20>"
+            I4=""; I5=""
+            ;;
+        4)
+            I1=$(generate_mobile_dns_i1)
+            I2=""; I3=""; I4=""; I5=""
+            ;;
+        5)
+            # RakNet Unconnected Ping (0x01) + Timestamp + RakNet Magic + Client GUID / Open Connection Request 1 & 2
+            I1="<b 0x01><t><r 4><b 0x00ffff00fefefefefdfdfdfd12345678><r 8>"
+            I2="<b 0x0500ffff00fefefefefdfdfdfd123456780b><r 46>"
+            I3="<b 0x0700ffff00fefefefefdfdfdfd12345678><r 14>"
+            I4=""; I5=""
+            ;;
+        clear|0|7)
+            I1=""; I2=""; I3=""; I4=""; I5=""
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 prompt_cps_presets() {
     echo -e "\n${CYAN}=========================================================${NC}"
     echo -e " Настройка Custom Signature Packets (I1-I5)"
@@ -1366,6 +1407,46 @@ change_endpoint_host() {
     read -r -p " Нажмите Enter, чтобы продолжить..."
 }
 
+_core_set_client_dns() {
+    local raw_dns="$1"
+    raw_dns=$(echo "$raw_dns" | tr -d '"'\''`$\r\n\t' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    local valid_dns=1 ip_part _di
+    local cleaned_dns=()
+    IFS=',' read -ra _dns_arr <<< "$raw_dns"
+    for ip_part in "${_dns_arr[@]}"; do
+        ip_part=$(echo "$ip_part" | tr -d ' \t')
+        [ -z "$ip_part" ] && continue
+        if [[ "$ip_part" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && \
+           (( 10#${BASH_REMATCH[1]} <= 255 && 10#${BASH_REMATCH[2]} <= 255 && \
+              10#${BASH_REMATCH[3]} <= 255 && 10#${BASH_REMATCH[4]} <= 255 )); then
+            cleaned_dns+=("$ip_part")
+        else
+            valid_dns=0
+            break
+        fi
+    done
+    if [ "$valid_dns" -ne 1 ] || [ ${#cleaned_dns[@]} -eq 0 ]; then
+        return 1
+    fi
+    load_settings 2>/dev/null || true
+    CLIENT_DNS="${cleaned_dns[0]}"
+    for (( _di=1; _di<${#cleaned_dns[@]}; _di++ )); do
+        CLIENT_DNS+=", ${cleaned_dns[$_di]}"
+    done
+    save_settings
+    [ -f "$SINGBOX_SVC" ] && reload_active_singbox >/dev/null 2>&1 || true
+    if [ -d "$CLIENTS_DIR" ]; then
+        shopt -s nullglob
+        local c_files=("$CLIENTS_DIR"/*.conf)
+        shopt -u nullglob
+        if [ ${#c_files[@]} -gt 0 ]; then
+            sed -i -E "s|^[[:space:]]*DNS[[:space:]]*=.*|DNS = $CLIENT_DNS|" "${c_files[@]}"
+        fi
+    fi
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    return 0
+}
+
 change_dns_settings() {
     load_settings
     clear
@@ -1522,37 +1603,12 @@ install_server_awg() {
     fi
 }
 
-uninstall_awg_server() {
-    if [ ! -f "$WG_CONF" ]; then
-        echo -e " ${RED}AmneziaWG 3.1 не установлен!${NC}"
-        sleep 2
-        return 1
-    fi
-
-    if [ ! -f "$NAIVE_CADDYFILE" ] && [ ! -f "$OPENFLUX_CONF" ]; then
-        echo -e " ${YELLOW}Внимание: другие протоколы (NaiveProxy / OpenFlux) не установлены.${NC}"
-        echo -e " ${YELLOW}Удаление AWG 3.1 приведет к полному удалению VPN-сервера.${NC}"
-        uninstall
-        return $?
-    fi
-
-    local rem_protos=()
-    [ -f "$NAIVE_CADDYFILE" ] && rem_protos+=("NaiveProxy")
-    [ -f "$OPENFLUX_CONF" ]   && rem_protos+=("OpenFlux")
-    local rem_str="${rem_protos[0]}"
-    [ ${#rem_protos[@]} -gt 1 ] && rem_str="${rem_protos[0]} и ${rem_protos[1]}"
-
-    warn_if_ssh_over_vpn
-    local confirm
-    echo -e " Удалить сервер AmneziaWG 3.1?"
-    read -r -p "  (работа ${rem_str} останется нетронутой) (y/N): " confirm
-    [[ ! "$confirm" =~ ^[yY]$ ]] && return 0
-
+_core_uninstall_awg() {
+    [ -f "$WG_CONF" ] || return 1
     load_settings 2>/dev/null || true
     local cfg_port=""
     cfg_port=$(grep -m1 "^[[:space:]]*ListenPort" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
 
-    echo -e " ${YELLOW}Остановка протокола AWG и удаление сетевого интерфейса wg0...${NC}"
     [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
     systemctl disable --now awg-quick@wg0 >/dev/null 2>&1 || true
     awg-quick down wg0 >/dev/null 2>&1 || true
@@ -1582,6 +1638,39 @@ uninstall_awg_server() {
     fi
 
     reload_active_singbox >/dev/null 2>&1 || true
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    return 0
+}
+
+uninstall_awg_server() {
+    if [ ! -f "$WG_CONF" ]; then
+        echo -e " ${RED}AmneziaWG 3.1 не установлен!${NC}"
+        sleep 2
+        return 1
+    fi
+
+    if [ ! -f "$NAIVE_CADDYFILE" ] && [ ! -f "$OPENFLUX_CONF" ]; then
+        echo -e " ${YELLOW}Внимание: другие протоколы (NaiveProxy / OpenFlux) не установлены.${NC}"
+        echo -e " ${YELLOW}Удаление AWG 3.1 приведет к полному удалению VPN-сервера.${NC}"
+        uninstall
+        return $?
+    fi
+
+    local rem_protos=()
+    [ -f "$NAIVE_CADDYFILE" ] && rem_protos+=("NaiveProxy")
+    [ -f "$OPENFLUX_CONF" ]   && rem_protos+=("OpenFlux")
+    local rem_str="${rem_protos[0]}"
+    [ ${#rem_protos[@]} -gt 1 ] && rem_str="${rem_protos[0]} и ${rem_protos[1]}"
+
+    warn_if_ssh_over_vpn
+    local confirm
+    echo -e " Удалить сервер AmneziaWG 3.1?"
+    read -r -p "  (работа ${rem_str} останется нетронутой) (y/N): " confirm
+    [[ ! "$confirm" =~ ^[yY]$ ]] && return 0
+
+    echo -e " ${YELLOW}Остановка протокола AWG и удаление сетевого интерфейса wg0...${NC}"
+    _core_uninstall_awg
     echo -e " ${GREEN}Компонент AmneziaWG 3.1 успешно удален!${NC}"
     echo -e " ${GREEN}Сервер продолжает работу (${rem_str}).${NC}"
     sleep 2

@@ -33,7 +33,7 @@ Angum объединяет несколько независимых сетев�
 * **NaiveProxy + Caddy (TCP:443, HTTP/2 & TLS):** туннелирование поверх сетевого стека Chromium с корректными TLS-отпечатками, автоматическим управлением сертификатами ACME/Let's Encrypt и полноценным сайтом-заглушкой Nginx (встроенный многостраничный шаблон с автоматической уникализацией под домен, пользовательский сайт или Reverse Proxy).
 * **OpenFlux (транспорт поверх доверенных доменов):** экспериментальный модуль передачи трафика через каналы-релеи (Yandex Docs/Boards/Volga, Mail.ru Docs, Cups.online, Avito, Telemost, OneMe) для изучения ограничений по белым спискам.
 * **Sing-box (динамическая маршрутизация и сплит-туннелирование):** распределение исходящего трафика между независимыми пулами **«Основной»** и **«Сайты»** (Opera Proxy, Psiphon VPN, Cloudflare WARP, два слота внешних WireGuard WG1/WG2 и Direct) с автоматическим выбором маршрута по минимальному пингу (`urltest`), защитой от утечек (Kill Switch, отключение IPv6) и раздельными списками категорий/доменов.
-* **Управление и наблюдаемость:** учёт трафика и квот по клиентам, единые подписки `<token>` с веб-порталом, встроенный Telegram-бот управления (без внешних зависимостей, с ролями Owner/Admin и личным кабинетом клиента), а также базовый харденинг Ubuntu (SSH по ключам, UFW rate-limit, Fail2Ban, sysctl).
+* **Управление и наблюдаемость:** учёт трафика и квот по клиентам, единые подписки `/s/<token>` с веб-порталом, встроенный Telegram-бот управления (без внешних зависимостей, с ролями Owner/Admin и личным кабинетом клиента), а также базовый харденинг Ubuntu (SSH по ключам, UFW rate-limit, Fail2Ban, sysctl).
 
 ---
 
@@ -43,7 +43,7 @@ Angum объединяет несколько независимых сетев�
 
 | Платформа | Рекомендуемые приложения |
 | :--- | :--- |
-| **Android** | Termux, Termius, JuiceSSH |
+| **Android** | **Termux**, Termius, JuiceSSH |
 | **iOS / iPadOS** | Termius, Blink Shell |
 | **Windows** | PowerShell / Windows Terminal (встроенный `ssh`), Termius, PuTTY, MobaXterm |
 | **macOS / Linux** | Встроенный Терминал (`ssh`), Termius |
@@ -52,9 +52,9 @@ Angum объединяет несколько независимых сетев�
 
 | Протокол / Формат | Android | iOS / iPadOS | Windows / macOS / Linux |
 | :--- | :--- | :--- | :--- |
-| **AmneziaWG 3.1 (`.conf` / `vpn://`)** | Karing, Throne, AmneziaVPN | Incy, AmneziaVPN | Throne, AmneziaVPN |
-| **NaiveProxy (`naive+https://`)** | Exclave, Throne, Karing | Shadowrocket, Karing | Throne, Karing, Sing-box |
-| **Единая подписка (`<token>`)** | Karing, Throne, Exclave | Karing, Shadowrocket | Karing, Throne |
+| **AmneziaWG 3.1 (`.conf` / `vpn://`)** | AmneziaWG, AmneziaVPN | AmneziaWG, AmneziaVPN | AmneziaWG, AmneziaVPN |
+| **NaiveProxy (`naive+https://`)** | Exclave, NekoBox, Karing | Shadowrocket, Karing | Throne (Nekoray), Karing, Sing-box |
+| **Единая подписка (`/s/<token>`)** | Karing, NekoBox, Exclave | Karing, Shadowrocket | Karing, Throne (Nekoray) |
 | **OpenFlux (`openflux://`)** | OpenFlux Client | OpenFlux Client | OpenFlux Client |
 
 ---
@@ -65,11 +65,11 @@ Angum объединяет несколько независимых сетев�
 
 * **[AmneziaWG](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module)** (`amnezia-vpn`) — модуль ядра Linux, утилиты `amneziawg-tools` и спецификация обфускации AWG.
 * **[sing-box](https://github.com/SagerNet/sing-box)** (`SagerNet`) — универсальная прокси-платформа и движок маршрутизации, лежащий в основе конструктора пулов.
-* **[NaiveProxy](https://github.com/klzgrad/naiveproxy)** (`klzgrad`) и **[Caddy](https://github.com/caddyserver/caddy)** — реализация NaiveProxy и автоматического TLS/ACME.
+* **[NaiveProxy / forwardproxy](https://github.com/klzgrad/forwardproxy)** (`klzgrad`) и **[Caddy](https://github.com/caddyserver/caddy)** — реализация NaiveProxy и автоматического TLS/ACME.
 * **[OpenFlux](https://github.com/p1neappleXpress/OpenFlux)** (`p1neappleXpress`) — транспортный модуль для исследования схем работы с белыми списками.
-* **[Opera-proxy](https://github.com/Alexey71/opera-proxy)** (`Alexey71`) — легковесный клиент прокси-сети Opera.
-* **[Psiphon-tunnel-core](https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries)** (`Psiphon Labs`) — ядро туннелирования Psiphon.
-* **[Warpscout](https://github.com/vernette/warpscout)** (`vernette`) — сканер оптимальных IPv4-эндпоинтов Cloudflare WARP.
+* **[opera-proxy](https://github.com/Alexey71/opera-proxy)** (`Alexey71`) — легковесный клиент прокси-сети Opera.
+* **[psiphon-tunnel-core](https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries)** (`Psiphon Labs`) — ядро туннелирования Psiphon.
+* **[warpscout](https://github.com/vernette/warpscout)** (`vernette`) — сканер оптимальных IPv4-эндпоинтов Cloudflare WARP.
 * **[Nginx](https://nginx.org/)**, **[Fail2Ban](https://github.com/fail2ban/fail2ban)**, **[UFW](https://launchpad.net/ufw)** и **[BATS](https://github.com/bats-core/bats-core)** — веб-сервер заглушки, инструменты защиты VPS и автоматического тестирования.
 
 ---

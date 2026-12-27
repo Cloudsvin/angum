@@ -384,8 +384,13 @@ PY_ZIP
                 read -r -p " Введите URL Git-репозитория с HTML-сайтом: " git_url
                 git_url=$(echo "$git_url" | tr -d ' \t\r\n')
                 [ -z "$git_url" ] && continue
+                if [[ ! "$git_url" =~ ^https?://[a-zA-Z0-9._-]+(:[0-9]{1,5})?/[a-zA-Z0-9._/@-]+$ ]] || [[ "$git_url" == *".."* ]]; then
+                    echo -e " ${RED}Некорректный Git URL (ожидается https://host/org/repo)!${NC}"
+                    sleep 2
+                    continue
+                fi
                 rm -rf "$NGINX_DECOY_DIR"
-                if git clone --depth 1 "$git_url" "$NGINX_DECOY_DIR" >> "$LOG_FILE" 2>&1; then
+                if git clone --depth 1 -- "$git_url" "$NGINX_DECOY_DIR" >> "$LOG_FILE" 2>&1; then
                     rm -rf "$NGINX_DECOY_DIR/.git"
                     NAIVE_DECOY_MODE="custom_dir"
                     NAIVE_DECOY_SRC="$git_url"
@@ -1104,6 +1109,31 @@ ${auth_lines}            hide_ip
 EOF
 }
 
+_core_uninstall_naive() {
+    [ -f "$NAIVE_CADDYFILE" ] || return 1
+    load_settings 2>/dev/null || true
+    systemctl disable --now angum-naive.service >/dev/null 2>&1 || true
+    rm -f "$NAIVE_SVC" /run/angum-naive-stats.json /run/angum-naive.sock
+    rm -rf "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$NGINX_DECOY_DIR" "$SUBS_DIR"
+    rm -f "$NGINX_DECOY_CONF" /etc/nginx/sites-enabled/angum-decoy.conf "$NGINX_SUBS_INC"
+    systemctl reload nginx >/dev/null 2>&1 || true
+
+    if command -v ufw >/dev/null 2>&1 && [ -n "${NAIVE_PORT:-}" ]; then
+        ufw --force delete allow "${NAIVE_PORT}/tcp" >/dev/null 2>&1 || true
+        ufw --force delete allow 80/tcp >/dev/null 2>&1 || true
+    fi
+
+    _modify_client_traffic_db "clear_naive"
+    [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
+
+    NAIVE_ENABLED="off"
+    NAIVE_DOMAIN=""
+    save_settings
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    return 0
+}
+
 uninstall_naive_server() {
     if [ ! -f "$NAIVE_CADDYFILE" ]; then
         echo -e " ${RED}NaiveProxy не установлен!${NC}"
@@ -1130,26 +1160,8 @@ uninstall_naive_server() {
     read -r -p "  (работа ${rem_str} останется нетронутой) (y/N): " confirm
     [[ ! "$confirm" =~ ^[yY]$ ]] && return 0
 
-    load_settings 2>/dev/null || true
     echo -e " ${YELLOW}Остановка и удаление NaiveProxy сервера и сайта-заглушки...${NC}"
-    systemctl disable --now angum-naive.service >/dev/null 2>&1 || true
-    rm -f "$NAIVE_SVC" /run/angum-naive-stats.json /run/angum-naive.sock
-    rm -rf "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$NGINX_DECOY_DIR"
-    rm -f "$NGINX_DECOY_CONF" /etc/nginx/sites-enabled/angum-decoy.conf
-    systemctl reload nginx >/dev/null 2>&1 || true
-
-    if command -v ufw >/dev/null 2>&1 && [ -n "${NAIVE_PORT:-}" ]; then
-        ufw --force delete allow "${NAIVE_PORT}/tcp" >/dev/null 2>&1 || true
-        ufw --force delete allow 80/tcp >/dev/null 2>&1 || true
-    fi
-
-    _modify_client_traffic_db "clear_naive"
-    [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
-
-    NAIVE_ENABLED="off"
-    NAIVE_DOMAIN=""
-    save_settings
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    _core_uninstall_naive
     echo -e " ${GREEN}NaiveProxy отключен и удален.${NC}"
     echo -e " ${GREEN}Сервер продолжает работу (${rem_str}).${NC}"
     sleep 1

@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.8.1"
+        ANGUM_VERSION="v4.8.5"
     fi
 fi
 
@@ -128,7 +128,7 @@ acquire_lock() {
     exec 200>"$LOCK_FILE"
     if ! flock -n 200; then
         if [ "$CLI_MODE" -eq 1 ] || [ ! -t 0 ]; then
-            if flock -w 30 200; then
+            if flock -w 60 200; then
                 return 0
             fi
             echo -e " ${RED}Ошибка: Angum занят другим процессом.${NC}" >&2
@@ -250,6 +250,16 @@ _is_safe_tar_archive() {
         return 1
     fi
     return 0
+}
+
+_write_cache_atomic() {
+    local target="$1"
+    local content="$2"
+    local tmp_f
+    tmp_f=$(mktemp "${target}.tmp.$$.XXXXXX" 2>/dev/null) || return 1
+    printf '%s\n' "$content" > "$tmp_f"
+    chmod 600 "$tmp_f" 2>/dev/null || true
+    mv -f "$tmp_f" "$target" 2>/dev/null || { rm -f "$tmp_f"; return 1; }
 }
 
 invalidate_exit_ip_cache() {
@@ -856,6 +866,7 @@ self_update_angum() {
         return 1
     fi
 
+    local sha_verified=0
     if curl -fsSL --connect-timeout 8 --max-time 20 "${dl_base}/SHA256SUMS" -o "${tmp_upd_dir}/SHA256SUMS" 2>/dev/null; then
         local expected_sha actual_sha
         expected_sha=$(awk -v f="$archive_name" '$2 == f || $2 == ("*" f) {print $1; exit}' "${tmp_upd_dir}/SHA256SUMS")
@@ -868,10 +879,19 @@ self_update_angum() {
                 rm -rf "$tmp_upd_dir"
                 return 1
             fi
+            sha_verified=1
             echo -e " ${GREEN}[OK]${NC}   Контрольная сумма SHA-256 подтверждена"
         fi
-    else
-        echo -e " ${YELLOW}[WARN]${NC} Файл SHA256SUMS не найден в релизе — проверка целостности пропущена"
+    fi
+    if [ "$sha_verified" -ne 1 ]; then
+        if [ "${ANGUM_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+            echo -e " ${YELLOW}[WARN]${NC} SHA256SUMS недоступен — продолжено по ANGUM_ALLOW_UNVERIFIED=1"
+        else
+            echo -e " ${RED}[SECURITY] Файл SHA256SUMS отсутствует или не содержит хэш для ${archive_name} — обновление отменено!${NC}"
+            echo -e " ${YELLOW}Для принудительного обхода задайте ANGUM_ALLOW_UNVERIFIED=1.${NC}"
+            rm -rf "$tmp_upd_dir"
+            return 1
+        fi
     fi
 
     if ! _is_safe_tar_archive "${tmp_upd_dir}/${archive_name}"; then

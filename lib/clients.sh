@@ -526,7 +526,9 @@ ensure_client_meta_record() {
     local c_name="$1"
     local force_regen="${2:-0}"
     mkdir -p "$WORKDIR" && chmod 700 "$WORKDIR"
-    python3 - "$CLIENT_META" "$c_name" "$force_regen" << 'PY_META_ENSURE'
+    (
+        flock -w 10 202 || exit 1
+        python3 - "$CLIENT_META" "$c_name" "$force_regen" << 'PY_META_ENSURE'
 import sys, os, json, secrets, tempfile
 
 meta_path, c_name, force_regen = sys.argv[1:4]
@@ -558,14 +560,19 @@ os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, meta_path)
 print(rec["sub_token"])
 PY_META_ENSURE
+    ) 202>"/run/angum-traffic.lock"
 }
 
 _remove_client_meta_record() {
     local c_name="$1"
     [ -f "$CLIENT_META" ] || return 0
-    python3 - "$CLIENT_META" "$c_name" << 'PY_META_RM' 2>/dev/null || true
+    (
+        flock -w 10 202 || exit 0
+        python3 - "$CLIENT_META" "$c_name" << 'PY_META_RM' 2>/dev/null || true
 import sys, os, json, tempfile
 meta_path, c_name = sys.argv[1:3]
+if not os.path.exists(meta_path):
+    sys.exit(0)
 with open(meta_path, "r", encoding="utf-8") as f:
     data = json.load(f)
 data.get("clients", {}).pop(c_name, None)
@@ -575,21 +582,35 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, meta_path)
 PY_META_RM
+    ) 202>"/run/angum-traffic.lock"
 }
 
 _set_client_meta_field() {
     local c_name="$1"
     local field="$2"
     local value="$3"
-    ensure_client_meta_record "$c_name" "0" >/dev/null
-    python3 - "$CLIENT_META" "$c_name" "$field" "$value" << 'PY_META_SET'
-import sys, os, json, tempfile
+    mkdir -p "$WORKDIR" && chmod 700 "$WORKDIR"
+    (
+        flock -w 10 202 || exit 1
+        python3 - "$CLIENT_META" "$c_name" "$field" "$value" << 'PY_META_SET'
+import sys, os, json, secrets, tempfile
 meta_path, c_name, field, val = sys.argv[1:5]
-with open(meta_path, "r", encoding="utf-8") as f:
-    data = json.load(f)
+data = {"schema": 1, "last_checked_ym": "", "clients": {}}
+if os.path.exists(meta_path):
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data.update(loaded)
+            if not isinstance(data.get("clients"), dict):
+                data["clients"] = {}
+    except Exception:
+        pass
 rec = data.setdefault("clients", {}).setdefault(c_name, {
     "limit_gb": 0, "expire_date": "", "sub_token": "", "auto_paused_reason": ""
 })
+if not rec.get("sub_token"):
+    rec["sub_token"] = secrets.token_hex(16)
 if field == "limit_gb":
     try:
         fv = float(val)
@@ -604,6 +625,7 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, meta_path)
 PY_META_SET
+    ) 202>"/run/angum-traffic.lock"
 }
 
 get_client_meta_summary() {
@@ -953,7 +975,7 @@ for c in all_clients:
           <p class="muted">Auto-updates profile, traffic quota, and expiration inside the app.</p>
           <div class="row">
             <a class="btn primary" href="{html.escape(karing_deep)}">Open in Karing</a>
-            <button class="btn" onclick="cp('{html.escape(sub_url)}','Subscription URL copied')">Copy Subscription URL</button>
+            <button class="btn" data-copy="{html.escape(sub_url, quote=True)}" data-msg="Subscription URL copied" onclick="cpBtn(this)">Copy Subscription URL</button>
             {sub_qr_btn}
           </div>
           <code class="box">{html.escape(sub_url)}</code>
@@ -965,7 +987,7 @@ for c in all_clients:
         cards.append(f"""<div class="card">
           <h3>NaiveProxy Direct Link (HTTP/2 TCP 443)</h3>
           <div class="row">
-            <button class="btn" onclick="cp('{html.escape(naive_uri)}','NaiveProxy link copied')">Copy naive+https://</button>
+            <button class="btn" data-copy="{html.escape(naive_uri, quote=True)}" data-msg="NaiveProxy link copied" onclick="cpBtn(this)">Copy naive+https://</button>
             {naive_qr_btn}
           </div>
           <code class="box">{html.escape(naive_uri)}</code>
@@ -975,7 +997,7 @@ for c in all_clients:
         awg_btns = []
         awg_qrs = []
         if awg_uri:
-            awg_btns.append(f"""<button class="btn primary" onclick="cp('{html.escape(awg_uri)}','AmneziaVPN link copied')">Copy vpn:// (AmneziaVPN)</button>""")
+            awg_btns.append(f"""<button class="btn primary" data-copy="{html.escape(awg_uri, quote=True)}" data-msg="AmneziaVPN link copied" onclick="cpBtn(this)">Copy vpn:// (AmneziaVPN)</button>""")
             awg_vpn_qr = make_qr_svg(awg_uri)
             if awg_vpn_qr:
                 awg_btns.append('<button class="btn" onclick="tqr(\'qr-awg-vpn\')">QR (vpn://)</button>')
@@ -1000,7 +1022,7 @@ for c in all_clients:
         cards.append(f"""<div class="card">
           <h3>OpenFlux (Whitelist Reserve)</h3>
           <div class="row">
-            <button class="btn" onclick="cp('{html.escape(of_uri)}','OpenFlux link copied')">Copy openflux://</button>
+            <button class="btn" data-copy="{html.escape(of_uri, quote=True)}" data-msg="OpenFlux link copied" onclick="cpBtn(this)">Copy openflux://</button>
             {of_qr_btn}
           </div>
           <code class="box">{html.escape(of_uri)}</code>
@@ -1045,7 +1067,9 @@ h1{margin:0 0 6px;font-size:1.35rem}h3{margin:0 0 8px;font-size:1rem}.muted{colo
 </div>
 <div id="t"></div>
 <script>
-function cp(s,m){navigator.clipboard?navigator.clipboard.writeText(s).then(()=>ok(m)):ok(m);}
+function cp(s,m){if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(s).then(()=>ok(m)).catch(()=>fbCp(s,m));}else{fbCp(s,m);}}
+function fbCp(s,m){var ta=document.createElement('textarea');ta.value=s;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(e){}document.body.removeChild(ta);ok(m);}
+function cpBtn(el){cp(el.getAttribute('data-copy')||'',el.getAttribute('data-msg')||'Copied');}
 function ok(m){var e=document.getElementById('t');e.textContent=m;e.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>e.style.display='none',2600);}
 function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('open');}
 </script>
@@ -1432,7 +1456,7 @@ display_unified_client_card() {
         if [ -n "$n_line" ]; then
             has_naive=1
             NAIVE_PASS="${n_line#*:}"
-            NAIVE_LINK="naive+https://${CLIENT_NAME}:${NAIVE_PASS}@${NAIVE_DOMAIN}:${NAIVE_PORT:-443}#Naive-${CLIENT_NAME}"
+            NAIVE_LINK="naive+https://${CLIENT_NAME}:${NAIVE_PASS}@${NAIVE_DOMAIN}:${NAIVE_PORT:-443}?padding=true#Naive-${CLIENT_NAME}"
         fi
     fi
 

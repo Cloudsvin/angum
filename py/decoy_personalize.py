@@ -351,9 +351,7 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
         ("width:38.3%;", f"width:{pct_used:.1f}%;"),
         ("1,294,810", f"{objects_cnt:,}"),
         ("84,210", f"{base_iops:,}"),
-        ("84200", str(base_iops)),
         ("14.8 Gbps", f"{base_bw} Gbps"),
-        ("14.8", str(base_bw)),
         ("eu-west-1 (Frankfurt)", regs[0]),
         ("eu-north-1 (Stockholm)", regs[1]),
         ("eu-central-1 (Zurich)", regs[2]),
@@ -380,6 +378,9 @@ def personalize_dir(site_dir: str, domain: str) -> dict:
 
             for old_s, new_s in spec_replacements:
                 txt = txt.replace(old_s, new_s)
+            if fn.endswith(".js"):
+                txt = re.sub(r"(\bbaseIops\s*(?::|\|\|)\s*)84200\b", rf"\g<1>{base_iops}", txt)
+                txt = re.sub(r"(\bbaseBwGbps\s*(?::|\|\|)\s*)14\.8\b", rf"\g<1>{base_bw}", txt)
 
             if fn.endswith(".html"):
                 crit_css = (

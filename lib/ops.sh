@@ -256,7 +256,7 @@ for c_name in all_names:
     if n_rec and n_rec.get("password"):
         ndom = cfg.get("NAIVE_DOMAIN") or "domain"
         nport = cfg.get("NAIVE_PORT") or "443"
-        summary_lines.append(f"  NaiveProxy:       naive+https://{c_name}:{n_rec['password']}@{ndom}:{nport}#Naive-{c_name}")
+        summary_lines.append(f"  NaiveProxy:       naive+https://{c_name}:{n_rec['password']}@{ndom}:{nport}?padding=true#Naive-{c_name}")
 
 manifest_data = {
     "version": 2,
@@ -1091,11 +1091,13 @@ PY_EOF
     fi
 
     if [ -f "$tmp_ext/opt/angum/client_meta.json" ]; then
-        if [ ! -f "$CLIENT_META" ] || [ "$mode_sel" = "1" ]; then
-            cp -f "$tmp_ext/opt/angum/client_meta.json" "$CLIENT_META"
-            chmod 600 "$CLIENT_META"
-        else
-            python3 - "$CLIENT_META" "$tmp_ext/opt/angum/client_meta.json" << 'PY_META_MERGE' 2>/dev/null || true
+        (
+            flock -w 10 202 || exit 0
+            if [ ! -f "$CLIENT_META" ] || [ "$mode_sel" = "1" ]; then
+                cp -f "$tmp_ext/opt/angum/client_meta.json" "$CLIENT_META"
+                chmod 600 "$CLIENT_META"
+            else
+                python3 - "$CLIENT_META" "$tmp_ext/opt/angum/client_meta.json" << 'PY_META_MERGE' 2>/dev/null || true
 import sys, os, json, tempfile
 cur_p, bak_p = sys.argv[1], sys.argv[2]
 with open(cur_p, "r", encoding="utf-8") as f:
@@ -1112,7 +1114,8 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, cur_p)
 PY_META_MERGE
-        fi
+            fi
+        ) 202>"/run/angum-traffic.lock"
     fi
 
     if [ -f "$tmp_ext/opt/angum/client_traffic.json" ]; then
@@ -2603,6 +2606,135 @@ external_resources_menu() {
     done
 }
 
+run_server_autofix() {
+    load_settings 2>/dev/null || true
+    if ! dpkg --audit >/dev/null 2>&1 || ! apt-get check >/dev/null 2>&1; then
+        dpkg --configure -a >> "$LOG_FILE" 2>&1 || true
+        apt_safe install -f -y >> "$LOG_FILE" 2>&1 || true
+    fi
+    check_file_permissions
+    apply_sysctl_tuning
+    if [ -f "$SYSCTL_SEC_CONF" ]; then
+        sysctl -p "$SYSCTL_SEC_CONF" >> "$LOG_FILE" 2>&1 || true
+    fi
+    ensure_sb_geo_resources "0" >/dev/null 2>&1 || true
+
+    if [ -f "$WG_CONF" ]; then
+        if ! check_awg31_support; then
+            install_deps || true
+        else
+            ensure_kernel_dkms_sync
+        fi
+        modprobe amneziawg 2>/dev/null || true
+
+        if grep -q "masquerade" "$WG_CONF" 2>/dev/null || ! grep -q 'oifname .*sb0.* accept' "$WG_CONF" 2>/dev/null; then
+            local srv_priv cur_hpk l_port peers_blk tmp_wg_mig
+            srv_priv=$(grep -m1 "^[[:space:]]*PrivateKey" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+            cur_hpk=$(grep -m1 "^[[:space:]]*HeaderProtectionKey" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+            l_port=$(grep -m1 "^[[:space:]]*ListenPort" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+            peers_blk=$(awk '/^# Client:|^\[Peer\]|^#PAUSED# \[Peer\]/{flag=1} flag{print}' "$WG_CONF")
+            if [ -n "$srv_priv" ]; then
+                tmp_wg_mig=$(mktemp "${WG_CONF}.tmp.$$.XXXXXX")
+                write_server_interface_section "$tmp_wg_mig" "$srv_priv" "${l_port:-$SERVER_PORT}" "${cur_hpk:-$HEADER_KEY}"
+                [ -n "$peers_blk" ] && printf '%s\n' "$peers_blk" >> "$tmp_wg_mig"
+                chmod 600 "$tmp_wg_mig"
+                mv -f "$tmp_wg_mig" "$WG_CONF"
+            fi
+        fi
+
+        ensure_vpn_gen "force" >/dev/null 2>&1 || true
+        update_all_clients_obfuscation >/dev/null 2>&1 || true
+        systemctl enable --now awg-quick@wg0 2>/dev/null || true
+        systemctl restart awg-quick@wg0 2>/dev/null || true
+    fi
+
+    if [ -f "$CONF_DIR/extwg1.conf" ]; then
+        mkdir -p /etc/wireguard && ln -sf "$CONF_DIR/extwg1.conf" /etc/wireguard/extwg1.conf 2>/dev/null || true
+        systemctl enable --now awg-quick@extwg1 2>/dev/null || true
+        systemctl restart awg-quick@extwg1 2>/dev/null || true
+    fi
+    if [ -f "$CONF_DIR/extwg2.conf" ]; then
+        mkdir -p /etc/wireguard && ln -sf "$CONF_DIR/extwg2.conf" /etc/wireguard/extwg2.conf 2>/dev/null || true
+        systemctl enable --now awg-quick@extwg2 2>/dev/null || true
+        systemctl restart awg-quick@extwg2 2>/dev/null || true
+    fi
+    [ "${WARP_ENABLED:-off}" = "on" ] && ensure_warp_config "0" >/dev/null 2>&1 || true
+    if [ -f "$PSIPHON_CONF" ]; then
+        [ ! -x "$PSIPHON_BIN" ] && update_psiphon_resources >/dev/null 2>&1 || true
+        apply_psiphon_country_config >/dev/null 2>&1 || true
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable --now angum-psiphon.service 2>/dev/null || true
+        systemctl restart angum-psiphon.service 2>/dev/null || true
+    fi
+    if [ -f "$OPERA_CONF" ]; then
+        download_opera_proxy_bin "0" >/dev/null 2>&1 || true
+        apply_opera_config >/dev/null 2>&1 || true
+        systemctl enable --now angum-opera.service 2>/dev/null || true
+        systemctl restart angum-opera.service 2>/dev/null || true
+    fi
+
+    if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
+        _ensure_openflux_user
+        ensure_openflux_bin "0" >/dev/null 2>&1 || true
+        rebuild_openflux_template >/dev/null 2>&1 || true
+    fi
+
+    setup_singbox_service >/dev/null 2>&1 || true
+    setup_traffic_accounting "1" >/dev/null 2>&1 || true
+
+    if [ "${NAIVE_ENABLED:-off}" = "on" ] || [ -f "$NAIVE_CADDYFILE" ]; then
+        deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
+        ensure_caddy_naive_bin "0" >/dev/null 2>&1 || true
+        rebuild_naive_caddyfile >/dev/null 2>&1 || true
+        if command -v ufw >/dev/null 2>&1 && ufw status | grep -qiwE "(active|активен)"; then
+            ufw allow 80/tcp >> "$LOG_FILE" 2>&1 || true
+            ufw allow "${NAIVE_PORT:-443}/tcp" >> "$LOG_FILE" 2>&1 || true
+        fi
+        systemctl enable --now angum-naive.service 2>/dev/null || true
+        systemctl restart angum-naive.service 2>/dev/null || true
+    fi
+
+    if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
+        local _c_of
+        while IFS= read -r _c_of; do
+            [ -z "$_c_of" ] && continue
+            _of_read_client_conf "$_c_of" || continue
+            if [ "$OF_C_PAUSED" != "1" ]; then
+                systemctl enable --now "angum-openflux@${_c_of}.service" 2>/dev/null || true
+                systemctl restart "angum-openflux@${_c_of}.service" 2>/dev/null || true
+            fi
+        done < <(_of_list_clients)
+        sleep 2
+        while IFS= read -r _c_of; do
+            [ -n "$_c_of" ] && systemctl is-active --quiet "angum-openflux@${_c_of}.service" 2>/dev/null && \
+                _of_refresh_client_link "$_c_of" >/dev/null 2>&1 || true
+        done < <(_of_list_clients)
+    fi
+
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -qiwE "(active|активен)"; then
+        _ensure_ufw_ssh_ports_allowed
+        if [ -f "$WG_CONF" ]; then
+            ufw allow "$SERVER_PORT/udp" >> "$LOG_FILE" 2>&1
+            ufw allow in on wg0 to any port 10880 proto tcp >> "$LOG_FILE" 2>&1 || true
+            ufw allow in on sb0 >> "$LOG_FILE" 2>&1 || true
+            ufw route allow in on wg0 out on sb0 >> "$LOG_FILE" 2>&1 || true
+            ufw route allow in on sb0 out on wg0 >> "$LOG_FILE" 2>&1 || true
+        fi
+        ufw reload >> "$LOG_FILE" 2>&1 || true
+    fi
+
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    if command -v fail2ban-client >/dev/null 2>&1 && [ -f "$FAIL2BAN_JAIL_CONF" ]; then
+        _vps_configure_fail2ban "$(_vps_detect_current_ssh_port)" >/dev/null 2>&1 || true
+    fi
+    if [ -x "$IPOPTS_GUARD_BIN" ] && ! "$IPOPTS_GUARD_BIN" status >/dev/null 2>&1; then
+        _vps_setup_ipopts_guard >/dev/null 2>&1 || true
+    fi
+    setup_ext_watchdog >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    return 0
+}
+
 run_server_diagnostics() {
     local diag_mode="${1:-interactive}"
     load_settings 2>/dev/null || true
@@ -3585,7 +3717,7 @@ update_system() {
 
     if [ "$old_dkms" = "$new_dkms" ] && [ "$old_tools" = "$new_tools" ] && lsmod 2>/dev/null | grep -q "^amneziawg"; then
         echo -e " ${GREEN}Уже установлена последняя версия AWG 3.1 (${new_tools:-актуально}). Перезапуск туннелей не требуется.${NC}"
-        [ "$pause_mode" != "nopause" ] && read -r -p " Нажмите Enter, чтобы продолжить..."
+        [[ "$pause_mode" != "nopause" && "$pause_mode" != "noninteractive" ]] && read -r -p " Нажмите Enter, чтобы продолжить..."
         return 0
     fi
 
@@ -3629,7 +3761,7 @@ update_system() {
         echo -e " ${RED}Внимание: Служба не запустилась автоматически.${NC}"
         echo -e " ${RED}Проверьте логи или выполните reboot.${NC}"
     fi
-    [ "$pause_mode" != "nopause" ] && read -r -p " Нажмите Enter, чтобы продолжить..."
+    [[ "$pause_mode" != "nopause" && "$pause_mode" != "noninteractive" ]] && read -r -p " Нажмите Enter, чтобы продолжить..."
 }
 
 warn_if_ssh_over_vpn() {

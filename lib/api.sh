@@ -287,17 +287,24 @@ if os.path.exists(naive_users):
             if u and not u.startswith("#"):
                 naive_pass[u] = p.strip()
 
-of_links, of_paused, of_set = {}, set(), set()
+of_links, of_paused, of_set, of_meta = {}, set(), set(), {}
 if os.path.isdir(of_dir):
     for entry in os.listdir(of_dir):
         cf = os.path.join(of_dir, entry, "client.conf")
         if not os.path.isfile(cf):
             continue
         of_set.add(entry)
+        tr_v, url_v = "", ""
         with open(cf, "r", encoding="utf-8", errors="ignore") as f:
             for ln in f:
-                if ln.strip().startswith("OPENFLUX_PAUSED=") and "1" in ln:
+                st = ln.strip()
+                if st.startswith("OPENFLUX_PAUSED=") and "1" in st:
                     of_paused.add(entry)
+                elif st.startswith("OPENFLUX_TRANSPORT="):
+                    tr_v = st.split("=", 1)[1].strip().strip('"')
+                elif st.startswith("OPENFLUX_URL="):
+                    url_v = st.split("=", 1)[1].strip().strip('"')
+        of_meta[entry] = {"transport": tr_v, "url": url_v}
         sl = os.path.join(of_dir, entry, "share.link")
         if os.path.isfile(sl):
             of_links[entry] = open(sl, "r", encoding="utf-8", errors="ignore").read().strip()
@@ -350,6 +357,7 @@ for c in target_names:
             "naive": (c in naive_pass),
             "openflux": (c in of_set)
         },
+        "openflux_info": of_meta.get(c, {}),
         "limit_gb": float(m.get("limit_gb", 0) or 0),
         "expire_date": str(m.get("expire_date", "") or ""),
         "tg_id": str(m.get("tg_id", "") or ""),
@@ -361,9 +369,9 @@ for c in target_names:
             "dl_bytes": awg_dl + nv_dl + of_dl,
             "ul_bytes": awg_ul + nv_ul + of_ul,
             "total_bytes": awg_dl + awg_ul + nv_dl + nv_ul + of_dl + of_ul,
-            "awg_bytes": awg_dl + awg_ul,
-            "naive_bytes": nv_dl + nv_ul,
-            "openflux_bytes": of_dl + of_ul
+            "awg_dl": awg_dl, "awg_ul": awg_ul, "awg_bytes": awg_dl + awg_ul,
+            "naive_dl": nv_dl, "naive_ul": nv_ul, "naive_bytes": nv_dl + nv_ul,
+            "openflux_dl": of_dl, "openflux_ul": of_ul, "openflux_bytes": of_dl + of_ul
         }
     }
 
@@ -480,6 +488,11 @@ print(json.dumps({"ok": True, "deleted": sys.argv[1]}, ensure_ascii=False))
 PY_API_DEL
 }
 
+_api_cmd_clients_delete_all() {
+    delete_all_clients "silent" >/dev/null 2>&1 || { _api_json_err "failed to delete all clients"; return 1; }
+    python3 -c 'import json; print(json.dumps({"ok": True, "deleted_all": True}))'
+}
+
 _api_cmd_client_pause_toggle() {
     local c_name="${1:-}"
     local mode="${2:-force_pause}"
@@ -565,17 +578,20 @@ _api_cmd_client_rotate_sub() {
 # =============================================================================
 
 _api_awg_apply_server_conf() {
-    local srv_priv peers_block tmp_conf
+    local srv_priv cur_hpk l_port peers_block tmp_conf
     srv_priv=$(grep -m1 "^[[:space:]]*PrivateKey" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
     [ -z "$srv_priv" ] && return 1
-    peers_block=$(awk '/^# Client:/ || /^\[Peer\]/ {f=1} f {print}' "$WG_CONF")
-    tmp_conf="$SESSION_TMP/wg0.api.conf"
-    write_server_interface_section "$tmp_conf" "$srv_priv"
+    cur_hpk=$(grep -m1 "^[[:space:]]*HeaderProtectionKey" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+    l_port=$(grep -m1 "^[[:space:]]*ListenPort" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+    peers_block=$(awk '/^# Client:|^\[Peer\]|^#PAUSED# \[Peer\]/{flag=1} flag{print}' "$WG_CONF")
+
+    tmp_conf=$(mktemp "${WG_CONF}.tmp.$$.XXXXXX") || return 1
+    write_server_interface_section "$tmp_conf" "$srv_priv" "${l_port:-$SERVER_PORT}" "${cur_hpk:-$HEADER_KEY}"
     if [ -n "$peers_block" ]; then
-        printf '\n%s\n' "$peers_block" >> "$tmp_conf"
+        printf '%s\n' "$peers_block" >> "$tmp_conf"
     fi
-    cp -f "$tmp_conf" "$WG_CONF"
-    chmod 600 "$WG_CONF"
+    chmod 600 "$tmp_conf"
+    mv -f "$tmp_conf" "$WG_CONF"
     save_settings
     sync_wg_config >/dev/null 2>&1 || systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true
     return 0
@@ -640,34 +656,9 @@ _api_cmd_awg_obf_preset() {
     local preset="${1:-}"
     [ -f "$WG_CONF" ] || { _api_json_err "AmneziaWG 3.1 не установлен"; return 1; }
     load_settings 2>/dev/null || true
-    case "$preset" in
-        1)
-            I1="<b 0x000100082112a442><r 12><b 0x80280004><r 4>"
-            I2="<b 0x0001001c2112a442><r 12><b 0x00060009><rc 9><b 0x00000080280004><r 4>"
-            I3="<b 0x8002><t><r 16>"; I4=""; I5=""
-            ;;
-        2)
-            I1="<b 0x16feff0000000000000000003a0100002e000000000000002efefd><t><r 28><b 0x000004c02bc02f0100>"
-            I2="<b 0x16fefd00000000000000010020><r 32>"; I3=""; I4=""; I5=""
-            ;;
-        3)
-            I1="<b 0x23000020000000000000000000000000000000000000000000000000000000000000000000000000><t><r 4>"
-            I2="<b 0xffffffff><t><r 12>"; I3="<b 0xfeff0001><r 20>"; I4=""; I5=""
-            ;;
-        4)
-            I1=$(generate_mobile_dns_i1); I2=""; I3=""; I4=""; I5=""
-            ;;
-        5)
-            I1="<b 0x01><t><b 0x00ffff00fefefefefdfdfdfd12345678><r 8>"
-            I2="<b 0x0500ffff00fefefefefdfdfdfd12345678><r 16>"; I3=""; I4=""; I5=""
-            ;;
-        clear|0)
-            I1=""; I2=""; I3=""; I4=""; I5=""
-            ;;
-        *)
-            _api_json_err "неизвестный пресет (1-5 или clear)"; return 1
-            ;;
-    esac
+    if ! _awg_apply_cps_preset "$preset"; then
+        _api_json_err "неизвестный пресет (1-5 или clear)"; return 1
+    fi
     if ! verify_obfuscation_full >/dev/null 2>&1; then
         _api_json_err "Пресет сигнатур не прошел проверку ядра AWG 3.1"
         return 1
@@ -707,10 +698,19 @@ _api_cmd_awg_sync_clients() {
             rebuild_client_subscriptions >/dev/null 2>&1 || true
             ;;
         delete_all)
-            local _c
-            while IFS= read -r _c; do
-                [ -n "$_c" ] && delete_single_client "$_c" >/dev/null 2>&1 || true
-            done < <(awk '/^# Client:/ {sub(/^# Client:[[:space:]]*/,""); sub(/[[:space:]]*\[PAUSED\]$/,""); print}' "$WG_CONF" 2>/dev/null)
+            load_settings 2>/dev/null || true
+            local tmp_conf
+            tmp_conf=$(mktemp "${WG_CONF}.tmp.$$.XXXXXX") || { _api_json_err "Ошибка создания tmp wg0.conf"; return 1; }
+            awk '/^# Client:|^\[Peer\]|^#PAUSED# \[Peer\]/ {exit} {print}' "$WG_CONF" > "$tmp_conf"
+            chmod 600 "$tmp_conf"
+            mv -f "$tmp_conf" "$WG_CONF"
+            rm -f "$CLIENTS_DIR"/*.conf 2>/dev/null || true
+            CLIENT_COUNTER=0
+            save_settings
+            check_file_permissions
+            sync_wg_config >/dev/null 2>&1 || systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true
+            _modify_client_traffic_db "clear_awg"
+            rebuild_client_subscriptions >/dev/null 2>&1 || true
             ;;
         keep) ;;
         *) _api_json_err "allowed actions: update, delete_all, keep"; return 1 ;;
@@ -746,7 +746,7 @@ _api_cmd_awg_port() {
         [ -n "$old_p" ] && ufw delete allow "${old_p}/udp" >/dev/null 2>&1 || true
     fi
     SERVER_PORT="$new_p"
-    sed -i -E "s|^([[:space:]]*ListenPort[[:space:]]*=[[:space:]]*)[0-9]+|\1${new_p}|" "$WG_CONF"
+    sed "s|^[[:space:]]*ListenPort[[:space:]]*=.*|ListenPort = ${new_p}|" "$WG_CONF" | write_atomic "$WG_CONF" 600
     save_settings
     if [ -d "$CLIENTS_DIR" ]; then
         shopt -s nullglob
@@ -754,7 +754,7 @@ _api_cmd_awg_port() {
         shopt -u nullglob
         [ ${#c_files[@]} -gt 0 ] && sed -i -E "s|^([[:space:]]*Endpoint[[:space:]]*=[[:space:]]*.*):[0-9]+[[:space:]]*$|\1:${new_p}|" "${c_files[@]}"
     fi
-    systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true
+    sync_wg_config >/dev/null 2>&1 || systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true
     rebuild_client_subscriptions >/dev/null 2>&1 || true
     _api_cmd_awg_info
 }
@@ -780,13 +780,28 @@ _api_cmd_awg_endpoint() {
     _api_cmd_awg_info
 }
 
+_api_cmd_awg_dns() {
+    local dns_csv="${1:-}"
+    if ! _core_set_client_dns "$dns_csv"; then
+        _api_json_err "Некорректный формат IPv4 DNS (пример: 1.1.1.1, 1.0.0.1)"
+        return 1
+    fi
+    _api_cmd_awg_info
+}
+
 _api_cmd_awg_toggle() {
     [ -f "$WG_CONF" ] || { _api_json_err "AmneziaWG 3.1 не установлен"; return 1; }
     local act="${1:-restart}"
     case "$act" in
         start)   systemctl start awg-quick@wg0 >/dev/null 2>&1 || true ;;
-        stop)    systemctl stop awg-quick@wg0 >/dev/null 2>&1 || true ;;
-        restart) systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true ;;
+        stop)
+            [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
+            systemctl stop awg-quick@wg0 >/dev/null 2>&1 || true
+            ;;
+        restart)
+            [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
+            systemctl restart awg-quick@wg0 >/dev/null 2>&1 || true
+            ;;
         *) _api_json_err "allowed: start, stop, restart"; return 1 ;;
     esac
     _api_cmd_awg_info
@@ -794,7 +809,7 @@ _api_cmd_awg_toggle() {
 
 _api_cmd_awg_update() {
     [ -f "$WG_CONF" ] || { _api_json_err "AmneziaWG 3.1 не установлен"; return 1; }
-    update_system "noninteractive" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления AWG 3.1"; return 1; }
+    update_system "nopause" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления AWG 3.1"; return 1; }
     _api_cmd_awg_info
 }
 
@@ -804,19 +819,7 @@ _api_cmd_awg_uninstall() {
         _api_json_err "AWG 3.1 — единственный протокол на сервере. Полное удаление выполняется только через SSH-консоль (angum)."
         return 1
     fi
-    load_settings 2>/dev/null || true
-    local cfg_port
-    cfg_port=$(grep -m1 "^[[:space:]]*ListenPort" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
-    [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
-    systemctl disable --now awg-quick@wg0 >/dev/null 2>&1 || true
-    awg-quick down wg0 >/dev/null 2>&1 || true
-    ip link delete wg0 2>/dev/null || true
-    rm -f "$WG_CONF"
-    rm -rf "$CLIENTS_DIR"
-    if command -v ufw >/dev/null 2>&1 && [ -n "$cfg_port" ]; then
-        ufw delete allow "${cfg_port}/udp" >/dev/null 2>&1 || true
-    fi
-    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    _core_uninstall_awg >/dev/null 2>&1 || { _api_json_err "Ошибка удаления AWG 3.1"; return 1; }
     python3 -c 'import json; print(json.dumps({"ok": True, "uninstalled": "awg"}))'
 }
 
@@ -897,8 +900,8 @@ _api_cmd_naive_decoy_proxy() {
     [ -f "$NAIVE_CADDYFILE" ] || { _api_json_err "NaiveProxy не установлен"; return 1; }
     local url="${1:-}"
     url=$(echo "$url" | tr -d ' \t\r\n')
-    if [[ ! "$url" =~ ^https?://[a-zA-Z0-9._-]+ ]]; then
-        _api_json_err "URL должен начинаться с https:// или http://"
+    if [[ ! "$url" =~ ^https?://[a-zA-Z0-9.-]+(:[0-9]{1,5})?(/[a-zA-Z0-9._/-]*)?$ ]]; then
+        _api_json_err "Некорректный URL (допустим формат https://domain[:port][/path])"
         return 1
     fi
     load_settings 2>/dev/null || true
@@ -912,13 +915,18 @@ _api_cmd_naive_decoy_proxy() {
 _api_cmd_naive_decoy_archive() {
     [ -f "$NAIVE_CADDYFILE" ] || { _api_json_err "NaiveProxy не установлен"; return 1; }
     local src_path="${1:-}"
-    [ -f "$src_path" ] || [ -d "$src_path" ] || { _api_json_err "Файл или папка не найдены: $src_path"; return 1; }
+    local uploaded_only="${2:-}"
+    if [ "$uploaded_only" = "--uploaded-only" ]; then
+        if [[ "$src_path" != /tmp/angum_tg_decoy_* ]] || [ ! -f "$src_path" ] || [ -L "$src_path" ]; then
+            _api_json_err "Разрешена загрузка только архивов (.zip/.tar.gz), отправленных файлом в чат"
+            return 1
+        fi
+    fi
+    [ -f "$src_path" ] || { _api_json_err "Файл архива не найден: $src_path"; return 1; }
     local tmp_decoy
     tmp_decoy=$(mktemp -d "$SESSION_TMP/decoy-api.XXXXXX") || { _api_json_err "Ошибка создания tmp dir"; return 1; }
 
-    if [ -d "$src_path" ]; then
-        cp -a "$src_path"/. "$tmp_decoy/" 2>/dev/null || { rm -rf "$tmp_decoy"; _api_json_err "Ошибка копирования папки"; return 1; }
-    elif [[ "$src_path" == *.tar.gz || "$src_path" == *.tgz ]]; then
+    if [[ "$src_path" == *.tar.gz || "$src_path" == *.tgz ]]; then
         if ! _is_safe_tar_archive "$src_path"; then
             rm -rf "$tmp_decoy"; _api_json_err "Небезопасный архив (Path Traversal)"; return 1
         fi
@@ -937,7 +945,7 @@ with zipfile.ZipFile(zp, "r") as zf:
     zf.extractall(dst)
 PY_API_UNZIP
     else
-        rm -rf "$tmp_decoy"; _api_json_err "Поддерживаются только .zip, .tar.gz, .tgz или папка"; return 1
+        rm -rf "$tmp_decoy"; _api_json_err "Поддерживаются только архивы .zip, .tar.gz или .tgz"; return 1
     fi
 
     local site_root="$tmp_decoy"
@@ -967,13 +975,14 @@ PY_API_UNZIP
 _api_cmd_naive_decoy_git() {
     [ -f "$NAIVE_CADDYFILE" ] || { _api_json_err "NaiveProxy не установлен"; return 1; }
     local git_url="${1:-}"
-    if [[ ! "$git_url" =~ ^https?:// ]]; then
-        _api_json_err "Git URL должен начинаться с https://"
+    git_url=$(echo "$git_url" | tr -d ' \t\r\n')
+    if [[ ! "$git_url" =~ ^https?://[a-zA-Z0-9._-]+(:[0-9]{1,5})?/[a-zA-Z0-9._/@-]+$ ]] || [[ "$git_url" == *".."* ]]; then
+        _api_json_err "Некорректный Git URL (ожидается https://host/org/repo)"
         return 1
     fi
     local tmp_decoy
     tmp_decoy=$(mktemp -d "$SESSION_TMP/decoy-git.XXXXXX") || return 1
-    if ! git clone --depth 1 "$git_url" "$tmp_decoy" >/dev/null 2>&1; then
+    if ! git clone --depth 1 -- "$git_url" "$tmp_decoy" >/dev/null 2>&1; then
         rm -rf "$tmp_decoy"; _api_json_err "Не удалось клонировать репозиторий $git_url"; return 1
     fi
     rm -rf "$tmp_decoy/.git"
@@ -1011,20 +1020,283 @@ _api_cmd_naive_uninstall() {
         _api_json_err "NaiveProxy — единственный протокол на сервере. Полное удаление выполняется только через SSH-консоль (angum)."
         return 1
     fi
-    load_settings 2>/dev/null || true
-    systemctl disable --now angum-naive.service >/dev/null 2>&1 || true
-    rm -f "$NAIVE_SVC" /run/angum-naive-stats.json /run/angum-naive.sock
-    rm -rf "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$NGINX_DECOY_DIR"
-    rm -f "$NGINX_DECOY_CONF" /etc/nginx/sites-enabled/angum-decoy.conf
-    systemctl reload nginx >/dev/null 2>&1 || true
-    if command -v ufw >/dev/null 2>&1 && [ -n "${NAIVE_PORT:-}" ]; then
-        ufw --force delete allow "${NAIVE_PORT}/tcp" >/dev/null 2>&1 || true
-    fi
+    _core_uninstall_naive >/dev/null 2>&1 || { _api_json_err "Ошибка удаления NaiveProxy"; return 1; }
     python3 -c 'import json; print(json.dumps({"ok": True, "uninstalled": "naive"}))'
 }
 
 # =============================================================================
-# Backups, Routing Constructor, Tunnels & Sites API
+# OpenFlux API (Owner)
+# =============================================================================
+
+_api_cmd_openflux_info() {
+    load_settings 2>/dev/null || true
+    local installed=0 of_tot=0 of_on=0 of_p=0 of_run=0 can_uninst=0
+    local relay_state="IDLE" relay_msg="" of_ver=""
+    if [ -f "$OPENFLUX_CONF" ]; then
+        installed=1
+        IFS='|' read -r of_tot of_on of_p <<< "$(get_openflux_clients_counts)"
+        of_run=$(_of_active_instances_count)
+        of_ver=$(get_resource_version "OPENFLUX_VER" "установлен")
+        IFS='|' read -r relay_state relay_msg <<< "$(check_openflux_relay_status "0")"
+        if [ -f "$WG_CONF" ] || [ -f "$NAIVE_CADDYFILE" ]; then
+            can_uninst=1
+        fi
+    fi
+
+    python3 - "$installed" "${OPENFLUX_ENABLED:-off}" "${OPENFLUX_TRANSPORT:-yandex}" "${OPENFLUX_ROUTE_MODE:-skuid}" \
+        "$of_ver" "$of_run" "$of_tot" "$of_on" "$of_p" "$relay_state" "$relay_msg" "$can_uninst" "$OPENFLUX_CLIENTS_DIR" << 'PY_OF_INFO'
+import sys, os, re, json, subprocess
+(inst, en, tr, rmode, ver, run_c, tot, on, p, r_st, r_msg, can_un, cdir) = sys.argv[1:14]
+r_msg = re.sub(r"\x1b\[[0-9;]*m|\\033\[[0-9;]*m|\[[0-9;]+m", "", r_msg or "").strip()
+clients = []
+if inst == "1" and os.path.isdir(cdir):
+    for entry in sorted(os.listdir(cdir)):
+        cf = os.path.join(cdir, entry, "client.conf")
+        if not os.path.isfile(cf):
+            continue
+        ctr, curl, cpaused = "", "", False
+        with open(cf, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                s = ln.strip()
+                if s.startswith("OPENFLUX_TRANSPORT="): ctr = s.split("=", 1)[1].strip().strip('"')
+                elif s.startswith("OPENFLUX_URL="): curl = s.split("=", 1)[1].strip().strip('"')
+                elif s.startswith("OPENFLUX_PAUSED=") and "1" in s: cpaused = True
+        act = subprocess.run(["systemctl", "is-active", "--quiet", f"angum-openflux@{entry}.service"]).returncode == 0
+        clients.append({"name": entry, "transport": ctr, "url": curl, "paused": cpaused, "active": act})
+print(json.dumps({
+    "ok": True,
+    "installed": inst == "1",
+    "enabled": en == "on",
+    "transport": tr,
+    "route_mode": rmode,
+    "version": ver,
+    "running_channels": int(run_c or 0),
+    "clients_total": int(tot or 0),
+    "clients_online": int(on or 0),
+    "clients_paused": int(p or 0),
+    "relay_state": r_st,
+    "relay_message": r_msg,
+    "can_uninstall": can_un == "1",
+    "clients": clients
+}, ensure_ascii=False))
+PY_OF_INFO
+}
+
+_api_cmd_openflux_toggle() {
+    [ -f "$OPENFLUX_CONF" ] || { _api_json_err "OpenFlux не установлен"; return 1; }
+    local act="${1:-}"
+    load_settings 2>/dev/null || true
+    local c
+    case "$act" in
+        off)
+            [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
+            while IFS= read -r c; do
+                [ -n "$c" ] && systemctl disable --now "angum-openflux@${c}.service" >/dev/null 2>&1 || true
+            done < <(_of_list_clients)
+            OPENFLUX_ENABLED="off"
+            save_settings
+            if [ "${OPENFLUX_ROUTE_MODE:-skuid}" = "skuid" ] && systemctl is-active --quiet angum-singbox.service 2>/dev/null; then
+                reload_active_singbox >/dev/null 2>&1 || true
+                [ -x "$SINGBOX_UP" ] && "$SINGBOX_UP" >/dev/null 2>&1 || true
+            fi
+            ;;
+        on)
+            _ensure_openflux_user >/dev/null 2>&1 || { _api_json_err "Ошибка пользователя OpenFlux"; return 1; }
+            ensure_openflux_bin "0" >/dev/null 2>&1 || { _api_json_err "Бинарник OpenFlux не найден"; return 1; }
+            OPENFLUX_ENABLED="on"
+            save_settings
+            rebuild_openflux_template >/dev/null 2>&1 || true
+            [ "${OPENFLUX_ROUTE_MODE:-skuid}" = "skuid" ] && [ -f "$SINGBOX_SVC" ] && setup_singbox_service >/dev/null 2>&1 || true
+            while IFS= read -r c; do
+                [ -z "$c" ] && continue
+                _of_read_client_conf "$c" || continue
+                if [ "$OF_C_PAUSED" != "1" ]; then
+                    rm -f "$OPENFLUX_CLIENTS_DIR/$c/share.link" 2>/dev/null || true
+                    systemctl enable --now "angum-openflux@${c}.service" >/dev/null 2>&1 || true
+                fi
+            done < <(_of_list_clients)
+            sleep 2
+            while IFS= read -r c; do
+                [ -n "$c" ] && systemctl is-active --quiet "angum-openflux@${c}.service" 2>/dev/null && \
+                    _of_refresh_client_link "$c" >/dev/null 2>&1 || true
+            done < <(_of_list_clients)
+            rebuild_client_subscriptions >/dev/null 2>&1 || true
+            ;;
+        *) _api_json_err "allowed: on, off"; return 1 ;;
+    esac
+    invalidate_exit_ip_cache
+    _api_cmd_openflux_info
+}
+
+_api_cmd_openflux_transport() {
+    [ -f "$OPENFLUX_CONF" ] || { _api_json_err "OpenFlux не установлен"; return 1; }
+    local tr="${1:-}"
+    case "$tr" in
+        yandex|mailru|cupsonline|vyandex|boards|avito|telemost|oneme) ;;
+        *) _api_json_err "Неизвестный транспорт OpenFlux"; return 1 ;;
+    esac
+    load_settings 2>/dev/null || true
+    OPENFLUX_TRANSPORT="$tr"
+    save_settings
+    rebuild_openflux_template >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    _api_cmd_openflux_info
+}
+
+_api_cmd_openflux_restart() {
+    [ -f "$OPENFLUX_CONF" ] || { _api_json_err "OpenFlux не установлен"; return 1; }
+    load_settings 2>/dev/null || true
+    OPENFLUX_ENABLED="on"
+    save_settings
+    rebuild_openflux_template >/dev/null 2>&1 || true
+    [ -f "$SINGBOX_SVC" ] && setup_singbox_service >/dev/null 2>&1 || true
+    local c_r
+    while IFS= read -r c_r; do
+        [ -z "$c_r" ] && continue
+        _of_read_client_conf "$c_r" || continue
+        if [ "$OF_C_PAUSED" != "1" ]; then
+            rm -f "$OPENFLUX_CLIENTS_DIR/$c_r/share.link" 2>/dev/null || true
+            systemctl enable --now "angum-openflux@${c_r}.service" >/dev/null 2>&1 || true
+            systemctl restart "angum-openflux@${c_r}.service" >/dev/null 2>&1 || true
+        fi
+    done < <(_of_list_clients)
+    sleep 2
+    while IFS= read -r c_r; do
+        [ -n "$c_r" ] && systemctl is-active --quiet "angum-openflux@${c_r}.service" 2>/dev/null && \
+            _of_refresh_client_link "$c_r" >/dev/null 2>&1 || true
+    done < <(_of_list_clients)
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    _api_cmd_openflux_info
+}
+
+_api_cmd_openflux_logs() {
+    local c_name="${1:-}"
+    _api_validate_client_name "$c_name" || { _api_json_err "invalid client name"; return 1; }
+    local out
+    out=$(journalctl -u "angum-openflux@${c_name}.service" -n 50 --no-pager 2>&1 || true)
+    python3 - "$c_name" "$out" << 'PY_OF_LOGS'
+import sys, json
+print(json.dumps({"ok": True, "client": sys.argv[1], "logs": sys.argv[2][-3600:]}, ensure_ascii=False))
+PY_OF_LOGS
+}
+
+_api_cmd_openflux_update() {
+    [ -f "$OPENFLUX_CONF" ] || { _api_json_err "OpenFlux не установлен"; return 1; }
+    ensure_openflux_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления бинарника OpenFlux"; return 1; }
+    rebuild_openflux_template >/dev/null 2>&1 || true
+    if [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
+        _api_cmd_openflux_restart
+    else
+        _api_cmd_openflux_info
+    fi
+}
+
+_api_cmd_openflux_uninstall() {
+    [ -f "$OPENFLUX_CONF" ] || { _api_json_err "OpenFlux не установлен"; return 1; }
+    if [ ! -f "$WG_CONF" ] && [ ! -f "$NAIVE_CADDYFILE" ]; then
+        _api_json_err "OpenFlux — единственный протокол на сервере. Полное удаление выполняется только через SSH-консоль (angum)."
+        return 1
+    fi
+    _core_uninstall_openflux >/dev/null 2>&1 || { _api_json_err "Ошибка удаления OpenFlux"; return 1; }
+    python3 -c 'import json; print(json.dumps({"ok": True, "uninstalled": "openflux"}))'
+}
+
+_api_cmd_openflux_client_setup() {
+    [ -f "$OPENFLUX_CONF" ] || { _api_json_err "OpenFlux не установлен"; return 1; }
+    local c_name="${1:-}" tr="${2:-}" url="${3:-}" tok="${4:-}" uid_v="${5:-}"
+    _api_validate_client_name "$c_name" || { _api_json_err "invalid client name"; return 1; }
+    case "$tr" in
+        yandex|mailru|cupsonline|vyandex|boards|avito|telemost|oneme) ;;
+        *) _api_json_err "Неизвестный транспорт OpenFlux"; return 1 ;;
+    esac
+    if [ "$tr" = "oneme" ]; then
+        [ -n "$tok" ] && [ -n "$uid_v" ] || { _api_json_err "Для oneme требуются token и uid"; return 1; }
+    elif [ "$tr" != "cupsonline" ]; then
+        [ -n "$url" ] || { _api_json_err "Для транспорта ${tr} требуется URL документа/комнаты"; return 1; }
+    fi
+    load_settings 2>/dev/null || true
+    _ensure_openflux_user >/dev/null 2>&1 || { _api_json_err "Ошибка пользователя OpenFlux"; return 1; }
+    local c_dir="$OPENFLUX_CLIENTS_DIR/$c_name"
+    mkdir -p "$c_dir"
+    if [ ! -s "$c_dir/encryption.key" ]; then
+        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | write_atomic "$c_dir/encryption.key" 600
+    fi
+    local was_paused="0"
+    if [ -f "$c_dir/client.conf" ] && _of_read_client_conf "$c_name"; then
+        was_paused="${OF_C_PAUSED:-0}"
+    fi
+    OF_C_TRANSPORT="$tr"
+    OF_C_URL="$url"
+    OF_C_ONEME_TOKEN="$tok"
+    OF_C_ONEME_UID="$uid_v"
+    OF_C_COOKIES_FILE=""
+    OF_C_PAUSED="$was_paused"
+    _of_write_client_conf "$c_name"
+    rm -f "$c_dir/share.link" 2>/dev/null || true
+    rebuild_openflux_template >/dev/null 2>&1 || true
+    reload_active_singbox >/dev/null 2>&1 || true
+    if [ "${OPENFLUX_ENABLED:-off}" = "on" ] && [ "$was_paused" != "1" ]; then
+        systemctl enable --now "angum-openflux@${c_name}.service" >/dev/null 2>&1 || true
+        systemctl restart "angum-openflux@${c_name}.service" >/dev/null 2>&1 || true
+        sleep 2
+    fi
+    _of_refresh_client_link "$c_name" >/dev/null 2>&1 || true
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    _api_cmd_clients_json "$c_name"
+}
+
+_api_cmd_openflux_client_rotate() {
+    local c_name="${1:-}"
+    _api_validate_client_name "$c_name" || { _api_json_err "invalid client name"; return 1; }
+    local c_dir="$OPENFLUX_CLIENTS_DIR/$c_name"
+    [ -f "$c_dir/client.conf" ] || { _api_json_err "У клиента '${c_name}' не подключён OpenFlux"; return 1; }
+    rm -f "$c_dir/share.link" 2>/dev/null || true
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | write_atomic "$c_dir/encryption.key" 600
+    chown "$OPENFLUX_USER:$OPENFLUX_USER" "$c_dir/encryption.key"
+    if systemctl is-active --quiet "angum-openflux@${c_name}.service" 2>/dev/null; then
+        systemctl restart "angum-openflux@${c_name}.service" >/dev/null 2>&1 || true
+        sleep 2
+    fi
+    _of_refresh_client_link "$c_name" >/dev/null 2>&1 || true
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    _api_cmd_clients_json "$c_name"
+}
+
+_api_cmd_openflux_client_restart() {
+    local c_name="${1:-}"
+    _api_validate_client_name "$c_name" || { _api_json_err "invalid client name"; return 1; }
+    [ -f "$OPENFLUX_CLIENTS_DIR/$c_name/client.conf" ] || { _api_json_err "У клиента '${c_name}' не подключён OpenFlux"; return 1; }
+    load_settings 2>/dev/null || true
+    _of_read_client_conf "$c_name" || true
+    if [ "$OF_C_PAUSED" = "1" ] || [ "${OPENFLUX_ENABLED:-off}" != "on" ]; then
+        _api_json_err "Невозможно перезапустить: клиент на паузе или OpenFlux остановлен глобально"
+        return 1
+    fi
+    rm -f "$OPENFLUX_CLIENTS_DIR/$c_name/share.link" 2>/dev/null || true
+    systemctl restart "angum-openflux@${c_name}.service" >/dev/null 2>&1 || true
+    sleep 2
+    _of_refresh_client_link "$c_name" >/dev/null 2>&1 || true
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    _api_cmd_clients_json "$c_name"
+}
+
+_api_cmd_openflux_client_remove() {
+    local c_name="${1:-}"
+    _api_validate_client_name "$c_name" || { _api_json_err "invalid client name"; return 1; }
+    [ -d "$OPENFLUX_CLIENTS_DIR/$c_name" ] || { _api_json_err "У клиента '${c_name}' не подключён OpenFlux"; return 1; }
+    systemctl disable --now "angum-openflux@${c_name}.service" >/dev/null 2>&1 || true
+    rm -rf "$OPENFLUX_CLIENTS_DIR/$c_name"
+    reload_active_singbox >/dev/null 2>&1 || true
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    _api_cmd_clients_json "$c_name"
+}
+
+# =============================================================================
+# Backups, Routing Constructor, Engineering, Tunnels & Sites API
 # =============================================================================
 
 _api_cmd_backup() {
@@ -1037,22 +1309,89 @@ _api_cmd_backup() {
         *)       _api_json_err "unknown backup type (use: full, net, clients)"; return 1 ;;
     esac
 
-    local latest_f sz=0
+    local latest_f sz=0 enc_path="" encrypted=0
     shopt -s nullglob
     latest_f=$(_list_backups_sorted "$BACKUP_DIR"/$b_glob | head -n 1)
     shopt -u nullglob
     [ -f "$latest_f" ] || { _api_json_err "backup archive not found"; return 1; }
     sz=$(stat -c%s "$latest_f" 2>/dev/null || echo 0)
 
-    python3 - "$b_type" "$latest_f" "$sz" << 'PY_API_BKP'
+    if [ -n "${ANGUM_BACKUP_PASS:-}" ]; then
+        if ! command -v openssl >/dev/null 2>&1; then
+            _api_json_err "openssl не установлен для шифрования бэкапа"
+            return 1
+        fi
+        enc_path="/tmp/$(basename "$latest_f").enc.$$"
+        if openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -in "$latest_f" -out "$enc_path" -pass env:ANGUM_BACKUP_PASS 2>/dev/null; then
+            chmod 600 "$enc_path"
+            sz=$(stat -c%s "$enc_path" 2>/dev/null || echo 0)
+            encrypted=1
+        else
+            rm -f "$enc_path" 2>/dev/null || true
+            _api_json_err "ошибка шифрования бэкапа openssl"
+            return 1
+        fi
+    fi
+
+    python3 - "$b_type" "$latest_f" "$enc_path" "$encrypted" "$sz" << 'PY_API_BKP'
 import sys, json
 print(json.dumps({
     "ok": True,
     "type": sys.argv[1],
     "path": sys.argv[2],
-    "size_bytes": int(sys.argv[3] or 0)
+    "enc_path": sys.argv[3],
+    "encrypted": (sys.argv[4] == "1"),
+    "size_bytes": int(sys.argv[5] or 0)
 }, ensure_ascii=False))
 PY_API_BKP
+}
+
+_api_cmd_backups_list() {
+    mkdir -p "$BACKUP_DIR"
+    python3 - "$BACKUP_DIR" << 'PY_BKP_LST'
+import sys, os, glob, json
+bdir = sys.argv[1]
+pats = ["angum-backup-*.tar.gz", "angum-net-clients-backup-*.tar.gz", "angum-clients-backup-*.tar.gz"]
+files = []
+for p in pats:
+    files.extend(glob.glob(os.path.join(bdir, p)))
+files = sorted(set(files), key=lambda x: os.path.getmtime(x), reverse=True)
+items = []
+for fp in files:
+    bn = os.path.basename(fp)
+    btype = "clients" if bn.startswith("angum-clients-backup-") else ("net" if bn.startswith("angum-net-clients-backup-") else "full")
+    items.append({
+        "name": bn,
+        "path": fp,
+        "type": btype,
+        "size_bytes": os.path.getsize(fp),
+        "mtime": int(os.path.getmtime(fp))
+    })
+print(json.dumps({"ok": True, "dir": bdir, "count": len(items), "backups": items}, ensure_ascii=False))
+PY_BKP_LST
+}
+
+_api_cmd_backup_delete() {
+    local target="${1:-}"
+    mkdir -p "$BACKUP_DIR"
+    if [ "$target" = "all" ]; then
+        rm -f "$BACKUP_DIR"/angum-backup-*.tar.gz "$BACKUP_DIR"/angum-net-clients-backup-*.tar.gz "$BACKUP_DIR"/angum-clients-backup-*.tar.gz
+        python3 -c 'import json; print(json.dumps({"ok": True, "deleted": "all"}))'
+        return 0
+    fi
+    local bn
+    bn=$(basename "$target")
+    if [[ ! "$bn" =~ ^angum-(net-clients-|clients-)?backup-[0-9_]+\.tar\.gz$ ]]; then
+        _api_json_err "Некорректное имя файла бэкапа"
+        return 1
+    fi
+    local fp="$BACKUP_DIR/$bn"
+    [ -f "$fp" ] || { _api_json_err "Файл бэкапа не найден"; return 1; }
+    rm -f "$fp"
+    python3 - "$bn" << 'PY_BKP_DEL'
+import sys, json
+print(json.dumps({"ok": True, "deleted": sys.argv[1]}, ensure_ascii=False))
+PY_BKP_DEL
 }
 
 _api_cmd_routing_status() {
@@ -1151,6 +1490,110 @@ _api_cmd_routing_set() {
     _api_cmd_routing_status
 }
 
+_api_cmd_sb_eng_info() {
+    load_settings 2>/dev/null || true
+    local wd_on=0 geo_on=0 srs_cnt=0 gb_cnt=0 sb_ver=""
+    systemctl is-active --quiet angum-watchdog.timer 2>/dev/null && wd_on=1
+    systemctl is-active --quiet angum-geo-update.timer 2>/dev/null && geo_on=1
+    [ -d "$SB_RULESETS_DIR" ] && srs_cnt=$(find "$SB_RULESETS_DIR" -name "*.srs" -size +64c 2>/dev/null | wc -l)
+    [ -f "$SB_RULESETS_DIR/geoblock.count" ] && gb_cnt=$(cat "$SB_RULESETS_DIR/geoblock.count" 2>/dev/null || echo 0)
+    [ -x "$SINGBOX_BIN" ] && sb_ver=$("$SINGBOX_BIN" version 2>/dev/null | awk '/sing-box version/ {print "v"$3}' | head -n1 || echo "")
+
+    python3 - "$sb_ver" "${SB_URLTEST_INTERVAL:-60s}" "${SB_URLTEST_TOLERANCE:-100}" \
+        "${SB_TUN_STACK:-system}" "${CLIENT_DNS:-1.1.1.1, 1.0.0.1}" "${TORRENT_BLOCK:-on}" \
+        "$wd_on" "$geo_on" "$srs_cnt" "$gb_cnt" << 'PY_SB_ENG'
+import sys, json
+(ver, itv, tol, stk, dns, bt, wd, geo, srs, gb) = sys.argv[1:11]
+print(json.dumps({
+    "ok": True,
+    "singbox_version": ver,
+    "urltest_interval": itv,
+    "urltest_tolerance": int(tol or 100),
+    "tun_stack": stk,
+    "client_dns": dns,
+    "torrent_block": (bt == "on"),
+    "watchdog_active": (wd == "1"),
+    "geo_autoupdate_active": (geo == "1"),
+    "srs_count": int(srs or 0),
+    "geoblock_domains": int(gb or 0)
+}, ensure_ascii=False))
+PY_SB_ENG
+}
+
+_api_cmd_sb_timings() {
+    local new_int="${1:-}" new_tol="${2:-}"
+    new_int="${new_int%s}"
+    if ! [[ "$new_int" =~ ^[0-9]+$ ]] || (( 10#$new_int < 15 || 10#$new_int > 3600 )); then
+        _api_json_err "Интервал должен быть от 15 до 3600 сек"
+        return 1
+    fi
+    if ! [[ "$new_tol" =~ ^[0-9]+$ ]] || (( 10#$new_tol < 10 || 10#$new_tol > 1000 )); then
+        _api_json_err "Tolerance должен быть от 10 до 1000 мс"
+        return 1
+    fi
+    load_settings 2>/dev/null || true
+    SB_URLTEST_INTERVAL="${new_int}s"
+    SB_URLTEST_TOLERANCE="$new_tol"
+    save_settings
+    reload_active_singbox >/dev/null 2>&1 || true
+    _api_cmd_sb_eng_info
+}
+
+_api_cmd_sb_geo_update() {
+    ensure_sb_geo_resources "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Geo-баз"; return 1; }
+    reload_active_singbox >/dev/null 2>&1 || true
+    _api_cmd_sb_eng_info
+}
+
+_api_cmd_sb_geo_autoupdate() {
+    case "${1:-}" in
+        on)  setup_geo_autoupdate >/dev/null 2>&1 || true ;;
+        off) remove_geo_autoupdate >/dev/null 2>&1 || true ;;
+        *)   _api_json_err "allowed: on, off"; return 1 ;;
+    esac
+    _api_cmd_sb_eng_info
+}
+
+_api_cmd_sb_dns() {
+    if ! _core_set_client_dns "${1:-}"; then
+        _api_json_err "Некорректный формат IPv4 DNS (пример: 1.1.1.1, 1.0.0.1)"
+        return 1
+    fi
+    _api_cmd_sb_eng_info
+}
+
+_api_cmd_sb_watchdog() {
+    case "${1:-}" in
+        on)  setup_ext_watchdog >/dev/null 2>&1 || true ;;
+        off) remove_ext_watchdog >/dev/null 2>&1 || true ;;
+        *)   _api_json_err "allowed: on, off"; return 1 ;;
+    esac
+    _api_cmd_sb_eng_info
+}
+
+_api_cmd_sb_torrent() {
+    load_settings 2>/dev/null || true
+    case "${1:-}" in
+        on)  TORRENT_BLOCK="on" ;;
+        off) TORRENT_BLOCK="off" ;;
+        *)   _api_json_err "allowed: on, off"; return 1 ;;
+    esac
+    save_settings
+    reload_active_singbox >/dev/null 2>&1 || true
+    _api_cmd_sb_eng_info
+}
+
+_api_cmd_sb_stack() {
+    load_settings 2>/dev/null || true
+    case "${1:-}" in
+        system|mixed|gvisor) SB_TUN_STACK="$1" ;;
+        *) _api_json_err "allowed: system, mixed, gvisor"; return 1 ;;
+    esac
+    save_settings
+    reload_active_singbox >/dev/null 2>&1 || true
+    _api_cmd_sb_eng_info
+}
+
 _api_cmd_tunnel_opera() {
     local act="${1:-}" region="${2:-EU}"
     load_settings 2>/dev/null || true
@@ -1208,10 +1651,11 @@ _api_cmd_tunnel_warp() {
     local act="${1:-on}"
     load_settings 2>/dev/null || true
     case "$act" in
-        on)      install_warp_tunnel "0" >/dev/null 2>&1 || { _api_json_err "Не удалось активировать WARP"; return 1; } ;;
-        off)     stop_single_tunnel "warp" >/dev/null 2>&1 || true ;;
-        reprobe) reprobe_warp_endpoint >/dev/null 2>&1 || true ;;
-        *)       _api_json_err "allowed: on, off, reprobe"; return 1 ;;
+        on)       install_warp_tunnel "0" >/dev/null 2>&1 || { _api_json_err "Не удалось активировать WARP"; return 1; } ;;
+        recreate) install_warp_tunnel "1" >/dev/null 2>&1 || { _api_json_err "Не удалось перегенерировать аккаунт WARP"; return 1; } ;;
+        off)      stop_single_tunnel "warp" >/dev/null 2>&1 || true ;;
+        reprobe)  reprobe_warp_endpoint >/dev/null 2>&1 || true ;;
+        *)        _api_json_err "allowed: on, recreate, off, reprobe"; return 1 ;;
     esac
     invalidate_exit_ip_cache
     _api_cmd_routing_status
@@ -1260,6 +1704,22 @@ _api_cmd_tunnel_wg() {
     esac
     invalidate_exit_ip_cache
     _api_cmd_routing_status
+}
+
+_api_cmd_tunnel_wg_probe() {
+    probe_all_extwg_configs "1" >/dev/null 2>&1 || true
+    python3 - "/run/angum-wg-probes.cache" << 'PY_WG_PRB'
+import sys, os, json
+fp = sys.argv[1]
+results = []
+if os.path.isfile(fp):
+    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+        for ln in f:
+            parts = ln.strip().split("|", 2)
+            if len(parts) == 3:
+                results.append({"name": parts[0], "status": parts[1], "detail": parts[2]})
+print(json.dumps({"ok": True, "probes": results}, ensure_ascii=False))
+PY_WG_PRB
 }
 
 _api_cmd_tunnel_all_off() {
@@ -1336,15 +1796,68 @@ _api_cmd_sites_domain_del() {
     local dom="${1:-}"
     ensure_sb_domains_file >/dev/null 2>&1 || true
     python3 - "$SB_DOM_SITES" "$dom" << 'PY_SD_DEL'
-import sys
+import sys, os, tempfile
 fp, target = sys.argv[1], sys.argv[2].strip().lower()
 lines = open(fp, "r", encoding="utf-8", errors="ignore").read().splitlines()
 out = [l for l in lines if l.strip().lower() != target]
-with open(fp, "w", encoding="utf-8") as f:
+fd, tmp_p = tempfile.mkstemp(dir=os.path.dirname(fp) or ".", prefix=".doms.tmp.")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
     f.write("\n".join(out) + ("\n" if out else ""))
+os.chmod(tmp_p, 0o600)
+os.replace(tmp_p, fp)
 PY_SD_DEL
     reload_active_singbox >/dev/null 2>&1 || true
     _api_cmd_sites_info
+}
+
+_api_cmd_sites_domain_del_idx() {
+    local idx="${1:-}"
+    [[ "$idx" =~ ^[0-9]+$ ]] || { _api_json_err "Некорректный индекс домена"; return 1; }
+    ensure_sb_domains_file >/dev/null 2>&1 || true
+    python3 - "$SB_DOM_SITES" "$idx" << 'PY_SD_DELI'
+import sys, os, tempfile
+fp, target_i = sys.argv[1], int(sys.argv[2])
+lines = open(fp, "r", encoding="utf-8", errors="ignore").read().splitlines()
+out = []
+cur = 0
+for l in lines:
+    s = l.strip()
+    if s and not s.startswith("#"):
+        if cur == target_i:
+            cur += 1
+            continue
+        cur += 1
+    out.append(l)
+fd, tmp_p = tempfile.mkstemp(dir=os.path.dirname(fp) or ".", prefix=".doms.tmp.")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + ("\n" if out else ""))
+os.chmod(tmp_p, 0o600)
+os.replace(tmp_p, fp)
+PY_SD_DELI
+    reload_active_singbox >/dev/null 2>&1 || true
+    _api_cmd_sites_info
+}
+
+# =============================================================================
+# Speedtest, Diagnostics/Autofix, Updates, Logs, VPS/Fail2Ban & Reboot API
+# =============================================================================
+
+_api_cmd_speedtest() {
+    local mode="${1:-tunnel}"
+    local raw_out=""
+    case "$mode" in
+        direct) raw_out=$(run_single_speedtest "direct" 2>&1 || true) ;;
+        tunnel) raw_out=$(run_single_speedtest "tunnel" 2>&1 || true) ;;
+        full)
+            raw_out=$( { run_single_speedtest "direct"; run_single_speedtest "tunnel"; } 2>&1 || true )
+            ;;
+        *) _api_json_err "allowed: direct, tunnel, full"; return 1 ;;
+    esac
+    python3 - "$mode" "$raw_out" << 'PY_API_SPD'
+import sys, re, json
+clean = re.sub(r"\x1b\[[0-9;]*m|\\033\[[0-9;]*m|\[[0-9;]+m", "", sys.argv[2]).strip()
+print(json.dumps({"ok": True, "mode": sys.argv[1], "report": clean}, ensure_ascii=False))
+PY_API_SPD
 }
 
 _api_cmd_restart() {
@@ -1395,54 +1908,355 @@ print(json.dumps({"ok": True, "issues": issues, "report": clean}, ensure_ascii=F
 PY_API_DIAG
 }
 
+_api_cmd_diag_fix() {
+    run_server_autofix >/dev/null 2>&1 || true
+    _api_cmd_diag
+}
+
+_api_cmd_updates_check() {
+    local tmp_upd
+    tmp_upd=$(mktemp -d "$SESSION_TMP/api-upd.XXXXXX")
+    ( get_latest_angum_release_tag > "$tmp_upd/angum" 2>/dev/null || true ) &
+    ( apt_safe update -q >/dev/null 2>&1 || true ) &
+    ( git ls-remote "https://github.com/klzgrad/forwardproxy.git" refs/heads/naive 2>/dev/null | awk '{print substr($1,1,7)}' | head -n1 > "$tmp_upd/naive" ) &
+    ( get_remote_github_tag "Alexey71/opera-proxy" > "$tmp_upd/opera" 2>/dev/null || true ) &
+    ( get_remote_git_sha "https://github.com/Psiphon-Labs/psiphon-tunnel-core-binaries.git" > "$tmp_upd/psi" 2>/dev/null || true ) &
+    ( get_remote_github_tag "SagerNet/sing-box" > "$tmp_upd/sb" 2>/dev/null || true ) &
+    ( get_remote_github_tag "vernette/warpscout" > "$tmp_upd/ws" 2>/dev/null || true ) &
+    (
+        of_r=$(get_remote_github_tag "p1neappleXpress/OpenFlux" 2>/dev/null || true)
+        [ -z "$of_r" ] && of_r=$(get_remote_git_sha "https://github.com/p1neappleXpress/OpenFlux.git" 2>/dev/null || true)
+        echo "$of_r" > "$tmp_upd/of"
+    ) &
+    wait
+
+    local rem_angum rem_naive rem_opera rem_psi rem_sb rem_ws rem_of prev_rel
+    rem_angum=$(< "$tmp_upd/angum"); rem_naive=$(< "$tmp_upd/naive"); rem_opera=$(< "$tmp_upd/opera")
+    rem_psi=$(< "$tmp_upd/psi"); rem_sb=$(< "$tmp_upd/sb"); rem_ws=$(< "$tmp_upd/ws"); rem_of=$(< "$tmp_upd/of")
+    rm -rf "$tmp_upd"
+
+    prev_rel=$(get_angum_previous_release 2>/dev/null || true)
+    local loc_kmod rem_kmod loc_tools rem_tools loc_naive loc_of loc_opera loc_psi loc_sb loc_ws upg_cnt
+    loc_kmod=$(dpkg-query -W -f='${Version}' amneziawg-dkms 2>/dev/null || echo "")
+    rem_kmod=$(apt-cache policy amneziawg-dkms 2>/dev/null | awk '/Candidate:/ {print $2}')
+    [ "$rem_kmod" = "(none)" ] && rem_kmod="$loc_kmod"
+    loc_tools=$(dpkg-query -W -f='${Version}' amneziawg-tools 2>/dev/null || echo "")
+    rem_tools=$(apt-cache policy amneziawg-tools 2>/dev/null | awk '/Candidate:/ {print $2}')
+    [ "$rem_tools" = "(none)" ] && rem_tools="$loc_tools"
+    [ -x "$NAIVE_BIN" ] && loc_naive=$(get_resource_version "NAIVE_SRV_VER" "установлен") || loc_naive=""
+    [ -x "$OPENFLUX_BIN" ] && loc_of=$(get_resource_version "OPENFLUX_VER" "установлен") || loc_of=""
+    [ -x "$OPERA_BIN" ] && loc_opera=$(get_resource_version "OPERA_VER" "установлен") || loc_opera=""
+    [ -x "$PSIPHON_BIN" ] && loc_psi=$(get_resource_version "PSIPHON_SHA" "установлен") || loc_psi=""
+    [ -x "$SINGBOX_BIN" ] && loc_sb=$(get_resource_version "SINGBOX_VER" "установлен") || loc_sb=""
+    [ -x "$WARPSCOUT_BIN" ] && loc_ws=$(get_resource_version "WARPSCOUT_VER" "установлен") || loc_ws=""
+    upg_cnt=$(apt list --upgradable 2>/dev/null | awk 'NR>1 && /\// {c++} END {print c+0}')
+
+    python3 - "${ANGUM_VERSION:-}" "$rem_angum" "$prev_rel" \
+        "$loc_kmod" "$rem_kmod" "$loc_tools" "$rem_tools" \
+        "$loc_naive" "$rem_naive" "$loc_of" "$rem_of" \
+        "$loc_opera" "$rem_opera" "$loc_psi" "$rem_psi" \
+        "$loc_sb" "$rem_sb" "$loc_ws" "$rem_ws" "${upg_cnt:-0}" "$(uname -r)" << 'PY_UPD_CHK'
+import sys, json
+(la, ra, prev, lk, rk, lt, rt, ln, rn, lof, rof, lop, rop, lp, rp, lsb, rsb, lws, rws, apt_n, kern) = sys.argv[1:22]
+def entry(loc, rem):
+    return {"local": loc, "remote": rem, "outdated": bool(loc and rem and loc != rem)}
+print(json.dumps({
+    "ok": True,
+    "previous_angum_release": prev,
+    "kernel": kern,
+    "apt_upgradable": int(apt_n or 0),
+    "components": {
+        "angum":     entry(la, ra),
+        "awg_dkms":  entry(lk, rk),
+        "awg_tools": entry(lt, rt),
+        "naive":     entry(ln, rn),
+        "openflux":  entry(lof, rof),
+        "opera":     entry(lop, rop),
+        "psiphon":   entry(lp, rp),
+        "singbox":   entry(lsb, rsb),
+        "warpscout": entry(lws, rws),
+    }
+}, ensure_ascii=False))
+PY_UPD_CHK
+}
+
+_api_cmd_updates_run() {
+    local target="${1:-all}"
+    local msg=""
+    case "$target" in
+        angum)
+            if self_update_angum "" "cli" >/dev/null 2>&1; then
+                msg="Angum обновлён"
+            else
+                _api_json_err "Angum уже актуален или ошибка обновления"
+                return 1
+            fi
+            ;;
+        awg)
+            [ -f "$WG_CONF" ] || { _api_json_err "AWG 3.1 не установлен"; return 1; }
+            update_system "nopause" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления AWG 3.1"; return 1; }
+            msg="AWG 3.1 обновлён"
+            ;;
+        naive)
+            ensure_caddy_naive_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления NaiveProxy"; return 1; }
+            [ -f "$NAIVE_CADDYFILE" ] && rebuild_naive_caddyfile >/dev/null 2>&1 || true
+            systemctl is-active --quiet angum-naive.service && systemctl restart angum-naive.service >/dev/null 2>&1 || true
+            msg="NaiveProxy обновлён"
+            ;;
+        openflux)
+            ensure_openflux_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления OpenFlux"; return 1; }
+            [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ] && _api_cmd_openflux_restart >/dev/null 2>&1 || true
+            msg="OpenFlux обновлён"
+            ;;
+        opera)
+            download_opera_proxy_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Opera Proxy"; return 1; }
+            if systemctl is-active --quiet angum-opera.service; then
+                apply_opera_config >/dev/null 2>&1
+                systemctl restart angum-opera.service >/dev/null 2>&1 || true
+                reload_active_singbox >/dev/null 2>&1 || true
+            fi
+            msg="Opera Proxy обновлён"
+            ;;
+        psiphon)
+            update_psiphon_resources >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Psiphon"; return 1; }
+            msg="Psiphon обновлён"
+            ;;
+        singbox)
+            ensure_singbox_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Sing-box"; return 1; }
+            ensure_sb_geo_resources "1" >/dev/null 2>&1 || true
+            reload_active_singbox >/dev/null 2>&1 || true
+            msg="Sing-box и Geo-базы обновлены"
+            ;;
+        warpscout)
+            ensure_warpscout_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления warpscout"; return 1; }
+            msg="warpscout обновлён"
+            ;;
+        apt)
+            apt_safe update -q >/dev/null 2>&1 || true
+            apt_safe upgrade -y --with-new-pkgs >> "$LOG_FILE" 2>&1 || { _api_json_err "Ошибка обновления пакетов APT"; return 1; }
+            ensure_kernel_dkms_sync >/dev/null 2>&1 || true
+            msg="Системные пакеты Ubuntu обновлены"
+            ;;
+        all)
+            apt_safe update -q >/dev/null 2>&1 || true
+            apt_safe upgrade -y --with-new-pkgs >> "$LOG_FILE" 2>&1 || true
+            ensure_kernel_dkms_sync >/dev/null 2>&1 || true
+            [ -f "$WG_CONF" ] && update_system "nopause" >/dev/null 2>&1 || true
+            [ -x "$SINGBOX_BIN" ] && ensure_singbox_bin "1" >/dev/null 2>&1 && ensure_sb_geo_resources "1" >/dev/null 2>&1 && reload_active_singbox >/dev/null 2>&1 || true
+            [ -x "$OPERA_BIN" ] && download_opera_proxy_bin "1" >/dev/null 2>&1 && systemctl is-active --quiet angum-opera.service && systemctl restart angum-opera.service >/dev/null 2>&1 || true
+            [ -x "$PSIPHON_BIN" ] && update_psiphon_resources >/dev/null 2>&1 || true
+            [ -x "$WARPSCOUT_BIN" ] && ensure_warpscout_bin "1" >/dev/null 2>&1 || true
+            self_update_angum "" "cli" >/dev/null 2>&1 || true
+            msg="Обновление установленных компонентов завершено"
+            ;;
+        *) _api_json_err "Неизвестная цель обновления: $target"; return 1 ;;
+    esac
+    invalidate_exit_ip_cache
+    python3 - "$target" "$msg" << 'PY_UPD_RES'
+import sys, json
+print(json.dumps({"ok": True, "target": sys.argv[1], "message": sys.argv[2]}, ensure_ascii=False))
+PY_UPD_RES
+}
+
+_api_cmd_angum_rollback() {
+    if ! rollback_angum "cli" >/dev/null 2>&1; then
+        _api_json_err "Предыдущая версия Angum не найдена для отката"
+        return 1
+    fi
+    python3 -c 'import json; print(json.dumps({"ok": True, "rolled_back": True}))'
+}
+
+_api_cmd_logs() {
+    local src="${1:-install}" out=""
+    case "$src" in
+        install)  [ -f "$LOG_FILE" ] && out=$(tail -n 60 "$LOG_FILE" 2>/dev/null) || out="(лог пуст)" ;;
+        awg)      out=$(journalctl -u awg-quick@wg0 -n 60 --no-pager 2>&1 || true) ;;
+        naive)    out=$(journalctl -u angum-naive.service -n 60 --no-pager 2>&1 || true) ;;
+        singbox)  out=$(journalctl -u angum-singbox.service -n 60 --no-pager 2>&1 || true) ;;
+        bot)      out=$(journalctl -u angum-bot.service -n 60 --no-pager 2>&1 || true) ;;
+        watchdog) out=$(journalctl -t angum-watchdog -n 60 --no-pager 2>&1 || true) ;;
+        *)        _api_json_err "allowed: install, awg, naive, singbox, bot, watchdog"; return 1 ;;
+    esac
+    python3 - "$src" "$out" << 'PY_API_LOGS'
+import sys, re, json
+clean = re.sub(r"\x1b\[[0-9;]*m|\\033\[[0-9;]*m|\[[0-9;]+m", "", sys.argv[2]).strip()
+print(json.dumps({"ok": True, "source": sys.argv[1], "logs": clean[-3600:]}, ensure_ascii=False))
+PY_API_LOGS
+}
+
+_api_cmd_vps_info() {
+    local cur_port target_user user_home key_cnt pw_auth
+    cur_port=$(_vps_detect_current_ssh_port)
+    IFS='|' read -r target_user user_home <<< "$(_vps_get_ssh_target_user)"
+    key_cnt=$(_vps_count_valid_ssh_keys "${user_home}/.ssh/authorized_keys")
+    pw_auth=$(sshd -T 2>/dev/null | awk '/^passwordauthentication / {print $2; exit}')
+
+    local f2b_inst=0 f2b_act=0 banned_now=0 banned_tot=0 banned_list=""
+    if command -v fail2ban-client >/dev/null 2>&1; then
+        f2b_inst=1
+        if systemctl is-active --quiet fail2ban 2>/dev/null; then
+            f2b_act=1
+            local f2b_out
+            f2b_out=$(fail2ban-client status sshd 2>/dev/null || true)
+            banned_now=$(echo "$f2b_out" | awk -F':' '/Currently banned:/ {gsub(/[[:space:]]/,"",$2); print $2}')
+            banned_tot=$(echo "$f2b_out" | awk -F':' '/Total banned:/ {gsub(/[[:space:]]/,"",$2); print $2}')
+            banned_list=$(echo "$f2b_out" | awk -F':' '/Banned IP list:/ {sub(/^[[:space:]]+/,"",$2); print $2}')
+        fi
+    fi
+
+    local ufw_act=0
+    command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qiwE "(active|активен)" && ufw_act=1
+
+    local ram_mb swap_mb ipopts_act=0 ipopts_str=""
+    ram_mb=$(awk '/MemTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+    swap_mb=$(awk '/SwapTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ -x "$IPOPTS_GUARD_BIN" ] && ipopts_str=$("$IPOPTS_GUARD_BIN" status 2>/dev/null); then
+        ipopts_act=1
+    fi
+
+    python3 - "$cur_port" "$target_user" "$key_cnt" "${pw_auth:-yes}" \
+        "$f2b_inst" "$f2b_act" "${banned_now:-0}" "${banned_tot:-0}" "$banned_list" \
+        "$ufw_act" "$ram_mb" "$swap_mb" "$ipopts_act" "$ipopts_str" "$(uname -r)" << 'PY_VPS_INFO'
+import sys, json
+(port, usr, keys, pw, f2i, f2a, bnow, btot, blst, ufw, ram, swp, ipo, ipos, kern) = sys.argv[1:16]
+print(json.dumps({
+    "ok": True,
+    "kernel": kern,
+    "ssh_port": int(port or 22),
+    "ssh_user": usr,
+    "ssh_keys_count": int(keys or 0),
+    "password_auth": (pw != "no"),
+    "fail2ban_installed": (f2i == "1"),
+    "fail2ban_active": (f2a == "1"),
+    "fail2ban_banned_now": int(bnow or 0),
+    "fail2ban_banned_total": int(btot or 0),
+    "fail2ban_banned_ips": [x for x in blst.split() if x],
+    "ufw_active": (ufw == "1"),
+    "ram_mb": int(ram or 0),
+    "swap_mb": int(swp or 0),
+    "ipopts_active": (ipo == "1"),
+    "ipopts_detail": ipos
+}, ensure_ascii=False))
+PY_VPS_INFO
+}
+
+_api_cmd_fail2ban_unban() {
+    local target="${1:-}"
+    command -v fail2ban-client >/dev/null 2>&1 || { _api_json_err "Fail2Ban не установлен"; return 1; }
+    if [ "$target" = "all" ]; then
+        fail2ban-client unban --all >/dev/null 2>&1 || { _api_json_err "Ошибка unban --all"; return 1; }
+    elif [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        fail2ban-client set sshd unbanip "$target" >/dev/null 2>&1 || { _api_json_err "Не удалось разбанить $target"; return 1; }
+    else
+        _api_json_err "Укажите IPv4 адрес или 'all'"
+        return 1
+    fi
+    _api_cmd_vps_info
+}
+
+_api_cmd_ipopts_toggle() {
+    case "${1:-}" in
+        on)  _vps_setup_ipopts_guard >/dev/null 2>&1 || { _api_json_err "Не удалось включить защиту IP-Options"; return 1; } ;;
+        off) _vps_remove_ipopts_guard >/dev/null 2>&1 || true ;;
+        *)   _api_json_err "allowed: on, off"; return 1 ;;
+    esac
+    _api_cmd_vps_info
+}
+
+_api_cmd_reboot() {
+    ensure_kernel_dkms_sync >/dev/null 2>&1 || true
+    [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
+    if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --on-active=3s /sbin/reboot >/dev/null 2>&1 || (sleep 3 && /sbin/reboot) >/dev/null 2>&1 &
+    else
+        (sleep 3 && /sbin/reboot) >/dev/null 2>&1 &
+    fi
+    python3 -c 'import json; print(json.dumps({"ok": True, "rebooting": True}))'
+}
+
 angum_api_dispatch() {
     local subcmd="${1:-}"
     shift || true
     case "$subcmd" in
-        status)              _api_cmd_status "$@" ;;
-        clients)             _api_cmd_clients_json "" ;;
-        client-info)         _api_cmd_clients_json "${1:-}" ;;
-        client-create)       _api_cmd_client_create "$@" ;;
-        client-delete)       _api_cmd_client_delete "$@" ;;
-        client-pause)        _api_cmd_client_pause_toggle "${1:-}" "force_pause" ;;
-        client-unpause)      _api_cmd_client_pause_toggle "${1:-}" "force_unpause" ;;
-        client-quota)        _api_cmd_client_quota "$@" ;;
-        client-expire)       _api_cmd_client_expire "$@" ;;
-        client-set-meta)     _api_cmd_client_set_meta "$@" ;;
-        client-rotate-sub)   _api_cmd_client_rotate_sub "$@" ;;
-        awg-info)            _api_cmd_awg_info ;;
-        awg-obf-random)      _api_cmd_awg_obf_random ;;
-        awg-obf-preset)      _api_cmd_awg_obf_preset "$@" ;;
-        awg-obf-set)         _api_cmd_awg_obf_set "$@" ;;
-        awg-sync-clients)    _api_cmd_awg_sync_clients "$@" ;;
-        awg-port)            _api_cmd_awg_port "$@" ;;
-        awg-endpoint)        _api_cmd_awg_endpoint "$@" ;;
-        awg-toggle)          _api_cmd_awg_toggle "$@" ;;
-        awg-update)          _api_cmd_awg_update ;;
-        awg-uninstall)       _api_cmd_awg_uninstall ;;
-        naive-info)          _api_cmd_naive_info ;;
-        naive-domain)        _api_cmd_naive_domain "$@" ;;
-        naive-decoy-builtin) _api_cmd_naive_decoy_builtin ;;
-        naive-decoy-proxy)   _api_cmd_naive_decoy_proxy "$@" ;;
-        naive-decoy-archive) _api_cmd_naive_decoy_archive "$@" ;;
-        naive-decoy-git)     _api_cmd_naive_decoy_git "$@" ;;
-        naive-restart)       _api_cmd_naive_restart ;;
-        naive-rebuild)       _api_cmd_naive_rebuild ;;
-        naive-uninstall)     _api_cmd_naive_uninstall ;;
-        backup)              _api_cmd_backup "$@" ;;
-        routing-status)      _api_cmd_routing_status ;;
-        routing-set)         _api_cmd_routing_set "$@" ;;
-        tunnel-opera)        _api_cmd_tunnel_opera "$@" ;;
-        tunnel-psiphon)      _api_cmd_tunnel_psiphon "$@" ;;
-        tunnel-warp)         _api_cmd_tunnel_warp "$@" ;;
-        tunnel-wg)           _api_cmd_tunnel_wg "$@" ;;
-        tunnel-all-off)      _api_cmd_tunnel_all_off ;;
-        sites-info)          _api_cmd_sites_info ;;
-        sites-presets-set)   _api_cmd_sites_presets_set "$@" ;;
-        sites-domain-add)    _api_cmd_sites_domain_add "$@" ;;
-        sites-domain-del)    _api_cmd_sites_domain_del "$@" ;;
-        restart)             _api_cmd_restart "$@" ;;
-        diag)                _api_cmd_diag ;;
+        status)                 _api_cmd_status "$@" ;;
+        clients)                _api_cmd_clients_json "" ;;
+        client-info)            _api_cmd_clients_json "${1:-}" ;;
+        client-create)          _api_cmd_client_create "$@" ;;
+        client-delete)          _api_cmd_client_delete "$@" ;;
+        clients-delete-all)     _api_cmd_clients_delete_all ;;
+        client-pause)           _api_cmd_client_pause_toggle "${1:-}" "force_pause" ;;
+        client-unpause)         _api_cmd_client_pause_toggle "${1:-}" "force_unpause" ;;
+        client-quota)           _api_cmd_client_quota "$@" ;;
+        client-expire)          _api_cmd_client_expire "$@" ;;
+        client-set-meta)        _api_cmd_client_set_meta "$@" ;;
+        client-rotate-sub)      _api_cmd_client_rotate_sub "$@" ;;
+        awg-info)               _api_cmd_awg_info ;;
+        awg-obf-random)         _api_cmd_awg_obf_random ;;
+        awg-obf-preset)         _api_cmd_awg_obf_preset "$@" ;;
+        awg-obf-set)            _api_cmd_awg_obf_set "$@" ;;
+        awg-sync-clients)       _api_cmd_awg_sync_clients "$@" ;;
+        awg-port)               _api_cmd_awg_port "$@" ;;
+        awg-endpoint)           _api_cmd_awg_endpoint "$@" ;;
+        awg-dns)                _api_cmd_awg_dns "$@" ;;
+        awg-toggle)             _api_cmd_awg_toggle "$@" ;;
+        awg-update)             _api_cmd_awg_update ;;
+        awg-uninstall)          _api_cmd_awg_uninstall ;;
+        naive-info)             _api_cmd_naive_info ;;
+        naive-domain)           _api_cmd_naive_domain "$@" ;;
+        naive-decoy-builtin)    _api_cmd_naive_decoy_builtin ;;
+        naive-decoy-proxy)      _api_cmd_naive_decoy_proxy "$@" ;;
+        naive-decoy-archive)    _api_cmd_naive_decoy_archive "$@" ;;
+        naive-decoy-git)        _api_cmd_naive_decoy_git "$@" ;;
+        naive-restart)          _api_cmd_naive_restart ;;
+        naive-rebuild)          _api_cmd_naive_rebuild ;;
+        naive-uninstall)        _api_cmd_naive_uninstall ;;
+        openflux-info)          _api_cmd_openflux_info ;;
+        openflux-toggle)        _api_cmd_openflux_toggle "$@" ;;
+        openflux-transport)     _api_cmd_openflux_transport "$@" ;;
+        openflux-restart)       _api_cmd_openflux_restart ;;
+        openflux-logs)          _api_cmd_openflux_logs "$@" ;;
+        openflux-update)        _api_cmd_openflux_update ;;
+        openflux-uninstall)     _api_cmd_openflux_uninstall ;;
+        openflux-client-setup)  _api_cmd_openflux_client_setup "$@" ;;
+        openflux-client-rotate) _api_cmd_openflux_client_rotate "$@" ;;
+        openflux-client-restart) _api_cmd_openflux_client_restart "$@" ;;
+        openflux-client-remove) _api_cmd_openflux_client_remove "$@" ;;
+        backup)                 _api_cmd_backup "$@" ;;
+        backups-list)           _api_cmd_backups_list ;;
+        backup-delete)          _api_cmd_backup_delete "$@" ;;
+        routing-status)         _api_cmd_routing_status ;;
+        routing-set)            _api_cmd_routing_set "$@" ;;
+        sb-eng-info)            _api_cmd_sb_eng_info ;;
+        sb-timings)             _api_cmd_sb_timings "$@" ;;
+        sb-geo-update)          _api_cmd_sb_geo_update ;;
+        sb-geo-autoupdate)      _api_cmd_sb_geo_autoupdate "$@" ;;
+        sb-dns)                 _api_cmd_sb_dns "$@" ;;
+        sb-watchdog)            _api_cmd_sb_watchdog "$@" ;;
+        sb-torrent)             _api_cmd_sb_torrent "$@" ;;
+        sb-stack)               _api_cmd_sb_stack "$@" ;;
+        tunnel-opera)           _api_cmd_tunnel_opera "$@" ;;
+        tunnel-psiphon)         _api_cmd_tunnel_psiphon "$@" ;;
+        tunnel-warp)            _api_cmd_tunnel_warp "$@" ;;
+        tunnel-wg)              _api_cmd_tunnel_wg "$@" ;;
+        tunnel-wg-probe)        _api_cmd_tunnel_wg_probe ;;
+        tunnel-all-off)         _api_cmd_tunnel_all_off ;;
+        sites-info)             _api_cmd_sites_info ;;
+        sites-presets-set)      _api_cmd_sites_presets_set "$@" ;;
+        sites-domain-add)       _api_cmd_sites_domain_add "$@" ;;
+        sites-domain-del)       _api_cmd_sites_domain_del "$@" ;;
+        sites-domain-del-idx)   _api_cmd_sites_domain_del_idx "$@" ;;
+        speedtest)              _api_cmd_speedtest "$@" ;;
+        restart)                _api_cmd_restart "$@" ;;
+        diag)                   _api_cmd_diag ;;
+        diag-fix)               _api_cmd_diag_fix ;;
+        updates-check)          _api_cmd_updates_check ;;
+        updates-run)            _api_cmd_updates_run "$@" ;;
+        angum-rollback)         _api_cmd_angum_rollback ;;
+        logs)                   _api_cmd_logs "$@" ;;
+        vps-info)               _api_cmd_vps_info ;;
+        fail2ban-unban)         _api_cmd_fail2ban_unban "$@" ;;
+        ipopts-toggle)          _api_cmd_ipopts_toggle "$@" ;;
+        reboot)                 _api_cmd_reboot ;;
         *)
             _api_json_err "unknown api command '${subcmd}'"
             return 1

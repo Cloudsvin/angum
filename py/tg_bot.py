@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.1)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.8.5)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -11,6 +11,7 @@ Modes:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import os
@@ -21,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -49,6 +51,24 @@ AWG_CPS_PRESETS = [
     ("4", "4. Mobile RU (iCloud DNS)"),
     ("5", "5. Minecraft Bedrock (RakNet)"),
     ("clear", "🗑 Очистить сигнатуры (I1–I5)"),
+]
+
+OPENFLUX_TRANSPORTS = [
+    ("yandex", "Yandex Docs"),
+    ("mailru", "Mail.ru Docs"),
+    ("cupsonline", "Cups.online"),
+    ("vyandex", "Yandex Volga"),
+    ("boards", "Yandex Board"),
+    ("avito", "Avito Code"),
+    ("telemost", "Telemost"),
+    ("oneme", "MAX / OneMe"),
+]
+
+DNS_PRESETS = [
+    ("1.1.1.1, 1.0.0.1", "Cloudflare (1.1.1.1)"),
+    ("94.140.14.14, 94.140.15.15", "AdGuard DNS (без рекламы)"),
+    ("9.9.9.9, 149.112.112.112", "Quad9 Security"),
+    ("1.1.1.2, 1.0.0.2", "Cloudflare Malware Block"),
 ]
 
 
@@ -307,6 +327,7 @@ class TelegramAPI:
                 data = resp.read()
             with open(dst_path, "wb") as wf:
                 wf.write(data)
+            os.chmod(dst_path, 0o600)
             return True
         except Exception:
             return False
@@ -316,10 +337,14 @@ class AngumBridge:
     def __init__(self, angum_bin: str = ""):
         self.angum_bin = angum_bin or os.environ.get("ANGUM_BIN") or DEFAULT_ANGUM_BIN
 
-    def api(self, *args: str, timeout: int = 90) -> dict:
+    def api(self, *args: str, timeout: int = 90, extra_env: dict = None) -> dict:
         cmd = [self.angum_bin, "api", *args]
+        env = None
+        if extra_env:
+            env = dict(os.environ)
+            env.update({str(k): str(v) for k, v in extra_env.items()})
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": f"Таймаут выполнения команды: angum api {' '.join(args)}"}
         except Exception as e:
@@ -354,6 +379,18 @@ class AngumBridge:
         except Exception:
             pass
         return b""
+
+
+def _is_pairing_code_match(text: str, code: str) -> bool:
+    """Strict 6-char pairing code check (prevents unauthorized /start hijack)."""
+    t = (text or "").strip()
+    if not t or not code:
+        return False
+    parts = t.split()
+    cmd0 = parts[0].split("@")[0].lower() if parts else ""
+    if cmd0 == "/start":
+        return len(parts) >= 2 and parts[1].upper() == code.upper()
+    return t.upper() == code.upper()
 
 
 def run_pairing(config_path: str, token: str, mode: str = "owner", timeout_sec: int = 180) -> int:
@@ -407,19 +444,11 @@ def run_pairing(config_path: str, token: str, mode: str = "owner", timeout_sec: 
                 continue
 
             text = (msg.get("text") or "").strip()
-            parts = text.split()
-            cmd0 = parts[0].split("@")[0].lower() if parts else ""
-            matched = False
-            if cmd0 == "/start" and (len(parts) == 1 or parts[1].upper() == code):
-                matched = True
-            elif text.upper() == code:
-                matched = True
-
-            if not matched:
+            if not _is_pairing_code_match(text, code):
                 tg.send_message(
                     uid,
-                    "⏳ Бот ожидает подтверждения из консоли сервера.\n"
-                    "Нажмите /start, перейдите по ссылке из терминала или отправьте 6-значный код.",
+                    "🔐 Бот ожидает подтверждения из консоли сервера.\n"
+                    "Перейдите по одноразовой ссылке из терминала или отправьте 6-значный код подтверждения.",
                 )
                 continue
 
@@ -523,6 +552,7 @@ def run_notify(config_path: str, raw_payload: str) -> int:
 class AngumBot:
     def __init__(self, config_path: str, angum_bin: str = ""):
         self.config_path = config_path
+        self._lock = threading.RLock()
         self.cfg_mtime = 0.0
         self.cfg = load_bot_config(config_path)
         self.reload_config(force=True)
@@ -534,33 +564,38 @@ class AngumBot:
         self.running = True
 
     def reload_config(self, force: bool = False) -> None:
-        if not os.path.exists(self.config_path):
-            return
-        mt = os.path.getmtime(self.config_path)
-        if force or mt != self.cfg_mtime:
-            self.cfg = load_bot_config(self.config_path)
-            self.cfg_mtime = mt
+        with self._lock:
+            if not os.path.exists(self.config_path):
+                return
+            mt = os.path.getmtime(self.config_path)
+            if force or mt != self.cfg_mtime:
+                self.cfg = load_bot_config(self.config_path)
+                self.cfg_mtime = mt
 
     def save_config(self) -> None:
-        save_bot_config(self.config_path, self.cfg)
-        self.cfg_mtime = os.path.getmtime(self.config_path)
+        with self._lock:
+            save_bot_config(self.config_path, self.cfg)
+            self.cfg_mtime = os.path.getmtime(self.config_path)
 
     def is_owner(self, uid: int) -> bool:
-        return bool(self.cfg.get("owner_id") and int(uid) == int(self.cfg["owner_id"]))
+        with self._lock:
+            return bool(self.cfg.get("owner_id") and int(uid) == int(self.cfg["owner_id"]))
 
     def is_admin(self, uid: int) -> bool:
-        return int(uid) in self.cfg.get("admins", [])
+        with self._lock:
+            return int(uid) in self.cfg.get("admins", [])
 
     def prune_invites(self) -> None:
-        now_ts = int(time.time())
-        invs = self.cfg.get("invites", {})
-        stale = [k for k, v in invs.items() if int(v.get("expires_at", 0) or 0) < now_ts]
-        if stale:
-            for k in stale:
-                invs.pop(k, None)
-            self.save_config()
+        with self._lock:
+            now_ts = int(time.time())
+            invs = self.cfg.get("invites", {})
+            stale = [k for k, v in invs.items() if int(v.get("expires_at", 0) or 0) < now_ts]
+            if stale:
+                for k in stale:
+                    invs.pop(k, None)
+                self.save_config()
 
-    # ---------- Ephemeral Message Cleanup (Bug 1 Fix) ----------
+    # ---------- Ephemeral Message Cleanup ----------
 
     def ephemeral_kb(self) -> dict:
         return {"inline_keyboard": [[{"text": "✖️ Закрыть", "callback_data": "ep:del"}]]}
@@ -569,10 +604,12 @@ class AngumBot:
         if isinstance(resp, dict) and resp.get("ok"):
             mid = (resp.get("result") or {}).get("message_id")
             if mid:
-                self.ephemeral_msgs.setdefault(int(chat_id), []).append(int(mid))
+                with self._lock:
+                    self.ephemeral_msgs.setdefault(int(chat_id), []).append(int(mid))
 
     def clear_ephemeral(self, chat_id: int) -> None:
-        mids = self.ephemeral_msgs.pop(int(chat_id), [])
+        with self._lock:
+            mids = self.ephemeral_msgs.pop(int(chat_id), [])
         for mid in mids:
             try:
                 self.tg.delete_message(chat_id, mid)
@@ -588,40 +625,50 @@ class AngumBot:
 
     # ---------- Main Panel (/start & Home) ----------
 
-    def main_menu_kb(self, uid: int) -> dict:
+    def main_menu_kb(self, uid: int, status_data: dict = None) -> dict:
         if self.is_owner(uid):
+            protos = (status_data or {}).get("protocols", {})
+            has_of = bool((protos.get("openflux") or {}).get("installed"))
             rows = [
                 [{"text": "👥 Клиенты", "callback_data": "cl:0"},
-                 {"text": "🔄 Обновить", "callback_data": "m:home"}],
+                 {"text": "📊 Статистика", "callback_data": "m:stats"}],
                 [{"text": "⚙️ Настройки AmneziaWG 3.1", "callback_data": "awg:menu"}],
                 [{"text": "🌐 Настройки NaiveProxy и заглушки", "callback_data": "nv:menu"}],
-                [{"text": "🔀 Маршрутизация (Sing-box)", "callback_data": "rt:show"}],
-                [{"text": "💾 Бэкап", "callback_data": "bkp:menu"},
-                 {"text": "🩺 Диагностика", "callback_data": "m:diag"},
-                 {"text": "🔁 Рестарт", "callback_data": "rst:menu"}],
-                [{"text": "👑 Админы", "callback_data": "adm:menu"}],
             ]
+            if has_of:
+                rows.append([{"text": "⚡ Настройки OpenFlux", "callback_data": "of:menu"}])
+            rows.extend([
+                [{"text": "🔀 Маршрутизация (Sing-box)", "callback_data": "rt:show"}],
+                [{"text": "🚀 Спидтест", "callback_data": "spd:menu"},
+                 {"text": "🛠 Обслуживание", "callback_data": "mnt:menu"}],
+                [{"text": "👑 Админы", "callback_data": "adm:menu"},
+                 {"text": "🔄 Обновить", "callback_data": "m:home"}],
+            ])
         else:
             rows = [
                 [{"text": "👥 Клиенты", "callback_data": "cl:0"},
-                 {"text": "🔄 Обновить", "callback_data": "m:home"}],
-                [{"text": "🔁 Рестарт", "callback_data": "rst:menu"}],
+                 {"text": "📊 Статистика", "callback_data": "m:stats"}],
+                [{"text": "🚀 Спидтест", "callback_data": "spd:menu"},
+                 {"text": "🔁 Рестарт", "callback_data": "rst:menu"}],
+                [{"text": "🔄 Обновить", "callback_data": "m:home"}],
             ]
         return {"inline_keyboard": rows}
 
-    def render_main_text(self, uid: int) -> str:
+    def render_main_panel(self, uid: int):
         d = self.angum.api("status")
         if not d.get("ok"):
             err = strip_ansi(str(d.get("error", "неизвестная ошибка")))
-            return (
+            txt = (
                 f"🛡 <b>Angum Control Panel</b>\n\n"
                 f"⚠️ Не удалось получить статус сервера:\n<code>{html.escape(err)}</code>"
             )
+            return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.8.1"))
+        ver = html.escape(str(d.get("version") or "v4.8.5"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
+        of = p.get("openflux", {})
         tr = d.get("traffic_month", {})
 
         if not awg.get("installed"):
@@ -633,10 +680,10 @@ class AngumBot:
 
         if not nv.get("installed"):
             nv_s = "⚪ Не установлен"
+        elif nv.get("active"):
+            nv_s = "🟢 Работает"
         else:
-            nv_state = "🟢 Работает" if nv.get("active") else "🔴 Остановлен"
-            dec_state = "🟢 Работает" if nv.get("decoy_active") else "🔴 Остановлена"
-            nv_s = f"{nv_state} | Заглушка: {dec_state}"
+            nv_s = "🔴 Остановлен"
 
         ip1 = strip_ansi(str(d.get("exit_ip") or "Н/Д"))
         ip2_raw = strip_ansi(str(d.get("sites_exit_ip") or ""))
@@ -649,17 +696,87 @@ class AngumBot:
         lines = [
             f"🛡 <b>Angum Control Panel</b> (<code>{ver}</code>)\n",
             f"<b>AWG:</b> {awg_s}",
-            f"<b>Naive:</b> {nv_s}\n",
+            f"<b>Naive:</b> {nv_s}",
+        ]
+        if of.get("installed"):
+            of_run = int(of.get("running_channels", 0) or 0)
+            of_tot = int(of.get("clients_total", 0) or 0)
+            if not of.get("enabled"):
+                of_s = "🟡 Остановлен вручную"
+            elif of_run > 0:
+                of_s = f"🟢 Работает ({of_run}/{of_tot})"
+            elif of_tot == 0:
+                of_s = "⚪ Готов (0 клиентов)"
+            else:
+                of_s = f"🔴 Остановлен (0/{of_tot})"
+            lines.append(f"<b>OpenFlux:</b> {of_s}")
+
+        lines.extend([
+            "",
             f"<b>IP 1:</b> <code>{html.escape(ip1)}</code>",
             f"<b>IP 2:</b> <code>{html.escape(ip2)}</code>",
             f"<b>Трафик (мес):</b> ↓ {fmt_bytes(tr.get('dl_bytes', 0))} | ↑ {fmt_bytes(tr.get('ul_bytes', 0))} | Σ <b>{fmt_bytes(tr.get('total_bytes', 0))}</b>",
             f"<b>Клиенты:</b> <b>{int(tot_clients)}</b>",
-        ]
-        return "\n".join(lines)
+        ])
+        return "\n".join(lines), self.main_menu_kb(uid, status_data=d)
+
+    def render_main_text(self, uid: int) -> str:
+        txt, _ = self.render_main_panel(uid)
+        return txt
+
+    # ---------- Statistics (TUI show_status parity) ----------
+
+    def render_stats_view(self):
+        res = self.angum.api("clients")
+        if not res.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]
+            }
+        clients = res.get("clients", [])
+        if not clients:
+            return "📊 <b>Статистика и трафик клиентов</b>\n\nКлиенты ещё не созданы.", {
+                "inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]
+            }
+
+        lines = [f"📊 <b>Статистика и трафик клиентов</b> ({len(clients)} шт.)\n"]
+        for idx, c in enumerate(clients, 1):
+            tr = c.get("traffic", {})
+            icon = "⏸" if c.get("paused") else ("🟢" if c.get("online") else "⚪")
+            ls = fmt_last_seen(c.get("last_seen", 0), c.get("online", False))
+            lim_gb = float(c.get("limit_gb", 0) or 0)
+            exp_d = c.get("expire_date") or ""
+            lim_part = ""
+            if lim_gb > 0:
+                pct = min(999.9, (float(tr.get("total_bytes", 0)) / (lim_gb * 1073741824.0)) * 100.0)
+                lim_part = f" · Квота: {pct:.1f}%/{lim_gb:g} GiB"
+            if exp_d:
+                lim_part += f" · до {html.escape(exp_d)}"
+
+            block = [
+                f"{idx}. {icon} <b>{html.escape(c['name'])}</b> ({ls}){lim_part}",
+                f"   Σ <b>{fmt_bytes(tr.get('total_bytes', 0))}</b> (↓ {fmt_bytes(tr.get('dl_bytes', 0))} | ↑ {fmt_bytes(tr.get('ul_bytes', 0))})",
+            ]
+            sub_parts = []
+            if tr.get("awg_bytes", 0):
+                sub_parts.append(f"AWG: {fmt_bytes(tr['awg_bytes'])}")
+            if tr.get("naive_bytes", 0):
+                sub_parts.append(f"Naive: {fmt_bytes(tr['naive_bytes'])}")
+            if tr.get("openflux_bytes", 0):
+                sub_parts.append(f"OF: {fmt_bytes(tr['openflux_bytes'])}")
+            if sub_parts:
+                block.append("   └ " + " · ".join(sub_parts))
+            candidate = "\n".join(lines + block)
+            if len(candidate) > 3850:
+                lines.append(f"\n<i>...и ещё {len(clients) - idx + 1} клиент(ов)</i>")
+                break
+            lines.extend(block)
+
+        kb = {"inline_keyboard": [[{"text": "🔄 Обновить", "callback_data": "m:stats"}, {"text": "🏠 Меню", "callback_data": "m:home"}]]}
+        return "\n".join(lines), kb
 
     # ---------- Clients ----------
 
-    def render_clients_page(self, page: int = 0):
+    def render_clients_page(self, uid: int, page: int = 0):
         res = self.angum.api("clients")
         if not res.get("ok"):
             return f"❌ Ошибка: <code>{html.escape(strip_ansi(str(res.get('error', ''))))}</code>", {
@@ -707,14 +824,17 @@ class AngumBot:
         if nav:
             kb.append(nav)
 
-        kb.append([
+        ctrl = [
             {"text": "➕ Создать", "callback_data": "new:start"},
             {"text": "🔄 Обновить", "callback_data": f"cl:{page}"},
-            {"text": "🏠 Меню", "callback_data": "m:home"},
-        ])
+        ]
+        if self.is_owner(uid):
+            ctrl.append({"text": "🗑 Всех", "callback_data": "cl:delallq"})
+        kb.append(ctrl)
+        kb.append([{"text": "🏠 Меню", "callback_data": "m:home"}])
         return text, {"inline_keyboard": kb}
 
-    def render_client_card(self, name: str, for_client_self: bool = False):
+    def render_client_card(self, name: str, for_client_self: bool = False, viewer_is_owner: bool = False):
         res = self.angum.api("client-info", name)
         if not res.get("ok"):
             return f"❌ Клиент <code>{html.escape(name)}</code> не найден.", {
@@ -773,9 +893,14 @@ class AngumBot:
              {"text": "📊 Квота", "callback_data": f"c:qm:{name}"},
              {"text": "📅 Срок", "callback_data": f"c:em:{name}"}],
             [{"text": "👤 Привязать TG", "callback_data": f"c:bind:{name}"},
-             {"text": "🔑 Новый токен", "callback_data": f"c:rot:{name}"}],
-            [{"text": "🗑 Удалить", "callback_data": f"c:delq:{name}"},
-             {"text": "⬅️ К списку", "callback_data": "cl:0"}],
+             {"text": "📝 Заметка", "callback_data": f"c:note:{name}"},
+             {"text": "🔑 Токен", "callback_data": f"c:rot:{name}"}],
+        ])
+        if viewer_is_owner:
+            kb.append([{"text": "⚡ OpenFlux клиента", "callback_data": f"cof:m:{name}"}])
+        kb.append([
+            {"text": "🗑 Удалить", "callback_data": f"c:delq:{name}"},
+            {"text": "⬅️ К списку", "callback_data": "cl:0"},
         ])
         return "\n".join(lines), {"inline_keyboard": kb}
 
@@ -797,7 +922,7 @@ class AngumBot:
             lines.append(f"<b>OpenFlux:</b>\n<code>{html.escape(c['openflux_uri'])}</code>\n")
         return "\n".join(lines)
 
-    # ---------- Owner: AmneziaWG 3.1 Settings (TUI Mirror) ----------
+    # ---------- Owner: AmneziaWG 3.1 Settings ----------
 
     def render_awg_menu(self, data: dict = None):
         d = data or self.angum.api("awg-info")
@@ -830,8 +955,9 @@ class AngumBot:
         )
         kb = [
             [{"text": "🎛 Обфускация, тайминги и сигнатуры (I1–I5)", "callback_data": "awg:obf"}],
-            [{"text": "🔌 Изменить UDP-порт", "callback_data": "awg:port"},
-             {"text": "🌍 Изменить Endpoint", "callback_data": "awg:ep"}],
+            [{"text": "🔌 UDP-порт", "callback_data": "awg:port"},
+             {"text": "🌍 Endpoint", "callback_data": "awg:ep"},
+             {"text": "🧭 DNS", "callback_data": "awg:dns"}],
             [{"text": "🔄 Перезапустить AWG", "callback_data": "awg:tog:restart"}, toggle_btn],
             [{"text": "⬆️ Обновить модуль ядра и утилиты AWG 3.1", "callback_data": "awg:upd"}],
             [{"text": "🗑 Удалить AmneziaWG 3.1", "callback_data": "awg:unq"}],
@@ -861,18 +987,18 @@ class AngumBot:
         txt = (
             f"{header}\n\n"
             f"⚠️ <b>ВАЖНО:</b> Для работы туннеля клиенты должны использовать эти же параметры.\n"
-            f"Что сделать с существующими клиентами?"
+            f"Что сделать с существующими клиентами AWG?"
         )
         kb = {
             "inline_keyboard": [
                 [{"text": "✅ Обновить у всех клиентов (Рекомендуется)", "callback_data": "awg:sync:update"}],
-                [{"text": "🗑 Удалить всех клиентов", "callback_data": "awg:sync:delete_all"}],
+                [{"text": "🗑 Удалить всех клиентов AWG", "callback_data": "awg:sync:delete_all"}],
                 [{"text": "Оставить без изменений", "callback_data": "awg:sync:keep"}],
             ]
         }
         return txt, kb
 
-    # ---------- Owner: NaiveProxy & Decoy Settings (TUI Mirror) ----------
+    # ---------- Owner: NaiveProxy & Decoy Settings ----------
 
     def render_naive_menu(self, data: dict = None):
         d = data or self.angum.api("naive-info")
@@ -927,7 +1053,7 @@ class AngumBot:
         kb = {
             "inline_keyboard": [
                 [{"text": "🧩 Встроенная заглушка (с уникализацией)", "callback_data": "nv:dbin"}],
-                [{"text": "📦 Загрузить свой сайт (.zip / .tar.gz)", "callback_data": "nv:darc"}],
+                [{"text": "📦 Загрузить архив сайта (.zip / .tar.gz)", "callback_data": "nv:darc"}],
                 [{"text": "🐙 Клонировать сайт из Git (URL)", "callback_data": "nv:dgit"}],
                 [{"text": "🔁 Проксировать внешний сайт (Reverse Proxy)", "callback_data": "nv:dprx"}],
                 [{"text": "⬅️ Назад", "callback_data": "nv:menu"}],
@@ -935,24 +1061,112 @@ class AngumBot:
         }
         return txt, kb
 
-    # ---------- Owner: Routing Constructor Sing-box (TUI Mirror, NO engineering) ----------
+    # ---------- Owner: OpenFlux Settings (TUI Mirror) ----------
+
+    def render_openflux_menu(self, data: dict = None):
+        d = data or self.angum.api("openflux-info")
+        if not d.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]
+            }
+        if not d.get("installed"):
+            return (
+                "⚡ <b>Настройки OpenFlux</b>\n\n"
+                "Статус: ⚪ <b>Не установлен</b>\n"
+                "Установить протокол можно через SSH-консоль (<code>angum</code>).",
+                {"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]},
+            )
+        en = bool(d.get("enabled"))
+        run_c = int(d.get("running_channels", 0) or 0)
+        tot = int(d.get("clients_total", 0) or 0)
+        st_lbl = "🟡 ОСТАНОВЛЕН ВРУЧНУЮ" if not en else (f"🟢 РАБОТАЕТ ({run_c}/{tot})" if run_c > 0 else ("⚪ ГОТОВ (0 клиентов)" if tot == 0 else f"🔴 ОСТАНОВЛЕН (0/{tot})"))
+        lines = [
+            f"⚡ <b>Настройки OpenFlux</b> (<code>{html.escape(str(d.get('version') or ''))}</code>)\n",
+            f"Статус: <b>{st_lbl}</b>",
+            f"Клиенты OF: всего <b>{tot}</b> | онлайн <b>{d.get('clients_online', 0)}</b> | пауза <b>{d.get('clients_paused', 0)}</b>",
+            f"Транспорт по умолчанию: <code>{html.escape(str(d.get('transport', '')))}</code>",
+            f"Маршрут: <code>{html.escape(str(d.get('route_mode', '')))}</code>",
+            f"Релей: <code>{html.escape(str(d.get('relay_message', '—')))}</code>",
+        ]
+        tog_btn = (
+            {"text": "⏹ Остановить OpenFlux", "callback_data": "of:tog:off"}
+            if en
+            else {"text": "▶️ Запустить OpenFlux", "callback_data": "of:tog:on"}
+        )
+        kb = [
+            [{"text": "🔀 Транспорт по умолчанию", "callback_data": "of:trm"},
+             {"text": "🔄 Перезапустить каналы", "callback_data": "of:rst"}],
+            [tog_btn, {"text": "📜 Логи клиента", "callback_data": "of:logm"}],
+            [{"text": "⬆️ Обновить бинарник OpenFlux", "callback_data": "of:upd"}],
+            [{"text": "🗑 Удалить OpenFlux", "callback_data": "of:unq"}],
+            [{"text": "🔄 Обновить статус", "callback_data": "of:menu"}, {"text": "🏠 Меню", "callback_data": "m:home"}],
+        ]
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    def render_client_openflux_menu(self, c_name: str):
+        of_srv = self.angum.api("openflux-info")
+        if not of_srv.get("ok") or not of_srv.get("installed"):
+            return "⚡ <b>OpenFlux не установлен на сервере.</b>", {
+                "inline_keyboard": [[{"text": "⬅️ К клиенту", "callback_data": f"c:v:{c_name}"}]]
+            }
+        res = self.angum.api("client-info", c_name)
+        if not res.get("ok"):
+            return f"❌ Клиент <code>{html.escape(c_name)}</code> не найден.", {
+                "inline_keyboard": [[{"text": "⬅️ К списку", "callback_data": "cl:0"}]]
+            }
+        c = res["client"]
+        has_of = bool((c.get("protocols") or {}).get("openflux"))
+        of_info = c.get("openflux_info") or {}
+        if not has_of:
+            txt = (
+                f"⚡ <b>OpenFlux для клиента <code>{html.escape(c_name)}</code></b>\n\n"
+                f"Статус: ⚪ <b>Не подключён</b>\nВыберите транспорт для подключения:"
+            )
+            kb = []
+            row = []
+            for tid, lbl in OPENFLUX_TRANSPORTS:
+                row.append({"text": lbl, "callback_data": f"cof:set:{c_name}:{tid}"})
+                if len(row) == 2:
+                    kb.append(row); row = []
+            if row:
+                kb.append(row)
+            kb.append([{"text": "⬅️ К клиенту", "callback_data": f"c:v:{c_name}"}])
+            return txt, {"inline_keyboard": kb}
+
+        txt = (
+            f"⚡ <b>OpenFlux клиента <code>{html.escape(c_name)}</code></b>\n\n"
+            f"Транспорт: <code>{html.escape(str(of_info.get('transport') or '—'))}</code>\n"
+            f"URL: <code>{html.escape(str(of_info.get('url') or '(авто)'))}</code>\n"
+        )
+        kb = [
+            [{"text": "🔀 Сменить транспорт / URL", "callback_data": f"cof:tr:{c_name}"}],
+            [{"text": "🔑 Ротация ключа", "callback_data": f"cof:rot:{c_name}"},
+             {"text": "🔄 Рестарт канала", "callback_data": f"cof:rst:{c_name}"}],
+            [{"text": "📜 Логи канала", "callback_data": f"of:log:{c_name}"},
+             {"text": "🗑 Отключить OF", "callback_data": f"cof:rmq:{c_name}"}],
+            [{"text": "⬅️ К клиенту", "callback_data": f"c:v:{c_name}"}],
+        ]
+        return txt, {"inline_keyboard": kb}
+
+    # ---------- Owner: Routing Constructor Sing-box + Engineering ----------
 
     def _load_rt_draft(self, uid: int, fresh_data: dict = None) -> dict:
-        if fresh_data is not None or uid not in self.rt_drafts:
-            d = fresh_data if fresh_data is not None else self.angum.api("routing-status")
-            if not d.get("ok"):
-                return {"ok": False, "error": d.get("error", "routing error")}
-            mp = set(d.get("main_pool", []))
-            sp = set(d.get("sites_pool", []))
-            self.rt_drafts[uid] = {
-                "ok": True,
-                "main": set(mp),
-                "sites": set(sp),
-                "saved_main": set(mp),
-                "saved_sites": set(sp),
-                "data": d,
-            }
-        return self.rt_drafts[uid]
+        with self._lock:
+            if fresh_data is not None or uid not in self.rt_drafts:
+                d = fresh_data if fresh_data is not None else self.angum.api("routing-status")
+                if not d.get("ok"):
+                    return {"ok": False, "error": d.get("error", "routing error")}
+                mp = set(d.get("main_pool", []))
+                sp = set(d.get("sites_pool", []))
+                self.rt_drafts[uid] = {
+                    "ok": True,
+                    "main": set(mp),
+                    "sites": set(sp),
+                    "saved_main": set(mp),
+                    "saved_sites": set(sp),
+                    "data": d,
+                }
+            return self.rt_drafts[uid]
 
     def format_channel_popup(self, uid: int, key: str) -> str:
         st = self._load_rt_draft(uid)
@@ -1051,10 +1265,43 @@ class AngumBot:
             {"text": "Применить",   "callback_data": "rt:apply", "style": "success"},
         ])
         kb.append([
-            {"text": "↩️ Сброс", "callback_data": "rt:reset"},
-            {"text": "🎯 Сайты", "callback_data": "st:menu"},
-            {"text": "🏠 Меню",  "callback_data": "m:home"},
+            {"text": "↩️ Сброс",     "callback_data": "rt:reset"},
+            {"text": "🎯 Сайты",     "callback_data": "st:menu"},
+            {"text": "🛠 Настройки", "callback_data": "sbe:menu"},
         ])
+        kb.append([{"text": "🏠 Меню", "callback_data": "m:home"}])
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    def render_sb_eng_menu(self, data: dict = None):
+        d = data or self.angum.api("sb-eng-info")
+        if not d.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "⬅️ Конструктор", "callback_data": "rt:show"}]]
+            }
+        bt = d.get("torrent_block", True)
+        wd = d.get("watchdog_active", False)
+        geo = d.get("geo_autoupdate_active", False)
+        lines = [
+            f"🛠 <b>Инженерные настройки Sing-box</b> (<code>{html.escape(str(d.get('singbox_version') or ''))}</code>)\n",
+            f"Тайминги: <code>{html.escape(str(d.get('urltest_interval', '60s')))}</code> | tolerance: <code>{d.get('urltest_tolerance', 100)} мс</code>",
+            f"Стек TUN sb0: <code>{html.escape(str(d.get('tun_stack', 'system')))}</code>",
+            f"DNS клиентов: <code>{html.escape(str(d.get('client_dns', '')))}</code>",
+            f"Geo-базы: <b>{d.get('srs_count', 0)}</b> .srs | GeoBlock: <b>{d.get('geoblock_domains', 0)}</b> доменов",
+            f"Блокировка торрентов: <b>{'🟢 ВКЛ' if bt else '🟡 ВЫКЛ'}</b>",
+            f"Watchdog туннелей: <b>{'🟢 ВКЛ' if wd else '🟡 ВЫКЛ'}</b>",
+            f"Автообновление Geo: <b>{'🟢 ВКЛ' if geo else '🟡 ВЫКЛ'}</b>",
+        ]
+        kb = [
+            [{"text": "⏱ Тайминги сплитов", "callback_data": "sbe:tim"},
+             {"text": "🧭 DNS клиентов", "callback_data": "sbe:dns"}],
+            [{"text": "🌍 Обновить Geo сейчас", "callback_data": "sbe:geou"},
+             {"text": f"📆 Авто-Geo: {'Выкл' if geo else 'Вкл'}", "callback_data": f"sbe:geoa:{'off' if geo else 'on'}"}],
+            [{"text": f"🛡 Watchdog: {'Выкл' if wd else 'Вкл'}", "callback_data": f"sbe:wd:{'off' if wd else 'on'}"},
+             {"text": f"🚫 Торренты: {'Выкл' if bt else 'Вкл'}", "callback_data": f"sbe:bt:{'off' if bt else 'on'}"}],
+            [{"text": "🔧 Стек TUN (system/mixed/gvisor)", "callback_data": "sbe:stkm"}],
+            [{"text": "🔁 Рестарт Sing-box", "callback_data": "sbe:rst"},
+             {"text": "⬅️ Конструктор", "callback_data": "rt:show"}],
+        ]
         return "\n".join(lines), {"inline_keyboard": kb}
 
     def render_tunnels_menu(self, data: dict = None):
@@ -1137,8 +1384,9 @@ class AngumBot:
 
         kb = []
         row = []
-        for dm in doms[:20]:
-            row.append({"text": f"❌ {dm}", "callback_data": f"st:ddel:{dm[:48]}"})
+        for idx, dm in enumerate(doms[:20]):
+            short_lbl = dm if len(dm) <= 24 else (dm[:21] + "...")
+            row.append({"text": f"❌ {short_lbl}", "callback_data": f"st:ddeli:{idx}"})
             if len(row) == 2:
                 kb.append(row)
                 row = []
@@ -1148,14 +1396,138 @@ class AngumBot:
         kb.append([{"text": "⬅️ Назад к категориям", "callback_data": "st:menu"}])
         return "\n".join(lines), {"inline_keyboard": kb}
 
+    # ---------- Owner: Maintenance, Backups, Updates, Logs, VPS ----------
+
+    def render_maintenance_menu(self):
+        txt = (
+            "🛠 <b>Обслуживание и управление сервером VPS</b>\n\n"
+            "Полное управление диагностикой, резервным копированием, обновлениями, логами и защитой сервера:"
+        )
+        kb = {
+            "inline_keyboard": [
+                [{"text": "🩺 Диагностика и автофикс", "callback_data": "m:diag"},
+                 {"text": "💾 Бэкапы", "callback_data": "bkp:menu"}],
+                [{"text": "⬆️ Обновления компонентов", "callback_data": "upd:menu"},
+                 {"text": "📜 Логи служб", "callback_data": "log:menu"}],
+                [{"text": "🛡 Защита VPS (SSH/F2B)", "callback_data": "vps:menu"},
+                 {"text": "⚡ OpenFlux", "callback_data": "of:menu"}],
+                [{"text": "🔁 Рестарт служб", "callback_data": "rst:menu"},
+                 {"text": "🔄 Reboot VPS", "callback_data": "mnt:rebq"}],
+                [{"text": "🏠 Меню", "callback_data": "m:home"}],
+            ]
+        }
+        return txt, kb
+
+    def render_backups_list_menu(self, data: dict = None):
+        d = data or self.angum.api("backups-list")
+        if not d.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "⬅️ Бэкапы", "callback_data": "bkp:menu"}]]
+            }
+        items = d.get("backups", [])
+        lines = [f"📂 <b>Архивы в <code>{html.escape(str(d.get('dir', '/root/angum-backups')))}</code></b> ({len(items)} шт.)\n"]
+        kb = []
+        if not items:
+            lines.append("<i>Резервных копий пока нет.</i>")
+        else:
+            for idx, it in enumerate(items[:10]):
+                nm = it["name"]
+                sz = fmt_bytes(it.get("size_bytes", 0))
+                lines.append(f"{idx + 1}. <code>{html.escape(nm)}</code> ({sz})")
+                kb.append([
+                    {"text": f"⬇️ #{idx + 1} ({sz})", "callback_data": f"bkp:get:{idx}"},
+                    {"text": f"🗑 #{idx + 1}", "callback_data": f"bkp:del:{idx}"},
+                ])
+            kb.append([{"text": "🗑 Удалить ВСЕ бэкапы", "callback_data": "bkp:delallq"}])
+        kb.append([{"text": "⬅️ Бэкапы", "callback_data": "bkp:menu"}])
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    def render_updates_menu(self, data: dict = None):
+        d = data or self.angum.api("updates-check", timeout=60)
+        if not d.get("ok"):
+            return f"❌ Ошибка проверки обновлений: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]
+            }
+        comps = d.get("components", {})
+
+        def fmt_c(key: str, title: str):
+            c = comps.get(key, {})
+            loc, rem = c.get("local") or "—", c.get("remote") or "—"
+            badge = "🟡" if c.get("outdated") else ("🟢" if loc != "—" else "⚪")
+            return f"{badge} <b>{title}:</b> <code>{html.escape(loc)}</code> → <code>{html.escape(rem)}</code>"
+
+        apt_n = int(d.get("apt_upgradable", 0) or 0)
+        lines = [
+            "⬆️ <b>Проверка и обновление компонентов</b>\n",
+            fmt_c("angum", "Angum"),
+            fmt_c("awg_tools", "AWG 3.1"),
+            fmt_c("naive", "NaiveProxy"),
+            fmt_c("openflux", "OpenFlux"),
+            fmt_c("singbox", "Sing-box"),
+            fmt_c("opera", "Opera Proxy"),
+            fmt_c("psiphon", "Psiphon"),
+            fmt_c("warpscout", "Warpscout"),
+            f"{'🟡' if apt_n > 0 else '🟢'} <b>Ubuntu APT:</b> ядро <code>{html.escape(str(d.get('kernel', '')))}</code> (обновлений: <b>{apt_n}</b>)",
+        ]
+        kb = [
+            [{"text": "🚀 Обновить ВСЁ", "callback_data": "upd:run:all"}],
+            [{"text": "Angum", "callback_data": "upd:run:angum"},
+             {"text": "AWG 3.1", "callback_data": "upd:run:awg"},
+             {"text": "Sing-box", "callback_data": "upd:run:singbox"}],
+            [{"text": "NaiveProxy", "callback_data": "upd:run:naive"},
+             {"text": "OpenFlux", "callback_data": "upd:run:openflux"},
+             {"text": "Ubuntu APT", "callback_data": "upd:run:apt"}],
+            [{"text": "Opera", "callback_data": "upd:run:opera"},
+             {"text": "Psiphon", "callback_data": "upd:run:psiphon"},
+             {"text": "Warpscout", "callback_data": "upd:run:warpscout"}],
+        ]
+        if d.get("previous_angum_release"):
+            kb.append([{"text": f"↩️ Откатить Angum ({d['previous_angum_release']})", "callback_data": "upd:rbq"}])
+        kb.append([{"text": "🔄 Проверить снова", "callback_data": "upd:menu"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}])
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    def render_vps_menu(self, data: dict = None):
+        d = data or self.angum.api("vps-info")
+        if not d.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]
+            }
+        pw_s = "🔴 Включён" if d.get("password_auth") else "🟢 Только ключи"
+        f2b_s = f"🟢 Активен (бан: {d.get('fail2ban_banned_now', 0)} / всего: {d.get('fail2ban_banned_total', 0)})" if d.get("fail2ban_active") else ("🟡 Остановлен" if d.get("fail2ban_installed") else "⚪ Не установлен")
+        ipo_on = bool(d.get("ipopts_active"))
+        ips = d.get("fail2ban_banned_ips", [])
+        lines = [
+            "🛡 <b>Защита VPS, SSH и Fail2Ban</b>\n",
+            f"Ядро Linux: <code>{html.escape(str(d.get('kernel', '')))}</code>",
+            f"SSH: порт <code>{d.get('ssh_port', 22)}/tcp</code> · ключей: <b>{d.get('ssh_keys_count', 0)}</b> · пароли: {pw_s}",
+            f"UFW фаервол: <b>{'🟢 Активен' if d.get('ufw_active') else '🔴 Выкл'}</b>",
+            f"Fail2Ban: {f2b_s}",
+            f"RAM / Swap: <code>{d.get('ram_mb', 0)} МБ</code> / <code>{d.get('swap_mb', 0)} МБ</code>",
+            f"IP-Options Guard: <b>{'🟢 Активна' if ipo_on else '🟡 Выкл'}</b>",
+        ]
+        if ips:
+            lines.append(f"\nЗабаненные IP: <code>{html.escape(', '.join(ips[:15]))}</code>")
+
+        kb = [
+            [{"text": f"🛡 IP-Options: {'Выключить' if ipo_on else 'Включить'}", "callback_data": f"vps:ipo:{'off' if ipo_on else 'on'}"}],
+        ]
+        if d.get("fail2ban_active"):
+            kb.append([
+                {"text": "🔓 Разбанить IP", "callback_data": "vps:unban1"},
+                {"text": "🔓 Разбанить ВСЕ IP", "callback_data": "vps:unbanall"},
+            ])
+        kb.append([{"text": "🔄 Обновить", "callback_data": "vps:menu"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}])
+        return "\n".join(lines), {"inline_keyboard": kb}
+
     # ---------- Owner: Admins ----------
 
     def render_admins_view(self, uid: int):
         self.prune_invites()
-        owner_id = self.cfg.get("owner_id", 0)
-        admins = self.cfg.get("admins", [])
-        meta = self.cfg.get("admin_meta", {})
-        notif_on = self.cfg.get("notifications", True)
+        with self._lock:
+            owner_id = self.cfg.get("owner_id", 0)
+            admins = list(self.cfg.get("admins", []))
+            meta = dict(self.cfg.get("admin_meta", {}))
+            notif_on = self.cfg.get("notifications", True)
 
         lines = [f"👑 <b>Администраторы бота</b> ({len(admins)} шт.)\n"]
         for aid in admins:
@@ -1182,31 +1554,31 @@ class AngumBot:
 
     def handle_invite_token(self, uid: int, sender: dict, token: str) -> bool:
         self.prune_invites()
-        inv = self.cfg.get("invites", {}).get(token)
-        if not inv:
-            return False
+        with self._lock:
+            inv = self.cfg.get("invites", {}).get(token)
+            if not inv:
+                return False
+            inv = dict(inv)
 
         first_name = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x).strip() or f"User {uid}"
         username = sender.get("username") or ""
         role = inv.get("role", "")
 
         if role == "admin":
-            self.cfg["invites"].pop(token, None)
-            if uid not in self.cfg["admins"]:
-                self.cfg["admins"].append(uid)
-            self.cfg["admin_meta"][str(uid)] = {
-                "name": first_name,
-                "username": username,
-                "role": "owner" if uid == self.cfg.get("owner_id") else "admin",
-                "added_at": int(time.time()),
-            }
-            self.save_config()
-            self.tg.send_message(
-                uid,
-                f"✅ <b>Вы добавлены в администраторы Angum!</b>\n\n{self.render_main_text(uid)}",
-                reply_markup=self.main_menu_kb(uid),
-            )
-            owner_id = self.cfg.get("owner_id", 0)
+            with self._lock:
+                self.cfg["invites"].pop(token, None)
+                if uid not in self.cfg["admins"]:
+                    self.cfg["admins"].append(uid)
+                self.cfg["admin_meta"][str(uid)] = {
+                    "name": first_name,
+                    "username": username,
+                    "role": "owner" if uid == self.cfg.get("owner_id") else "admin",
+                    "added_at": int(time.time()),
+                }
+                owner_id = self.cfg.get("owner_id", 0)
+                self.save_config()
+            txt, kb = self.render_main_panel(uid)
+            self.tg.send_message(uid, f"✅ <b>Вы добавлены в администраторы Angum!</b>\n\n{txt}", reply_markup=kb)
             if owner_id and owner_id != uid:
                 uname_s = f" (@{html.escape(username)})" if username else ""
                 self.tg.send_message(
@@ -1218,13 +1590,14 @@ class AngumBot:
 
         if role == "client":
             c_name = inv.get("client_name", "")
-            self.cfg["invites"].pop(token, None)
-            self.save_config()
+            with self._lock:
+                self.cfg["invites"].pop(token, None)
+                owner_id = self.cfg.get("owner_id", 0)
+                self.save_config()
             if c_name:
                 self.angum.api("client-set-meta", c_name, "tg_id", str(uid))
                 txt, kb = self.render_client_card(c_name, for_client_self=True)
                 self.tg.send_message(uid, f"✅ <b>Профиль привязан к вашему Telegram!</b>\n\n{txt}", reply_markup=kb)
-                owner_id = self.cfg.get("owner_id", 0)
                 if owner_id and owner_id != uid:
                     self.tg.send_message(
                         owner_id,
@@ -1254,7 +1627,8 @@ class AngumBot:
         text = (msg.get("text") or "").strip()
 
         if text.startswith("/start"):
-            self.states.pop(uid, None)
+            with self._lock:
+                self.states.pop(uid, None)
             self.clear_ephemeral(uid)
             parts = text.split(maxsplit=1)
             if len(parts) == 2 and parts[1].strip():
@@ -1263,20 +1637,27 @@ class AngumBot:
 
         if self.is_admin(uid):
             if text in ("/start", "/menu", "/status"):
-                self.states.pop(uid, None)
+                with self._lock:
+                    self.states.pop(uid, None)
                 self.clear_ephemeral(uid)
-                self.tg.send_message(uid, self.render_main_text(uid), reply_markup=self.main_menu_kb(uid))
+                txt, kb = self.render_main_panel(uid)
+                self.tg.send_message(uid, txt, reply_markup=kb)
                 return
             if text == "/cancel":
-                self.states.pop(uid, None)
+                with self._lock:
+                    self.states.pop(uid, None)
                 self.clear_ephemeral(uid)
-                self.tg.send_message(uid, "Действие отменено.", reply_markup=self.main_menu_kb(uid))
+                txt, kb = self.render_main_panel(uid)
+                self.tg.send_message(uid, f"Действие отменено.\n\n{txt}", reply_markup=kb)
                 return
-            if uid in self.states:
+            with self._lock:
+                has_state = uid in self.states
+            if has_state:
                 self.handle_admin_state_input(uid, msg, text)
                 return
             self.clear_ephemeral(uid)
-            self.tg.send_message(uid, self.render_main_text(uid), reply_markup=self.main_menu_kb(uid))
+            txt, kb = self.render_main_panel(uid)
+            self.tg.send_message(uid, txt, reply_markup=kb)
             return
 
         my_clients = self.get_clients_for_tg_user(uid)
@@ -1297,15 +1678,18 @@ class AngumBot:
         )
 
     def handle_admin_state_input(self, uid: int, msg: dict, text: str) -> None:
-        st = self.states.pop(uid, {})
+        with self._lock:
+            st = self.states.pop(uid, {})
         step = st.get("step", "")
         data = st.get("data", {})
+        is_own = self.is_owner(uid)
 
         # Admin & Owner client flows
         if step == "new_client_name":
             clean = re.sub(r"[^a-zA-Z0-9_-]", "", text.replace(" ", "_"))[:32]
             if not clean:
-                self.states[uid] = st
+                with self._lock:
+                    self.states[uid] = st
                 self.tg.send_message(uid, "❌ Некорректное имя (латиница, цифры, дефис). Введите ещё раз или /cancel:")
                 return
             kb = {
@@ -1327,7 +1711,7 @@ class AngumBot:
             if not res.get("ok"):
                 self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>")
                 return
-            txt, kb = self.render_client_card(c_name)
+            txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
             self.tg.send_message(uid, f"✅ Квота обновлена!\n\n{txt}", reply_markup=kb)
             return
 
@@ -1337,12 +1721,23 @@ class AngumBot:
             if not res.get("ok"):
                 self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>")
                 return
-            txt, kb = self.render_client_card(c_name)
+            txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
             self.tg.send_message(uid, f"✅ Срок действия обновлён!\n\n{txt}", reply_markup=kb)
             return
 
+        if step == "client_note":
+            c_name = data.get("name", "")
+            val = "" if text.strip() in ("-", "0") else text.strip()[:200]
+            res = self.angum.api("client-set-meta", c_name, "note", val)
+            if not res.get("ok"):
+                self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>")
+                return
+            txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
+            self.tg.send_message(uid, f"✅ Заметка сохранена!\n\n{txt}", reply_markup=kb)
+            return
+
         # All remaining interactive inputs are Owner-only
-        if not self.is_owner(uid):
+        if not is_own:
             self.tg.send_message(uid, "⛔ Только для Владельца (Owner).")
             return
 
@@ -1352,15 +1747,16 @@ class AngumBot:
                 self.tg.send_message(uid, "❌ Telegram ID должен состоять только из цифр.")
                 return
             new_aid = int(raw_id)
-            if new_aid not in self.cfg["admins"]:
-                self.cfg["admins"].append(new_aid)
-                self.cfg["admin_meta"][str(new_aid)] = {
-                    "name": f"Admin {new_aid}",
-                    "username": "",
-                    "role": "admin",
-                    "added_at": int(time.time()),
-                }
-                self.save_config()
+            with self._lock:
+                if new_aid not in self.cfg["admins"]:
+                    self.cfg["admins"].append(new_aid)
+                    self.cfg["admin_meta"][str(new_aid)] = {
+                        "name": f"Admin {new_aid}",
+                        "username": "",
+                        "role": "admin",
+                        "added_at": int(time.time()),
+                    }
+                    self.save_config()
             txt, kb = self.render_admins_view(uid)
             self.tg.send_message(uid, f"✅ Администратор <code>{new_aid}</code> добавлен!\n\n{txt}", reply_markup=kb)
             return
@@ -1383,10 +1779,25 @@ class AngumBot:
             self.tg.send_message(uid, f"✅ Endpoint обновлён!\n\n{txt}", reply_markup=kb)
             return
 
+        if step in ("awg_dns_custom", "sbe_dns_custom"):
+            api_cmd = "awg-dns" if step == "awg_dns_custom" else "sb-dns"
+            res = self.angum.api(api_cmd, text.strip())
+            if not res.get("ok"):
+                back_cb = "awg:menu" if step == "awg_dns_custom" else "sbe:menu"
+                self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": back_cb}]]})
+                return
+            if step == "awg_dns_custom":
+                txt, kb = self.render_awg_menu(res)
+            else:
+                txt, kb = self.render_sb_eng_menu(res)
+            self.tg.send_message(uid, f"✅ DNS-серверы обновлены!\n\n{txt}", reply_markup=kb)
+            return
+
         if step == "awg_obf_manual":
             parts = text.strip().split()
             if len(parts) != 7 or not all(p.isdigit() for p in parts):
-                self.states[uid] = st
+                with self._lock:
+                    self.states[uid] = st
                 self.tg.send_message(uid, "❌ Введите ровно 7 чисел через пробел: <code>Jc Jmin Jmax S1 S2 S3 S4</code> (или /cancel):")
                 return
             res = self.angum.api("awg-obf-set", *parts)
@@ -1426,22 +1837,23 @@ class AngumBot:
 
         if step == "nv_decoy_archive":
             doc = msg.get("document")
-            tmp_file = ""
-            src_path = text.strip()
-            if doc and doc.get("file_id"):
-                fn = os.path.basename(doc.get("file_name") or "decoy.zip")
-                tmp_file = os.path.join(tempfile.gettempdir(), f"angum_tg_decoy_{uuid.uuid4().hex}_{fn}")
-                if not self.tg.download_file(doc["file_id"], tmp_file):
-                    self.tg.send_message(uid, "❌ Не удалось скачать файл из Telegram.")
-                    return
-                src_path = tmp_file
-            if not src_path:
-                self.tg.send_message(uid, "❌ Отправьте файл .zip/.tar.gz или укажите путь на сервере.")
+            if not doc or not doc.get("file_id"):
+                with self._lock:
+                    self.states[uid] = st
+                self.tg.send_message(uid, "❌ В целях безопасности принимается только файл архива (<code>.zip</code> / <code>.tar.gz</code>), отправленный в чат (или /cancel):")
+                return
+            fn = os.path.basename(doc.get("file_name") or "decoy.zip")
+            if not fn.lower().endswith((".zip", ".tar.gz", ".tgz")):
+                self.tg.send_message(uid, "❌ Поддерживаются только архивы <code>.zip</code>, <code>.tar.gz</code> или <code>.tgz</code>.")
+                return
+            tmp_file = os.path.join("/tmp", f"angum_tg_decoy_{uuid.uuid4().hex}_{fn}")
+            if not self.tg.download_file(doc["file_id"], tmp_file):
+                self.tg.send_message(uid, "❌ Не удалось скачать файл из Telegram.")
                 return
             try:
-                res = self.angum.api("naive-decoy-archive", src_path, timeout=120)
+                res = self.angum.api("naive-decoy-archive", tmp_file, "--uploaded-only", timeout=120)
             finally:
-                if tmp_file and os.path.exists(tmp_file):
+                if os.path.exists(tmp_file):
                     try:
                         os.unlink(tmp_file)
                     except OSError:
@@ -1453,14 +1865,37 @@ class AngumBot:
             self.tg.send_message(uid, f"✅ Сайт-заглушка из архива активирован!\n\n{txt}", reply_markup=kb)
             return
 
+        if step == "cof_url":
+            c_name = data.get("name", "")
+            tr = data.get("tr", "yandex")
+            if tr == "oneme":
+                parts = text.strip().split()
+                if len(parts) < 2:
+                    with self._lock:
+                        self.states[uid] = st
+                    self.tg.send_message(uid, "❌ Для MAX / OneMe отправьте через пробел: <code>TOKEN UID</code> (или /cancel):")
+                    return
+                res = self.angum.api("openflux-client-setup", c_name, tr, "", parts[0], parts[1], timeout=60)
+            else:
+                url_v = "" if (tr == "cupsonline" and text.strip() in ("-", "0", "auto")) else text.strip()
+                res = self.angum.api("openflux-client-setup", c_name, tr, url_v, timeout=60)
+            if not res.get("ok"):
+                self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": f"cof:m:{c_name}"}]]})
+                return
+            txt, kb = self.render_client_openflux_menu(c_name)
+            self.tg.send_message(uid, f"✅ OpenFlux для <code>{html.escape(c_name)}</code> настроен!\n\n{txt}", reply_markup=kb)
+            return
+
         if step == "wg_add_name":
             slot = data.get("slot", "1")
             clean = re.sub(r"[^a-zA-Z0-9_-]", "", text.replace(" ", "_"))[:32]
             if not clean:
-                self.states[uid] = st
+                with self._lock:
+                    self.states[uid] = st
                 self.tg.send_message(uid, "❌ Некорректное имя профиля (латиница, цифры, дефис). Введите ещё раз или /cancel:")
                 return
-            self.states[uid] = {"step": "wg_add_conf", "data": {"slot": slot, "name": clean}}
+            with self._lock:
+                self.states[uid] = {"step": "wg_add_conf", "data": {"slot": slot, "name": clean}}
             self.tg.send_message(
                 uid,
                 f"📄 Профиль <code>{html.escape(clean)}</code> для <b>WG{slot}</b>.\n"
@@ -1481,6 +1916,7 @@ class AngumBot:
                 elif text:
                     with open(tmp_cfg, "w", encoding="utf-8") as wf:
                         wf.write(text + "\n")
+                    os.chmod(tmp_cfg, 0o600)
                 else:
                     self.tg.send_message(uid, "❌ Отправьте файл .conf или его текст.")
                     return
@@ -1494,7 +1930,8 @@ class AngumBot:
             if not res.get("ok"):
                 self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", reply_markup={"inline_keyboard": [[{"text": "⬅️ Туннели", "callback_data": "tun:menu"}]]})
                 return
-            self.rt_drafts.pop(uid, None)
+            with self._lock:
+                self.rt_drafts.pop(uid, None)
             txt, kb = self.render_tunnels_menu(res)
             self.tg.send_message(uid, f"✅ Профиль <code>{html.escape(name)}</code> активирован в WG{slot}!\n\n{txt}", reply_markup=kb)
             return
@@ -1508,6 +1945,99 @@ class AngumBot:
             self.tg.send_message(uid, f"✅ Домен добавлен!\n\n{txt}", reply_markup=kb)
             return
 
+        if step == "sbe_timings":
+            parts = text.strip().split()
+            if len(parts) != 2:
+                with self._lock:
+                    self.states[uid] = st
+                self.tg.send_message(uid, "❌ Введите два числа: <code>ИНТЕРВАЛ_СЕК TOLERANCE_МС</code> (например <code>60 100</code>) или /cancel:")
+                return
+            res = self.angum.api("sb-timings", parts[0], parts[1])
+            if not res.get("ok"):
+                self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "sbe:menu"}]]})
+                return
+            txt, kb = self.render_sb_eng_menu(res)
+            self.tg.send_message(uid, f"✅ Тайминги Sing-box обновлены!\n\n{txt}", reply_markup=kb)
+            return
+
+        if step == "bkp_enc_pass":
+            btype = data.get("btype", "full")
+            pwd = text.strip()
+            msg_mid = msg.get("message_id")
+            if msg_mid:
+                try:
+                    self.tg.delete_message(uid, msg_mid)
+                except Exception:
+                    pass
+            if len(pwd) < 6:
+                with self._lock:
+                    self.states[uid] = st
+                self.tg.send_message(uid, "❌ Пароль должен быть не короче 6 символов. Введите снова или /cancel:")
+                return
+            self._run_backup_send(uid, None, btype, enc_pass=pwd)
+            return
+
+        if step == "vps_unban_ip":
+            res = self.angum.api("fail2ban-unban", text.strip())
+            if not res.get("ok"):
+                self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "vps:menu"}]]})
+                return
+            txt, kb = self.render_vps_menu(res)
+            self.tg.send_message(uid, f"✅ IP <code>{html.escape(text.strip())}</code> разбанен!\n\n{txt}", reply_markup=kb)
+            return
+
+    # ---------- Backup Runner Helper ----------
+
+    def _run_backup_send(self, chat_id: int, edit_msg_id, btype: str, enc_pass: str = "") -> None:
+        enc_lbl = " (🔒 AES-256)" if enc_pass else ""
+        if edit_msg_id:
+            self.tg.edit_message(chat_id, edit_msg_id, f"⏳ <i>Создание бэкапа ({html.escape(btype)}){enc_lbl}...</i>")
+        else:
+            r = self.tg.send_message(chat_id, f"⏳ <i>Создание бэкапа ({html.escape(btype)}){enc_lbl}...</i>")
+            edit_msg_id = (r.get("result") or {}).get("message_id") if isinstance(r, dict) else None
+
+        extra_env = {"ANGUM_BACKUP_PASS": enc_pass} if enc_pass else None
+        res = self.angum.api("backup", btype, timeout=180, extra_env=extra_env)
+        if not res.get("ok"):
+            err_txt = f"❌ Ошибка бэкапа: <code>{html.escape(str(res.get('error', '')))}</code>"
+            kb = {"inline_keyboard": [[{"text": "⬅️ Бэкапы", "callback_data": "bkp:menu"}]]}
+            if edit_msg_id:
+                self.tg.edit_message(chat_id, edit_msg_id, err_txt, reply_markup=kb)
+            else:
+                self.tg.send_message(chat_id, err_txt, reply_markup=kb)
+            return
+
+        b_path = res.get("path", "")
+        enc_path = res.get("enc_path", "")
+        is_enc = bool(res.get("encrypted")) and enc_path and os.path.isfile(enc_path)
+        send_path = enc_path if is_enc else b_path
+        send_name = (os.path.basename(b_path) + ".enc") if is_enc else os.path.basename(b_path)
+        b_sz = int(res.get("size_bytes", 0) or 0)
+        dec_hint = f"\nРасшифровка: <code>openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -in {html.escape(send_name)} -out backup.tar.gz</code>" if is_enc else ""
+
+        try:
+            if send_path and os.path.isfile(send_path) and b_sz <= MAX_TG_FILE_BYTES:
+                self.tg.send_document(
+                    chat_id, send_path,
+                    caption=f"💾 Бэкап <b>{html.escape(btype)}</b>{enc_lbl} ({fmt_bytes(b_sz)}){dec_hint}",
+                    filename=send_name,
+                )
+                done_txt = f"✅ Бэкап создан и отправлен{enc_lbl}!\nПуть на VPS: <code>{html.escape(b_path)}</code>"
+            else:
+                done_txt = f"✅ Бэкап создан ({fmt_bytes(b_sz)}), но превышает лимит Telegram (50 МБ).\nПуть на VPS: <code>{html.escape(b_path)}</code>"
+        finally:
+            if enc_path and os.path.exists(enc_path):
+                try:
+                    os.unlink(enc_path)
+                except OSError:
+                    pass
+
+        kb = {"inline_keyboard": [[{"text": "⬅️ Бэкапы", "callback_data": "bkp:menu"}, {"text": "🏠 Меню", "callback_data": "m:home"}]]}
+        if edit_msg_id:
+            self.tg.edit_message(chat_id, edit_msg_id, done_txt, reply_markup=kb)
+        else:
+            self.tg.send_message(chat_id, done_txt, reply_markup=kb)
+
     # ---------- Callback Dispatch ----------
 
     def handle_callback(self, cb: dict) -> None:
@@ -1519,20 +2049,19 @@ class AngumBot:
         msg_id = int(msg.get("message_id", 0) or 0)
         data = str(cb.get("data", ""))
 
-        # Static header buttons (non-interactive labels)
         if data == "noop":
             self.tg.answer_callback(cb_id)
             return
 
-        # Close single ephemeral message (QR / links / conf)
         if data == "ep:del":
             self.tg.answer_callback(cb_id)
             try:
                 self.tg.delete_message(chat_id, msg_id)
             except Exception:
                 pass
-            if chat_id in self.ephemeral_msgs:
-                self.ephemeral_msgs[chat_id] = [m for m in self.ephemeral_msgs[chat_id] if m != msg_id]
+            with self._lock:
+                if chat_id in self.ephemeral_msgs:
+                    self.ephemeral_msgs[chat_id] = [m for m in self.ephemeral_msgs[chat_id] if m != msg_id]
             return
 
         # Client self-service callbacks (me:...)
@@ -1568,55 +2097,105 @@ class AngumBot:
                 self._send_client_qr(chat_id, c_name, "sub")
             return
 
-        # Admin check
         if not self.is_admin(uid):
             self.tg.answer_callback(cb_id, "⛔ Только для администраторов", show_alert=True)
             return
 
-        # Strict Owner-only ACL for restricted prefixes
-        owner_only_prefixes = ("awg:", "nv:", "rt:", "tun:", "st:", "bkp:", "adm:")
-        if data == "m:diag" or data.startswith(owner_only_prefixes):
-            if not self.is_owner(uid):
+        is_own = self.is_owner(uid)
+        owner_only_prefixes = ("awg:", "nv:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:")
+        if data in ("m:diag", "m:diagfix", "cl:delallq", "cl:delall") or data.startswith(owner_only_prefixes):
+            if not is_own:
                 self.tg.answer_callback(cb_id, "⛔ Доступно только Владельцу (Owner)", show_alert=True)
                 return
 
-        # Channel status/ping popup on blue channel buttons
         if data.startswith("rt:info:"):
             ch_key = data.split(":", 2)[2]
             self.tg.answer_callback(cb_id, self.format_channel_popup(uid, ch_key), show_alert=True)
             return
 
         self.tg.answer_callback(cb_id)
-        self.states.pop(uid, None)
-        # Auto-delete any previous QR / links / conf messages on navigation/refresh
+        with self._lock:
+            self.states.pop(uid, None)
         self.clear_ephemeral(chat_id)
 
-        # Home & Diag
+        # Home, Stats, Diag, Autofix
         if data in ("m:home", "m:status"):
-            self.rt_drafts.pop(uid, None)
-            self.tg.edit_message(chat_id, msg_id, self.render_main_text(uid), reply_markup=self.main_menu_kb(uid))
+            with self._lock:
+                self.rt_drafts.pop(uid, None)
+            txt, kb = self.render_main_panel(uid)
+            self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+        elif data == "m:stats":
+            txt, kb = self.render_stats_view()
+            self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
         elif data == "m:diag":
             self.tg.edit_message(chat_id, msg_id, "🩺 <i>Выполняется диагностика сервера...</i>")
             d = self.angum.api("diag", timeout=120)
             if d.get("ok"):
-                iss = d.get("issues", 0)
+                iss = int(d.get("issues", 0) or 0)
                 hdr = f"🩺 <b>Диагностика завершена</b> — проблем: <b>{iss}</b>\n\n"
                 rep = html.escape(strip_ansi(str(d.get("report", ""))))[:3500]
                 text = f"{hdr}<pre>{rep}</pre>"
+                kb_rows = []
+                if iss > 0:
+                    kb_rows.append([{"text": "🔧 Выполнить автоисправление", "callback_data": "m:diagfix"}])
+                kb_rows.append([{"text": "🔄 Повторить", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}])
             else:
                 text = f"❌ Ошибка диагностики: <code>{html.escape(str(d.get('error', '')))}</code>"
-            kb = {"inline_keyboard": [[{"text": "🔄 Повторить", "callback_data": "m:diag"}, {"text": "🏠 Меню", "callback_data": "m:home"}]]}
+                kb_rows = [[{"text": "🔄 Повторить", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]
+            self.tg.edit_message(chat_id, msg_id, text, reply_markup={"inline_keyboard": kb_rows})
+        elif data == "m:diagfix":
+            self.tg.edit_message(chat_id, msg_id, "🔧 <i>Выполняется полное автоисправление и повторная диагностика...</i>")
+            d = self.angum.api("diag-fix", timeout=240)
+            if d.get("ok"):
+                iss = int(d.get("issues", 0) or 0)
+                rep = html.escape(strip_ansi(str(d.get("report", ""))))[:3400]
+                text = f"🔧 <b>Автоисправление завершено!</b> Осталось проблем: <b>{iss}</b>\n\n<pre>{rep}</pre>"
+            else:
+                text = f"❌ Ошибка автоисправления: <code>{html.escape(str(d.get('error', '')))}</code>"
+            kb = {"inline_keyboard": [[{"text": "🔄 Повторить диагностику", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]}
             self.tg.edit_message(chat_id, msg_id, text, reply_markup=kb)
 
-        # Clients pagination
+        # Speedtest (Admin & Owner)
+        elif data.startswith("spd:"):
+            act = data.split(":", 1)[1]
+            if act == "menu":
+                kb = {
+                    "inline_keyboard": [
+                        [{"text": "🌐 Через активные туннели", "callback_data": "spd:tunnel"}],
+                        [{"text": "🖥 Direct (напрямую с VPS)", "callback_data": "spd:direct"}],
+                        [{"text": "⚡ Полный тест (Direct + Туннели)", "callback_data": "spd:full"}],
+                        [{"text": "🏠 Меню", "callback_data": "m:home"}],
+                    ]
+                }
+                self.tg.edit_message(chat_id, msg_id, "🚀 <b>Замер скорости и пинга</b>\nВыберите режим:", reply_markup=kb)
+            elif act in ("direct", "tunnel", "full"):
+                self.tg.edit_message(chat_id, msg_id, f"🚀 <i>Выполняется замер скорости ({html.escape(act)}), подождите 15–45 сек...</i>")
+                res = self.angum.api("speedtest", act, timeout=180)
+                if res.get("ok"):
+                    rep = html.escape(strip_ansi(str(res.get("report", ""))))[:3600]
+                    txt = f"🚀 <b>Результаты замера ({html.escape(act)})</b>\n\n<pre>{rep}</pre>"
+                else:
+                    txt = f"❌ Ошибка спидтеста: <code>{html.escape(str(res.get('error', '')))}</code>"
+                kb = {"inline_keyboard": [[{"text": "🔄 Ещё раз", "callback_data": "spd:menu"}, {"text": "🏠 Меню", "callback_data": "m:home"}]]}
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+
+        # Clients pagination & bulk delete
+        elif data == "cl:delallq":
+            kb = {"inline_keyboard": [[{"text": "🗑 Да, удалить ВСЕХ клиентов", "callback_data": "cl:delall"}], [{"text": "⬅️ Отмена", "callback_data": "cl:0"}]]}
+            self.tg.edit_message(chat_id, msg_id, "⚠️ <b>ВНИМАНИЕ:</b> Удалить <b>ВСЕХ</b> клиентов (AWG 3.1, NaiveProxy и OpenFlux)? Действие необратимо!", reply_markup=kb)
+        elif data == "cl:delall":
+            self.angum.api("clients-delete-all")
+            txt, kb = self.render_clients_page(uid, 0)
+            self.tg.edit_message(chat_id, msg_id, f"✅ Все клиенты удалены.\n\n{txt}", reply_markup=kb)
         elif data.startswith("cl:"):
             page = int(data.split(":", 1)[1] or 0)
-            txt, kb = self.render_clients_page(page)
+            txt, kb = self.render_clients_page(uid, page)
             self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
 
-        # Create client wizard (reachable from inside Clients menu)
+        # Create client wizard
         elif data == "new:start":
-            self.states[uid] = {"step": "new_client_name", "data": {}}
+            with self._lock:
+                self.states[uid] = {"step": "new_client_name", "data": {}}
             self.tg.edit_message(
                 chat_id, msg_id,
                 "➕ <b>Создание нового клиента</b>\n\nОтправьте имя клиента (латиница, цифры, дефис, до 32 символов) или /cancel:",
@@ -1654,7 +2233,7 @@ class AngumBot:
                     reply_markup={"inline_keyboard": [[{"text": "⬅️ К списку", "callback_data": "cl:0"}]]},
                 )
                 return
-            txt, kb = self.render_client_card(c_name)
+            txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
             self.tg.edit_message(chat_id, msg_id, f"✅ <b>Клиент создан!</b>\n\n{txt}", reply_markup=kb)
 
         # Single client actions
@@ -1663,7 +2242,7 @@ class AngumBot:
             act = parts[1] if len(parts) > 1 else ""
             c_name = parts[2] if len(parts) > 2 else ""
             if act == "v":
-                txt, kb = self.render_client_card(c_name)
+                txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "links":
                 r = self.tg.send_message(chat_id, self.render_client_links_text(c_name), reply_markup=self.ephemeral_kb())
@@ -1687,11 +2266,11 @@ class AngumBot:
                 self._send_client_qr(chat_id, c_name, qtype)
             elif act == "pause":
                 self.angum.api("client-pause", c_name)
-                txt, kb = self.render_client_card(c_name)
+                txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "unpause":
                 self.angum.api("client-unpause", c_name)
-                txt, kb = self.render_client_card(c_name)
+                txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "qm":
                 kb = {
@@ -1708,10 +2287,11 @@ class AngumBot:
             elif act == "qs":
                 val = parts[3] if len(parts) > 3 else "0"
                 self.angum.api("client-quota", c_name, val)
-                txt, kb = self.render_client_card(c_name)
+                txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "qc":
-                self.states[uid] = {"step": "client_quota_custom", "data": {"name": c_name}}
+                with self._lock:
+                    self.states[uid] = {"step": "client_quota_custom", "data": {"name": c_name}}
                 self.tg.edit_message(chat_id, msg_id, f"✏️ Введите лимит в GiB для <code>{html.escape(c_name)}</code> (например <code>150</code> или <code>0</code>):")
             elif act == "em":
                 kb = {
@@ -1728,25 +2308,31 @@ class AngumBot:
             elif act == "es":
                 val = parts[3] if len(parts) > 3 else "0"
                 self.angum.api("client-expire", c_name, val)
-                txt, kb = self.render_client_card(c_name)
+                txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "ec":
-                self.states[uid] = {"step": "client_expire_custom", "data": {"name": c_name}}
+                with self._lock:
+                    self.states[uid] = {"step": "client_expire_custom", "data": {"name": c_name}}
                 self.tg.edit_message(chat_id, msg_id, f"✏️ Введите дату для <code>{html.escape(c_name)}</code> (<code>ГГГГ-ММ-ДД</code>, <code>+60d</code> или <code>0</code>):")
+            elif act == "note":
+                with self._lock:
+                    self.states[uid] = {"step": "client_note", "data": {"name": c_name}}
+                self.tg.edit_message(chat_id, msg_id, f"📝 Введите заметку для <code>{html.escape(c_name)}</code> (или <code>-</code> для очистки, /cancel — отмена):")
             elif act == "rot":
                 self.angum.api("client-rotate-sub", c_name)
-                txt, kb = self.render_client_card(c_name)
+                txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, f"🔑 <b>Токен подписки обновлён!</b>\n\n{txt}", reply_markup=kb)
             elif act == "bind":
                 tok = f"cli_{secrets.token_hex(6)}"
-                self.cfg["invites"][tok] = {
-                    "role": "client",
-                    "client_name": c_name,
-                    "created_by": uid,
-                    "expires_at": int(time.time()) + 86400,
-                }
-                self.save_config()
-                b_user = self.cfg.get("bot_username", "")
+                with self._lock:
+                    self.cfg["invites"][tok] = {
+                        "role": "client",
+                        "client_name": c_name,
+                        "created_by": uid,
+                        "expires_at": int(time.time()) + 86400,
+                    }
+                    b_user = self.cfg.get("bot_username", "")
+                    self.save_config()
                 link = f"https://t.me/{b_user}?start={tok}" if b_user else f"/start {tok}"
                 r = self.tg.send_message(
                     chat_id,
@@ -1765,8 +2351,60 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, f"⚠️ Удалить клиента <code>{html.escape(c_name)}</code> из всех протоколов?", reply_markup=kb)
             elif act == "del":
                 self.angum.api("client-delete", c_name)
-                txt, kb = self.render_clients_page(0)
+                txt, kb = self.render_clients_page(uid, 0)
                 self.tg.edit_message(chat_id, msg_id, f"✅ Клиент <code>{html.escape(c_name)}</code> удалён.\n\n{txt}", reply_markup=kb)
+
+        # ---------- Owner: Client OpenFlux Management ----------
+        elif data.startswith("cof:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else ""
+            c_name = parts[2] if len(parts) > 2 else ""
+            if act == "m":
+                txt, kb = self.render_client_openflux_menu(c_name)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "tr":
+                kb = []
+                row = []
+                for tid, lbl in OPENFLUX_TRANSPORTS:
+                    row.append({"text": lbl, "callback_data": f"cof:set:{c_name}:{tid}"})
+                    if len(row) == 2:
+                        kb.append(row); row = []
+                if row:
+                    kb.append(row)
+                kb.append([{"text": "⬅️ Назад", "callback_data": f"cof:m:{c_name}"}])
+                self.tg.edit_message(chat_id, msg_id, f"🔀 Выберите транспорт OpenFlux для <code>{html.escape(c_name)}</code>:", reply_markup={"inline_keyboard": kb})
+            elif act == "set":
+                tr = parts[3] if len(parts) > 3 else "yandex"
+                if tr == "cupsonline":
+                    self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Настройка OpenFlux (cupsonline) для <code>{html.escape(c_name)}</code>...</i>")
+                    res = self.angum.api("openflux-client-setup", c_name, "cupsonline", "", timeout=60)
+                    txt, kb = self.render_client_openflux_menu(c_name)
+                    prefix = "✅ Канал настроен!\n\n" if res.get("ok") else f"❌ {html.escape(str(res.get('error', '')))}\n\n"
+                    self.tg.edit_message(chat_id, msg_id, prefix + txt, reply_markup=kb)
+                elif tr == "oneme":
+                    with self._lock:
+                        self.states[uid] = {"step": "cof_url", "data": {"name": c_name, "tr": tr}}
+                    self.tg.edit_message(chat_id, msg_id, f"✏️ Введите через пробел <code>TOKEN UID</code> для MAX / OneMe клиента <code>{html.escape(c_name)}</code> (или /cancel):")
+                else:
+                    with self._lock:
+                        self.states[uid] = {"step": "cof_url", "data": {"name": c_name, "tr": tr}}
+                    self.tg.edit_message(chat_id, msg_id, f"✏️ Введите URL документа/комнаты ({html.escape(tr)}) для <code>{html.escape(c_name)}</code> (или /cancel):")
+            elif act == "rot":
+                self.angum.api("openflux-client-rotate", c_name, timeout=60)
+                txt, kb = self.render_client_openflux_menu(c_name)
+                self.tg.edit_message(chat_id, msg_id, f"🔑 Ключ шифрования OpenFlux обновлён!\n\n{txt}", reply_markup=kb)
+            elif act == "rst":
+                res = self.angum.api("openflux-client-restart", c_name, timeout=60)
+                txt, kb = self.render_client_openflux_menu(c_name)
+                prefix = "✅ Канал перезапущен!\n\n" if res.get("ok") else f"❌ {html.escape(str(res.get('error', '')))}\n\n"
+                self.tg.edit_message(chat_id, msg_id, prefix + txt, reply_markup=kb)
+            elif act == "rmq":
+                kb = {"inline_keyboard": [[{"text": "🗑 Да, отключить OpenFlux", "callback_data": f"cof:rm:{c_name}"}], [{"text": "⬅️ Отмена", "callback_data": f"cof:m:{c_name}"}]]}
+                self.tg.edit_message(chat_id, msg_id, f"⚠️ Отключить OpenFlux у клиента <code>{html.escape(c_name)}</code>?", reply_markup=kb)
+            elif act == "rm":
+                self.angum.api("openflux-client-remove", c_name)
+                txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
+                self.tg.edit_message(chat_id, msg_id, f"✅ OpenFlux отключён у клиента.\n\n{txt}", reply_markup=kb)
 
         # ---------- Owner: AmneziaWG 3.1 ----------
         elif data.startswith("awg:"):
@@ -1787,7 +2425,8 @@ class AngumBot:
                 txt, kb = self.render_awg_sync_prompt("✅ <b>Новые случайные параметры применены!</b>")
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "obfm":
-                self.states[uid] = {"step": "awg_obf_manual", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "awg_obf_manual", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     "✏️ <b>Ручная настройка параметров AWG 3.1</b>\n\n"
@@ -1814,7 +2453,8 @@ class AngumBot:
                 txt, kb = self.render_awg_menu()
                 self.tg.edit_message(chat_id, msg_id, f"✅ Синхронизация клиентов выполнена (<code>{html.escape(s_act)}</code>).\n\n{txt}", reply_markup=kb)
             elif act == "port":
-                self.states[uid] = {"step": "awg_port", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "awg_port", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     "🔌 Введите новый UDP-порт (<code>1024–65535</code>) или <code>R</code> для случайного свободного порта (или /cancel):",
@@ -1825,12 +2465,28 @@ class AngumBot:
                 txt, kb = self.render_awg_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, f"✅ Случайный UDP-порт применён!\n\n{txt}", reply_markup=kb)
             elif act == "ep":
-                self.states[uid] = {"step": "awg_endpoint", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "awg_endpoint", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     "🌍 Введите новый внешний IP-адрес или домен (Endpoint) для клиентских конфигов (или /cancel):",
                     reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "awg:menu"}]]},
                 )
+            elif act == "dns":
+                kb = [[{"text": lbl, "callback_data": f"awg:dnss:{idx}"}] for idx, (_, lbl) in enumerate(DNS_PRESETS)]
+                kb.append([{"text": "✏️ Ввести свои IPv4 DNS", "callback_data": "awg:dnsc"}])
+                kb.append([{"text": "⬅️ Назад", "callback_data": "awg:menu"}])
+                self.tg.edit_message(chat_id, msg_id, "🧭 <b>Выберите DNS-серверы для клиентов:</b>", reply_markup={"inline_keyboard": kb})
+            elif act == "dnss":
+                idx = int(parts[2] or 0)
+                if 0 <= idx < len(DNS_PRESETS):
+                    res = self.angum.api("awg-dns", DNS_PRESETS[idx][0])
+                    txt, kb = self.render_awg_menu(res if res.get("ok") else None)
+                    self.tg.edit_message(chat_id, msg_id, f"✅ DNS обновлены!\n\n{txt}", reply_markup=kb)
+            elif act == "dnsc":
+                with self._lock:
+                    self.states[uid] = {"step": "awg_dns_custom", "data": {}}
+                self.tg.edit_message(chat_id, msg_id, "✏️ Введите IPv4 DNS через запятую (например <code>1.1.1.1, 1.0.0.1</code>) или /cancel:")
             elif act == "tog":
                 t_act = parts[2] if len(parts) > 2 else "restart"
                 res = self.angum.api("awg-toggle", t_act)
@@ -1852,7 +2508,8 @@ class AngumBot:
                 if not res.get("ok"):
                     self.tg.edit_message(chat_id, msg_id, f"❌ {html.escape(str(res.get('error', '')))}", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "awg:menu"}]]})
                     return
-                self.tg.edit_message(chat_id, msg_id, f"✅ AmneziaWG 3.1 удалён.\n\n{self.render_main_text(uid)}", reply_markup=self.main_menu_kb(uid))
+                txt, kb = self.render_main_panel(uid)
+                self.tg.edit_message(chat_id, msg_id, f"✅ AmneziaWG 3.1 удалён.\n\n{txt}", reply_markup=kb)
 
         # ---------- Owner: NaiveProxy & Decoy ----------
         elif data.startswith("nv:"):
@@ -1862,7 +2519,8 @@ class AngumBot:
                 txt, kb = self.render_naive_menu()
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "dom":
-                self.states[uid] = {"step": "nv_domain", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "nv_domain", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     "🌐 Введите новый домен для NaiveProxy (например <code>cloud.example.org</code>, A-запись должна указывать на VPS) или /cancel:",
@@ -1877,21 +2535,24 @@ class AngumBot:
                 txt, kb = self.render_naive_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, f"✅ Встроенная заглушка активирована!\n\n{txt}", reply_markup=kb)
             elif act == "darc":
-                self.states[uid] = {"step": "nv_decoy_archive", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "nv_decoy_archive", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
-                    "📦 Отправьте архив сайта (<code>.zip</code> или <code>.tar.gz</code>) файлом прямо сюда в чат или напишите путь к папке/архиву на VPS (или /cancel):",
+                    "📦 Отправьте архив статического сайта (<code>.zip</code> или <code>.tar.gz</code>) файлом прямо сюда в чат (или /cancel):",
                     reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "nv:dec"}]]},
                 )
             elif act == "dgit":
-                self.states[uid] = {"step": "nv_decoy_git", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "nv_decoy_git", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     "🐙 Введите HTTPS-ссылку на Git-репозиторий статического сайта (например <code>https://github.com/user/site.git</code>) или /cancel:",
                     reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "nv:dec"}]]},
                 )
             elif act == "dprx":
-                self.states[uid] = {"step": "nv_decoy_proxy", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "nv_decoy_proxy", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     "🔁 Введите URL внешнего сайта для Reverse Proxy (например <code>https://example.org</code>) или /cancel:",
@@ -1917,7 +2578,73 @@ class AngumBot:
                 if not res.get("ok"):
                     self.tg.edit_message(chat_id, msg_id, f"❌ {html.escape(str(res.get('error', '')))}", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "nv:menu"}]]})
                     return
-                self.tg.edit_message(chat_id, msg_id, f"✅ NaiveProxy удалён.\n\n{self.render_main_text(uid)}", reply_markup=self.main_menu_kb(uid))
+                txt, kb = self.render_main_panel(uid)
+                self.tg.edit_message(chat_id, msg_id, f"✅ NaiveProxy удалён.\n\n{txt}", reply_markup=kb)
+
+        # ---------- Owner: OpenFlux Server ----------
+        elif data.startswith("of:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else ""
+            if act == "menu":
+                txt, kb = self.render_openflux_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "tog":
+                t_act = parts[2] if len(parts) > 2 else "on"
+                self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Переключение OpenFlux ({html.escape(t_act)})...</i>")
+                res = self.angum.api("openflux-toggle", t_act, timeout=90)
+                txt, kb = self.render_openflux_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "trm":
+                kb = []
+                row = []
+                for tid, lbl in OPENFLUX_TRANSPORTS:
+                    row.append({"text": lbl, "callback_data": f"of:trs:{tid}"})
+                    if len(row) == 2:
+                        kb.append(row); row = []
+                if row:
+                    kb.append(row)
+                kb.append([{"text": "⬅️ Назад", "callback_data": "of:menu"}])
+                self.tg.edit_message(chat_id, msg_id, "🔀 <b>Выберите транспорт OpenFlux по умолчанию:</b>", reply_markup={"inline_keyboard": kb})
+            elif act == "trs":
+                tid = parts[2] if len(parts) > 2 else "yandex"
+                res = self.angum.api("openflux-transport", tid)
+                txt, kb = self.render_openflux_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ Транспорт изменён на <code>{html.escape(tid)}</code>.\n\n{txt}", reply_markup=kb)
+            elif act == "rst":
+                self.tg.edit_message(chat_id, msg_id, "⏳ <i>Перезапуск всех активных каналов OpenFlux...</i>")
+                res = self.angum.api("openflux-restart", timeout=90)
+                txt, kb = self.render_openflux_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ Каналы OpenFlux перезапущены!\n\n{txt}", reply_markup=kb)
+            elif act == "logm":
+                d = self.angum.api("openflux-info")
+                cls = d.get("clients", []) if d.get("ok") else []
+                if not cls:
+                    self.tg.edit_message(chat_id, msg_id, "📜 Клиенты OpenFlux ещё не созданы.", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "of:menu"}]]})
+                    return
+                kb = [[{"text": f"📜 {c['name']} ({c.get('transport', '')})", "callback_data": f"of:log:{c['name']}"}] for c in cls[:15]]
+                kb.append([{"text": "⬅️ Назад", "callback_data": "of:menu"}])
+                self.tg.edit_message(chat_id, msg_id, "📜 Выберите клиента для просмотра логов OpenFlux:", reply_markup={"inline_keyboard": kb})
+            elif act == "log":
+                cn = parts[2] if len(parts) > 2 else ""
+                res = self.angum.api("openflux-logs", cn)
+                logs = html.escape(str(res.get("logs", "") or "(пусто)"))[-3500:] if res.get("ok") else html.escape(str(res.get("error", "")))
+                kb = {"inline_keyboard": [[{"text": "🔄 Обновить", "callback_data": f"of:log:{cn}"}, {"text": "⬅️ OpenFlux", "callback_data": "of:menu"}]]}
+                self.tg.edit_message(chat_id, msg_id, f"📜 <b>Логи OpenFlux — <code>{html.escape(cn)}</code></b>\n\n<pre>{logs}</pre>", reply_markup=kb)
+            elif act == "upd":
+                self.tg.edit_message(chat_id, msg_id, "⏳ <i>Обновление бинарника OpenFlux (может занять 1–2 мин)...</i>")
+                res = self.angum.api("openflux-update", timeout=240)
+                txt, kb = self.render_openflux_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ OpenFlux обновлён!\n\n{txt}", reply_markup=kb)
+            elif act == "unq":
+                kb = {"inline_keyboard": [[{"text": "🗑 Да, удалить OpenFlux", "callback_data": "of:un"}], [{"text": "⬅️ Отмена", "callback_data": "of:menu"}]]}
+                self.tg.edit_message(chat_id, msg_id, "⚠️ Удалить протокол <b>OpenFlux</b> и все его клиентские каналы?", reply_markup=kb)
+            elif act == "un":
+                res = self.angum.api("openflux-uninstall")
+                if not res.get("ok"):
+                    self.tg.edit_message(chat_id, msg_id, f"❌ {html.escape(str(res.get('error', '')))}", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "of:menu"}]]})
+                    return
+                txt, kb = self.render_main_panel(uid)
+                self.tg.edit_message(chat_id, msg_id, f"✅ OpenFlux удалён.\n\n{txt}", reply_markup=kb)
 
         # ---------- Owner: Routing Constructor Sing-box ----------
         elif data.startswith("rt:"):
@@ -1929,27 +2656,29 @@ class AngumBot:
             elif act == "reset":
                 st = self._load_rt_draft(uid)
                 if st.get("ok"):
-                    st["main"] = set(st["saved_main"])
-                    st["sites"] = set(st["saved_sites"])
+                    with self._lock:
+                        st["main"] = set(st["saved_main"])
+                        st["sites"] = set(st["saved_sites"])
                 txt, kb = self.render_routing_constructor(uid)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act in ("tm", "ts"):
                 key = parts[2] if len(parts) > 2 else ""
                 st = self._load_rt_draft(uid)
                 if st.get("ok") and key:
-                    pool = st["main"] if act == "tm" else st["sites"]
-                    if key == "direct":
-                        if "direct" in pool:
+                    with self._lock:
+                        pool = st["main"] if act == "tm" else st["sites"]
+                        if key == "direct":
+                            if "direct" in pool:
+                                pool.discard("direct")
+                            else:
+                                pool.clear()
+                                pool.add("direct")
+                        else:
                             pool.discard("direct")
-                        else:
-                            pool.clear()
-                            pool.add("direct")
-                    else:
-                        pool.discard("direct")
-                        if key in pool:
-                            pool.discard(key)
-                        else:
-                            pool.add(key)
+                            if key in pool:
+                                pool.discard(key)
+                            else:
+                                pool.add(key)
                 txt, kb = self.render_routing_constructor(uid)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "apply":
@@ -1971,7 +2700,74 @@ class AngumBot:
             elif act == "applyc":
                 self._apply_routing_draft(uid, chat_id, msg_id)
 
-        # ---------- Owner: Tunnels Management (Countries / WG Profiles) ----------
+        # ---------- Owner: Sing-box Engineering Settings ----------
+        elif data.startswith("sbe:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else ""
+            arg = parts[2] if len(parts) > 2 else ""
+            if act == "menu":
+                txt, kb = self.render_sb_eng_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "tim":
+                with self._lock:
+                    self.states[uid] = {"step": "sbe_timings", "data": {}}
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    "⏱ Введите интервал проверки (15–3600 сек) и порог tolerance (10–1000 мс) через пробел:\nПример: <code>60 100</code> (или /cancel)",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "sbe:menu"}]]},
+                )
+            elif act == "geou":
+                self.tg.edit_message(chat_id, msg_id, "⏳ <i>Обновление баз GeoIP / Geosite / GeoBlock...</i>")
+                res = self.angum.api("sb-geo-update", timeout=120)
+                txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ Geo-базы обновлены!\n\n{txt}", reply_markup=kb)
+            elif act == "geoa":
+                res = self.angum.api("sb-geo-autoupdate", arg)
+                txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "dns":
+                kb = [[{"text": lbl, "callback_data": f"sbe:dnss:{idx}"}] for idx, (_, lbl) in enumerate(DNS_PRESETS)]
+                kb.append([{"text": "✏️ Ввести свои IPv4 DNS", "callback_data": "sbe:dnsc"}])
+                kb.append([{"text": "⬅️ Назад", "callback_data": "sbe:menu"}])
+                self.tg.edit_message(chat_id, msg_id, "🧭 <b>Выберите DNS-серверы для клиентов:</b>", reply_markup={"inline_keyboard": kb})
+            elif act == "dnss":
+                idx = int(arg or 0)
+                if 0 <= idx < len(DNS_PRESETS):
+                    res = self.angum.api("sb-dns", DNS_PRESETS[idx][0])
+                    txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
+                    self.tg.edit_message(chat_id, msg_id, f"✅ DNS обновлены!\n\n{txt}", reply_markup=kb)
+            elif act == "dnsc":
+                with self._lock:
+                    self.states[uid] = {"step": "sbe_dns_custom", "data": {}}
+                self.tg.edit_message(chat_id, msg_id, "✏️ Введите IPv4 DNS через запятую (например <code>1.1.1.1, 1.0.0.1</code>) или /cancel:")
+            elif act == "wd":
+                res = self.angum.api("sb-watchdog", arg)
+                txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "bt":
+                res = self.angum.api("sb-torrent", arg)
+                txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "stkm":
+                kb = {
+                    "inline_keyboard": [
+                        [{"text": "system (рекомендуется)", "callback_data": "sbe:stk:system"}],
+                        [{"text": "mixed", "callback_data": "sbe:stk:mixed"},
+                         {"text": "gvisor", "callback_data": "sbe:stk:gvisor"}],
+                        [{"text": "⬅️ Назад", "callback_data": "sbe:menu"}],
+                    ]
+                }
+                self.tg.edit_message(chat_id, msg_id, "🔧 <b>Выберите стек TUN-интерфейса sb0:</b>", reply_markup=kb)
+            elif act == "stk":
+                res = self.angum.api("sb-stack", arg)
+                txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ Стек TUN изменён на <code>{html.escape(arg)}</code>.\n\n{txt}", reply_markup=kb)
+            elif act == "rst":
+                self.angum.api("restart", "singbox")
+                txt, kb = self.render_sb_eng_menu()
+                self.tg.edit_message(chat_id, msg_id, f"✅ Sing-box перезапущен!\n\n{txt}", reply_markup=kb)
+
+        # ---------- Owner: Tunnels Management ----------
         elif data.startswith("tun:"):
             parts = data.split(":")
             act = parts[1] if len(parts) > 1 else ""
@@ -1996,12 +2792,14 @@ class AngumBot:
                 reg = parts[2] if len(parts) > 2 else "EU"
                 self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Запуск Opera Proxy ({html.escape(reg)})...</i>")
                 res = self.angum.api("tunnel-opera", "on", reg, timeout=120)
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_tunnels_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "opoff":
                 res = self.angum.api("tunnel-opera", "off")
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_tunnels_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "psi":
@@ -2026,12 +2824,14 @@ class AngumBot:
                 cc = parts[2] if len(parts) > 2 else "CZ"
                 self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Подключение Psiphon VPN ({html.escape(cc)})...</i>")
                 res = self.angum.api("tunnel-psiphon", "on", cc, timeout=120)
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_tunnels_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "psioff":
                 res = self.angum.api("tunnel-psiphon", "off")
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_tunnels_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "warp":
@@ -2040,6 +2840,7 @@ class AngumBot:
                 kb = [
                     [{"text": "▶️ Включить / Обновить WARP", "callback_data": "tun:warpa:on"}],
                     [{"text": "🔎 Подобрать лучший Endpoint (warpscout)", "callback_data": "tun:warpa:reprobe"}],
+                    [{"text": "♻️ Перегенерировать аккаунт WARP", "callback_data": "tun:warpa:recreate"}],
                 ]
                 if is_on:
                     kb.append([{"text": "🛑 Отключить WARP", "callback_data": "tun:warpa:off"}])
@@ -2049,7 +2850,8 @@ class AngumBot:
                 w_act = parts[2] if len(parts) > 2 else "on"
                 self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Выполнение WARP ({html.escape(w_act)})...</i>")
                 res = self.angum.api("tunnel-warp", w_act, timeout=180)
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_tunnels_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "wg":
@@ -2066,6 +2868,8 @@ class AngumBot:
                         {"text": f"{mark}{nm}", "callback_data": f"tun:wga:{slot}:{nm}"},
                         {"text": "🗑", "callback_data": f"tun:wgd:{slot}:{nm}"},
                     ])
+                if saved:
+                    kb.append([{"text": "📡 Проверить пинг всех профилей WG", "callback_data": f"tun:wgp:{slot}"}])
                 kb.append([{"text": "➕ Добавить новый конфиг (.conf)", "callback_data": f"tun:wgadd:{slot}"}])
                 if is_on:
                     kb.append([{"text": f"🛑 Отключить слот WG{slot}", "callback_data": f"tun:wgoff:{slot}"}])
@@ -2077,11 +2881,23 @@ class AngumBot:
                     f"Сохранённых профилей: <b>{len(saved)}</b>",
                     reply_markup={"inline_keyboard": kb},
                 )
+            elif act == "wgp":
+                slot = parts[2] if len(parts) > 2 else "1"
+                self.tg.edit_message(chat_id, msg_id, "📡 <i>Поочередная проверка пинга всех сохранённых профилей WG...</i>")
+                res = self.angum.api("tunnel-wg-probe", timeout=180)
+                lines = ["📡 <b>Результаты проверки профилей WG:</b>\n"]
+                for item in res.get("probes", []):
+                    ic = "🟢" if item.get("status") == "OK" else "🔴"
+                    lines.append(f"{ic} <code>{html.escape(item.get('name', ''))}</code> — {html.escape(item.get('detail', ''))}")
+                if len(lines) == 1:
+                    lines.append("<i>Нет сохранённых профилей.</i>")
+                self.tg.edit_message(chat_id, msg_id, "\n".join(lines), reply_markup={"inline_keyboard": [[{"text": f"⬅️ К WG{slot}", "callback_data": f"tun:wg:{slot}"}]]})
             elif act == "wga":
                 slot, nm = parts[2], parts[3]
                 self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Активация профиля <code>{html.escape(nm)}</code> в WG{slot}...</i>")
                 res = self.angum.api("tunnel-wg", slot, "activate", nm, timeout=90)
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 if not res.get("ok"):
                     self.tg.edit_message(chat_id, msg_id, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", reply_markup={"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": f"tun:wg:{slot}"}]]})
                     return
@@ -2090,18 +2906,21 @@ class AngumBot:
             elif act == "wgd":
                 slot, nm = parts[2], parts[3]
                 res = self.angum.api("tunnel-wg", slot, "delete", nm)
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_tunnels_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, f"✅ Профиль <code>{html.escape(nm)}</code> удалён.\n\n{txt}", reply_markup=kb)
             elif act == "wgoff":
                 slot = parts[2]
                 res = self.angum.api("tunnel-wg", slot, "off")
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_tunnels_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "wgadd":
                 slot = parts[2]
-                self.states[uid] = {"step": "wg_add_name", "data": {"slot": slot}}
+                with self._lock:
+                    self.states[uid] = {"step": "wg_add_name", "data": {"slot": slot}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     f"➕ <b>Новый профиль WireGuard для WG{slot}</b>\n\nВведите имя профиля (латиница, цифры, дефис, например <code>proton_nl</code>) или /cancel:",
@@ -2112,7 +2931,8 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, "⚠️ Отключить все внешние туннели (Opera, Psiphon, WARP, WG1, WG2) и перевести сервер на Открытый IP?", reply_markup=kb)
             elif act == "alloff":
                 res = self.angum.api("tunnel-all-off")
-                self.rt_drafts.pop(uid, None)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_routing_constructor(uid, fresh_data=res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
 
@@ -2133,62 +2953,175 @@ class AngumBot:
                     else:
                         en.append(arg)
                     res = self.angum.api("sites-presets-set", ",".join(en))
-                    self.rt_drafts.pop(uid, None)
+                    with self._lock:
+                        self.rt_drafts.pop(uid, None)
                     txt, kb = self.render_sites_menu(res if res.get("ok") else None)
                     self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "doms":
                 txt, kb = self.render_sites_domains_menu()
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "dadd":
-                self.states[uid] = {"step": "sites_domain_add", "data": {}}
+                with self._lock:
+                    self.states[uid] = {"step": "sites_domain_add", "data": {}}
                 self.tg.edit_message(
                     chat_id, msg_id,
                     "➕ Введите домен для пула «Сайты» (например <code>rezka.ag</code>) или /cancel:",
                     reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "st:doms"}]]},
                 )
-            elif act == "ddel":
-                res = self.angum.api("sites-domain-del", arg)
-                self.rt_drafts.pop(uid, None)
+            elif act == "ddeli":
+                res = self.angum.api("sites-domain-del-idx", arg)
+                with self._lock:
+                    self.rt_drafts.pop(uid, None)
                 txt, kb = self.render_sites_domains_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
 
-        # ---------- Owner: Backups ----------
+        # ---------- Owner: Maintenance, Updates, Logs, VPS ----------
+        elif data.startswith("mnt:"):
+            act = data.split(":", 1)[1]
+            if act == "menu":
+                txt, kb = self.render_maintenance_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "rebq":
+                kb = {"inline_keyboard": [[{"text": "⚠️ Да, перезагрузить VPS", "callback_data": "mnt:reb"}], [{"text": "⬅️ Отмена", "callback_data": "mnt:menu"}]]}
+                self.tg.edit_message(chat_id, msg_id, "⚠️ <b>Перезагрузить сервер VPS сейчас?</b>\nВсе VPN-подключения и бот будут недоступны 30–60 секунд.", reply_markup=kb)
+            elif act == "reb":
+                self.angum.api("reboot")
+                self.tg.edit_message(chat_id, msg_id, "🔄 <b>Команда перезагрузки VPS отправлена!</b>\nСервер вернётся онлайн через 30–60 секунд.", reply_markup={"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]})
+
+        elif data.startswith("upd:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else ""
+            if act == "menu":
+                self.tg.edit_message(chat_id, msg_id, "⏳ <i>Проверка версий в GitHub и APT...</i>")
+                txt, kb = self.render_updates_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "run":
+                tgt = parts[2] if len(parts) > 2 else "all"
+                self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Обновление: <code>{html.escape(tgt)}</code> (может занять 1–4 мин)...</i>")
+                res = self.angum.api("updates-run", tgt, timeout=420)
+                if res.get("ok"):
+                    m_txt = f"✅ {html.escape(str(res.get('message', 'Обновлено')))}"
+                else:
+                    m_txt = f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>"
+                self.tg.edit_message(chat_id, msg_id, m_txt, reply_markup={"inline_keyboard": [[{"text": "⬅️ К обновлениям", "callback_data": "upd:menu"}, {"text": "🏠 Меню", "callback_data": "m:home"}]]})
+            elif act == "rbq":
+                kb = {"inline_keyboard": [[{"text": "↩️ Да, откатить Angum", "callback_data": "upd:rb"}], [{"text": "⬅️ Отмена", "callback_data": "upd:menu"}]]}
+                self.tg.edit_message(chat_id, msg_id, "⚠️ Выполнить откат Angum на предыдущую установленную версию?", reply_markup=kb)
+            elif act == "rb":
+                res = self.angum.api("angum-rollback")
+                m_txt = "✅ Откат Angum выполнен! Служба бота перезапускается." if res.get("ok") else f"❌ {html.escape(str(res.get('error', '')))}"
+                self.tg.edit_message(chat_id, msg_id, m_txt, reply_markup={"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]})
+
+        elif data.startswith("log:"):
+            act = data.split(":", 1)[1]
+            if act == "menu":
+                kb = {
+                    "inline_keyboard": [
+                        [{"text": "Установка (install.log)", "callback_data": "log:install"},
+                         {"text": "AmneziaWG", "callback_data": "log:awg"}],
+                        [{"text": "NaiveProxy", "callback_data": "log:naive"},
+                         {"text": "Sing-box", "callback_data": "log:singbox"}],
+                        [{"text": "Watchdog", "callback_data": "log:watchdog"},
+                         {"text": "Telegram-бот", "callback_data": "log:bot"}],
+                        [{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}],
+                    ]
+                }
+                self.tg.edit_message(chat_id, msg_id, "📜 <b>Просмотр логов служб</b>\nВыберите источник:", reply_markup=kb)
+            else:
+                res = self.angum.api("logs", act)
+                logs = html.escape(str(res.get("logs", "") or "(пусто)"))[-3500:] if res.get("ok") else html.escape(str(res.get("error", "")))
+                kb = {"inline_keyboard": [[{"text": "🔄 Обновить", "callback_data": f"log:{act}"}, {"text": "⬅️ Логи", "callback_data": "log:menu"}]]}
+                self.tg.edit_message(chat_id, msg_id, f"📜 <b>Логи: <code>{html.escape(act)}</code></b>\n\n<pre>{logs}</pre>", reply_markup=kb)
+
+        elif data.startswith("vps:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else ""
+            if act == "menu":
+                txt, kb = self.render_vps_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "ipo":
+                val = parts[2] if len(parts) > 2 else "on"
+                res = self.angum.api("ipopts-toggle", val)
+                txt, kb = self.render_vps_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "unban1":
+                with self._lock:
+                    self.states[uid] = {"step": "vps_unban_ip", "data": {}}
+                self.tg.edit_message(chat_id, msg_id, "🔓 Введите IPv4-адрес для разбана в Fail2Ban (или /cancel):")
+            elif act == "unbanall":
+                res = self.angum.api("fail2ban-unban", "all")
+                txt, kb = self.render_vps_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, f"✅ Все IP разбанены.\n\n{txt}", reply_markup=kb)
+
+        # ---------- Owner: Backups (Plain / Encrypted + List / Delete) ----------
         elif data == "bkp:menu":
             kb = {
                 "inline_keyboard": [
-                    [{"text": "📦 Полный бэкап (сервер + клиенты)", "callback_data": "bkp:go:full"}],
-                    [{"text": "🌐 Сеть + клиенты", "callback_data": "bkp:go:net"}],
-                    [{"text": "👥 Только клиенты", "callback_data": "bkp:go:clients"}],
-                    [{"text": "🏠 Меню", "callback_data": "m:home"}],
+                    [{"text": "📦 Полный бэкап (сервер + клиенты)", "callback_data": "bkp:ask:full"}],
+                    [{"text": "🌐 Сеть + клиенты", "callback_data": "bkp:ask:net"}],
+                    [{"text": "👥 Только клиенты", "callback_data": "bkp:ask:clients"}],
+                    [{"text": "📂 Список / Скачать / Удалить архивы", "callback_data": "bkp:list"}],
+                    [{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}, {"text": "🏠 Меню", "callback_data": "m:home"}],
                 ]
             }
-            self.tg.edit_message(chat_id, msg_id, "💾 <b>Резервное копирование</b>\nВыберите тип бэкапа (архив придёт файлом в чат):", reply_markup=kb)
+            self.tg.edit_message(chat_id, msg_id, "💾 <b>Резервное копирование</b>\nВыберите действие:", reply_markup=kb)
+        elif data.startswith("bkp:ask:"):
+            btype = data.split(":", 2)[2]
+            kb = {
+                "inline_keyboard": [
+                    [{"text": "🔒 Зашифровать паролем (AES-256, рекомендуется)", "callback_data": f"bkp:enc:{btype}"}],
+                    [{"text": "📦 Отправить обычный .tar.gz", "callback_data": f"bkp:go:{btype}"}],
+                    [{"text": "⬅️ Назад", "callback_data": "bkp:menu"}],
+                ]
+            }
+            self.tg.edit_message(
+                chat_id, msg_id,
+                f"💾 <b>Бэкап: <code>{html.escape(btype)}</code></b>\n\n"
+                f"Архив содержит приватные ключи клиентов и токены. Рекомендуется отправить его в зашифрованном виде:",
+                reply_markup=kb,
+            )
+        elif data.startswith("bkp:enc:"):
+            btype = data.split(":", 2)[2]
+            with self._lock:
+                self.states[uid] = {"step": "bkp_enc_pass", "data": {"btype": btype}}
+            self.tg.edit_message(
+                chat_id, msg_id,
+                f"🔒 Введите пароль для шифрования бэкапа <code>{html.escape(btype)}</code> (от 6 символов; ваше сообщение будет сразу удалено из чата) или /cancel:",
+                reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "bkp:menu"}]]},
+            )
         elif data.startswith("bkp:go:"):
             btype = data.split(":", 2)[2]
-            self.tg.edit_message(chat_id, msg_id, f"⏳ <i>Создание бэкапа ({html.escape(btype)})...</i>")
-            res = self.angum.api("backup", btype, timeout=180)
-            if not res.get("ok"):
-                self.tg.edit_message(
-                    chat_id, msg_id,
-                    f"❌ Ошибка бэкапа: <code>{html.escape(str(res.get('error', '')))}</code>",
-                    reply_markup={"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]},
-                )
-                return
-            b_path = res.get("path", "")
-            b_sz = int(res.get("size_bytes", 0) or 0)
-            if b_path and os.path.isfile(b_path) and b_sz <= MAX_TG_FILE_BYTES:
-                self.tg.send_document(chat_id, b_path, caption=f"💾 Бэкап <b>{html.escape(btype)}</b> ({fmt_bytes(b_sz)})")
-                self.tg.edit_message(
-                    chat_id, msg_id,
-                    f"✅ Бэкап создан и отправлен!\nПуть на VPS: <code>{html.escape(b_path)}</code>",
-                    reply_markup={"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]},
-                )
-            else:
-                self.tg.edit_message(
-                    chat_id, msg_id,
-                    f"✅ Бэкап создан ({fmt_bytes(b_sz)}), но превышает лимит Telegram (50 МБ).\nПуть на VPS: <code>{html.escape(b_path)}</code>",
-                    reply_markup={"inline_keyboard": [[{"text": "🏠 Меню", "callback_data": "m:home"}]]},
-                )
+            self._run_backup_send(chat_id, msg_id, btype, enc_pass="")
+        elif data == "bkp:list":
+            txt, kb = self.render_backups_list_menu()
+            self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+        elif data.startswith("bkp:get:"):
+            idx = int(data.split(":", 2)[2] or 0)
+            d = self.angum.api("backups-list")
+            items = d.get("backups", []) if d.get("ok") else []
+            if 0 <= idx < len(items):
+                it = items[idx]
+                if os.path.isfile(it["path"]) and int(it.get("size_bytes", 0)) <= MAX_TG_FILE_BYTES:
+                    r = self.tg.send_document(chat_id, it["path"], caption=f"💾 {html.escape(it['name'])}", reply_markup=self.ephemeral_kb())
+                    self.track_ephemeral(chat_id, r)
+                else:
+                    r = self.tg.send_message(chat_id, "⚠️ Файл превышает 50 МБ или не найден.", reply_markup=self.ephemeral_kb())
+                    self.track_ephemeral(chat_id, r)
+        elif data.startswith("bkp:del:"):
+            idx = int(data.split(":", 2)[2] or 0)
+            d = self.angum.api("backups-list")
+            items = d.get("backups", []) if d.get("ok") else []
+            if 0 <= idx < len(items):
+                self.angum.api("backup-delete", items[idx]["name"])
+            txt, kb = self.render_backups_list_menu()
+            self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+        elif data == "bkp:delallq":
+            kb = {"inline_keyboard": [[{"text": "🗑 Да, удалить ВСЕ архивы", "callback_data": "bkp:delall"}], [{"text": "⬅️ Отмена", "callback_data": "bkp:list"}]]}
+            self.tg.edit_message(chat_id, msg_id, "⚠️ Удалить <b>все</b> архивы резервных копий на VPS?", reply_markup=kb)
+        elif data == "bkp:delall":
+            self.angum.api("backup-delete", "all")
+            txt, kb = self.render_backups_list_menu()
+            self.tg.edit_message(chat_id, msg_id, f"✅ Все архивы удалены.\n\n{txt}", reply_markup=kb)
 
         # ---------- Admin & Owner: Restart Services ----------
         elif data == "rst:menu":
@@ -2219,13 +3152,14 @@ class AngumBot:
             self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
         elif data == "adm:inv":
             tok = f"adm_{secrets.token_hex(6)}"
-            self.cfg["invites"][tok] = {
-                "role": "admin",
-                "created_by": uid,
-                "expires_at": int(time.time()) + 600,
-            }
-            self.save_config()
-            b_user = self.cfg.get("bot_username", "")
+            with self._lock:
+                self.cfg["invites"][tok] = {
+                    "role": "admin",
+                    "created_by": uid,
+                    "expires_at": int(time.time()) + 600,
+                }
+                b_user = self.cfg.get("bot_username", "")
+                self.save_config()
             link = f"https://t.me/{b_user}?start={tok}" if b_user else f"/start {tok}"
             r = self.tg.send_message(
                 chat_id,
@@ -2236,17 +3170,20 @@ class AngumBot:
             )
             self.track_ephemeral(chat_id, r)
         elif data == "adm:addid":
-            self.states[uid] = {"step": "add_admin_id", "data": {}}
+            with self._lock:
+                self.states[uid] = {"step": "add_admin_id", "data": {}}
             self.tg.edit_message(
                 chat_id, msg_id,
                 "✏️ Введите числовой <b>Telegram ID</b> нового администратора (или /cancel):",
                 reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "adm:menu"}]]},
             )
         elif data == "adm:delm":
-            owner_id = self.cfg.get("owner_id", 0)
-            meta = self.cfg.get("admin_meta", {})
+            with self._lock:
+                owner_id = self.cfg.get("owner_id", 0)
+                meta = dict(self.cfg.get("admin_meta", {}))
+                admins = list(self.cfg.get("admins", []))
             kb = []
-            for aid in self.cfg.get("admins", []):
+            for aid in admins:
                 if aid == owner_id:
                     continue
                 nm = (meta.get(str(aid)) or {}).get("name") or str(aid)
@@ -2255,15 +3192,17 @@ class AngumBot:
             self.tg.edit_message(chat_id, msg_id, "❌ Выберите администратора для удаления:", reply_markup={"inline_keyboard": kb})
         elif data.startswith("adm:del:"):
             del_id = int(data.split(":", 2)[2])
-            if del_id != self.cfg.get("owner_id", 0):
-                self.cfg["admins"] = [a for a in self.cfg.get("admins", []) if a != del_id]
-                self.cfg.get("admin_meta", {}).pop(str(del_id), None)
-                self.save_config()
+            with self._lock:
+                if del_id != self.cfg.get("owner_id", 0):
+                    self.cfg["admins"] = [a for a in self.cfg.get("admins", []) if a != del_id]
+                    self.cfg.get("admin_meta", {}).pop(str(del_id), None)
+                    self.save_config()
             txt, kb = self.render_admins_view(uid)
             self.tg.edit_message(chat_id, msg_id, f"✅ Администратор <code>{del_id}</code> удалён.\n\n{txt}", reply_markup=kb)
         elif data == "adm:notif":
-            self.cfg["notifications"] = not bool(self.cfg.get("notifications", True))
-            self.save_config()
+            with self._lock:
+                self.cfg["notifications"] = not bool(self.cfg.get("notifications", True))
+                self.save_config()
             txt, kb = self.render_admins_view(uid)
             self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
 
@@ -2272,8 +3211,9 @@ class AngumBot:
         if not st.get("ok"):
             return
         self.tg.edit_message(chat_id, msg_id, "⏳ <i>Применение схемы маршрутизации Sing-box...</i>")
-        main_csv = ",".join(sorted(st["main"]))
-        sites_csv = ",".join(sorted(st["sites"]))
+        with self._lock:
+            main_csv = ",".join(sorted(st["main"]))
+            sites_csv = ",".join(sorted(st["sites"]))
         res = self.angum.api("routing-set", main_csv, sites_csv, timeout=90)
         if not res.get("ok"):
             self.tg.edit_message(chat_id, msg_id, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>", reply_markup={"inline_keyboard": [[{"text": "⬅️ Конструктор", "callback_data": "rt:show"}]]})
@@ -2339,6 +3279,12 @@ class AngumBot:
         r = self.tg.send_photo_bytes(chat_id, png, caption=cap, filename=f"{c_name}_{qtype}.png", reply_markup=self.ephemeral_kb())
         self.track_ephemeral(chat_id, r)
 
+    def _safe_handle_update(self, upd: dict) -> None:
+        try:
+            self.handle_update(upd)
+        except Exception as e:
+            sys.stderr.write(f"[ERROR] handle_update failed: {e}\n")
+
     def run_forever(self) -> int:
         if not self.cfg.get("token"):
             sys.stderr.write("ERROR: No bot token configured.\n")
@@ -2353,19 +3299,17 @@ class AngumBot:
         self.tg.delete_webhook()
         offset = 0
         backoff = 2
-        while self.running:
-            res = self.tg.get_updates(offset=offset, timeout=25)
-            if not res.get("ok"):
-                time.sleep(backoff)
-                backoff = min(30, backoff * 2)
-                continue
-            backoff = 2
-            for upd in res.get("result", []):
-                offset = upd["update_id"] + 1
-                try:
-                    self.handle_update(upd)
-                except Exception as e:
-                    sys.stderr.write(f"[ERROR] handle_update failed: {e}\n")
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="angum-bot") as pool:
+            while self.running:
+                res = self.tg.get_updates(offset=offset, timeout=25)
+                if not res.get("ok"):
+                    time.sleep(backoff)
+                    backoff = min(30, backoff * 2)
+                    continue
+                backoff = 2
+                for upd in res.get("result", []):
+                    offset = upd["update_id"] + 1
+                    pool.submit(self._safe_handle_update, upd)
         return 0
 
 

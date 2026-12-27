@@ -283,7 +283,7 @@ while cur and cur not in seen:
     if [[ "$out_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         local cc
         cc=$(get_ip_country_code "$out_ip")
-        echo "$now_ts $route_tag $out_ip $cc" > "$EXIT_IP_CACHE" 2>/dev/null || true
+        _write_cache_atomic "$EXIT_IP_CACHE" "$now_ts $route_tag $out_ip $cc" || true
         echo "${out_ip} (${cc} | ${tun_label})"
     else
         echo "Нет связи (${tun_label})"
@@ -389,7 +389,7 @@ get_secondary_exit_ip() {
     if [[ "$sec_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         local cc
         cc=$(get_ip_country_code "$sec_ip")
-        echo "$now_ts $cache_key $sec_ip $cc" > "$cache_f" 2>/dev/null || true
+        _write_cache_atomic "$cache_f" "$now_ts $cache_key $sec_ip $cc" || true
         echo "${sec_ip} (${cc} | ${target_lbl})"
     else
         echo "Нет ответа (${target_lbl})"
@@ -567,6 +567,20 @@ print(f"{tag}|{chosen_name}|{chosen_url}")
         echo -e " ${RED}Ошибка загрузки $asset_name ($dl_url)!${NC}"
         rm -rf "$tmp_dir"
         return 1
+    fi
+    local ws_sha_url
+    ws_sha_url=$(python3 -c 'import sys,json; rel=json.loads(sys.stdin.read()); print(next((a["browser_download_url"] for a in rel.get("assets",[]) if "checksum" in a.get("name","").lower() or a.get("name","").lower().endswith(".sha256")), ""))' <<< "$release_json" 2>/dev/null || true)
+    if [ -n "$ws_sha_url" ] && curl -fsSL --connect-timeout 6 --max-time 15 "$ws_sha_url" -o "$tmp_dir/checksums.txt" 2>/dev/null; then
+        local exp_ws act_ws
+        exp_ws=$(awk -v f="$asset_name" '$2 == f || $2 == ("*" f) {print $1; exit}' "$tmp_dir/checksums.txt")
+        if [ -n "$exp_ws" ]; then
+            act_ws=$(sha256sum "$tmp_dir/warpscout.tar.gz" | awk '{print $1}')
+            if [ "$act_ws" != "$exp_ws" ]; then
+                echo -e " ${RED}[SECURITY] SHA-256 checksum mismatch for ${asset_name}!${NC}"
+                rm -rf "$tmp_dir"
+                return 1
+            fi
+        fi
     fi
 
     if ! tar -xzf "$tmp_dir/warpscout.tar.gz" -C "$tmp_dir" 2>/dev/null; then
@@ -3191,8 +3205,7 @@ print(f"{m_now}|{s_now}|{results['op']}|{results['psi']}|{results['warp']}|{resu
 PY_EOF
     )
 
-    printf '%s#%s#%s\n' "$now_ts" "$sig" "$res" > "$cache_file" 2>/dev/null || true
-    chmod 600 "$cache_file" 2>/dev/null || true
+    _write_cache_atomic "$cache_file" "${now_ts}#${sig}#${res}" || true
     echo "$res"
 }
 
@@ -4866,11 +4879,23 @@ update_psiphon_resources() {
     fi
 
     local tmp_cfg="${PSIPHON_CONF}.base.$$"
+    _validate_psiphon_cfg_json() {
+        python3 - "$1" << 'PY_PSI_VAL' >/dev/null 2>&1
+import sys, json
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+assert isinstance(d, dict)
+assert isinstance(d.get("PropagationChannelId"), str) and len(d["PropagationChannelId"]) >= 8
+assert isinstance(d.get("SponsorId"), str) and len(d["SponsorId"]) >= 8
+forbidden = {"UpstreamProxyUrl", "UpstreamProxyURL", "ProxyUrl", "CustomHeaders"}
+assert not (forbidden & set(d.keys()))
+PY_PSI_VAL
+    }
     if ( curl -fsSL --connect-timeout 10 --max-time 30 \
             "https://raw.githubusercontent.com/SpherionOS/PsiphonLinux/main/psiphon.config" -o "$tmp_cfg" 2>/dev/null || \
          curl -fsSL --connect-timeout 10 --max-time 30 \
             "https://raw.githubusercontent.com/IRNova/Nova-Server/main/psiphon.config" -o "$tmp_cfg" 2>/dev/null ) && \
-       python3 -m json.tool "$tmp_cfg" >/dev/null 2>&1; then
+       _validate_psiphon_cfg_json "$tmp_cfg"; then
         cp -f "$tmp_cfg" "$psiphon_bak"
         chmod 600 "$psiphon_bak"
         mv -f "$tmp_cfg" "$PSIPHON_CONF"

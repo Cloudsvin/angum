@@ -630,8 +630,7 @@ check_openflux_relay_status() {
     fi
 
     local res="${state}|${msg}"
-    printf '%s#%s#%s\n' "$now_ts" "$sig" "$res" > "$cache_file" 2>/dev/null || true
-    chmod 600 "$cache_file" 2>/dev/null || true
+    _write_cache_atomic "$cache_file" "${now_ts}#${sig}#${res}" || true
     echo "$res"
 }
 
@@ -936,6 +935,38 @@ install_openflux_server() {
     fi
 }
 
+_core_uninstall_openflux() {
+    load_settings 2>/dev/null || true
+    local c
+    while IFS= read -r c; do
+        [ -n "$c" ] && systemctl disable --now "angum-openflux@${c}.service" >/dev/null 2>&1 || true
+    done < <(_of_list_clients)
+    rm -f "$OPENFLUX_SVC_TPL" "$OPENFLUX_BIN" /run/angum-openflux-relay.cache
+    rm -rf "$OPENFLUX_DIR"
+    userdel "$OPENFLUX_USER" >/dev/null 2>&1 || true
+    nft delete table ip angum_of_stats 2>/dev/null || true
+
+    _modify_client_traffic_db "clear_openflux"
+    [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
+
+    OPENFLUX_ENABLED="off"
+    OPENFLUX_TRANSPORT="yandex"
+    OPENFLUX_URL=""
+    OPENFLUX_ONEME_TOKEN=""
+    OPENFLUX_ONEME_UID=""
+    OPENFLUX_COOKIES_FILE=""
+    OPENFLUX_ROUTE_MODE="skuid"
+    save_settings
+
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ -f "$SINGBOX_SVC" ] && systemctl is-active --quiet angum-singbox.service 2>/dev/null; then
+        setup_singbox_service >/dev/null 2>&1 || true
+    fi
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    invalidate_exit_ip_cache
+    return 0
+}
+
 uninstall_openflux_server() {
     if [ ! -f "$OPENFLUX_CONF" ] && [ ! -f "$OPENFLUX_SVC_TPL" ]; then
         echo -e " ${RED}OpenFlux не установлен!${NC}"
@@ -954,32 +985,8 @@ uninstall_openflux_server() {
     read -r -p "  (AWG 3.1, NaiveProxy и настройки Sing-box останутся нетронутыми) (y/N): " confirm
     [[ ! "$confirm" =~ ^[yY]$ ]] && return 0
 
-    load_settings 2>/dev/null || true
     echo -e " ${YELLOW}Остановка и удаление OpenFlux...${NC}"
-    local c
-    while IFS= read -r c; do
-        [ -n "$c" ] && systemctl disable --now "angum-openflux@${c}.service" >/dev/null 2>&1 || true
-    done < <(_of_list_clients)
-    rm -f "$OPENFLUX_SVC_TPL" "$OPENFLUX_BIN" /run/angum-openflux-relay.cache
-    rm -rf "$OPENFLUX_DIR"
-    userdel "$OPENFLUX_USER" >/dev/null 2>&1 || true
-
-    _modify_client_traffic_db "clear_openflux"
-    [ -x "$WORKDIR/traffic_flush.sh" ] && "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
-
-    OPENFLUX_ENABLED="off"
-    OPENFLUX_TRANSPORT="yandex"
-    OPENFLUX_URL=""
-    OPENFLUX_ONEME_TOKEN=""
-    OPENFLUX_ONEME_UID=""
-    OPENFLUX_COOKIES_FILE=""
-    OPENFLUX_ROUTE_MODE="skuid"
-    save_settings
-
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    if [ -f "$SINGBOX_SVC" ] && systemctl is-active --quiet angum-singbox.service 2>/dev/null; then
-        setup_singbox_service >/dev/null 2>&1 || true
-    fi
+    _core_uninstall_openflux
     echo -e " ${GREEN}Протокол OpenFlux полностью удален.${NC}"
     sleep 1
 }
