@@ -338,7 +338,7 @@ verify_obfuscation_full() {
 generate_random_params() {
     local attempt=0
     while :; do
-        ((attempt++))
+        attempt=$((attempt + 1))
 
         # Единый размер S1=S2=S3=S4 (12..28) для стабильной работы RandomTrailers
         # и соблюдения лимитов ядра (min 12 для HeaderProtectionKey, max 32 для S4)
@@ -371,30 +371,30 @@ generate_random_params() {
         # Фиксированный диапазон PersistentKeepalive для удержания UDP NAT
         PERSISTENT_KEEPALIVE="20-29"
 
-        # Тайминги: RekeyAfterTime строго < 120 с, RejectAfterTime строго <= 180 с
+        # Тайминги: RekeyAfterTime 90-112 с, RejectAfterTime 165-180 с (гарантированный запас >= 53 с на рекей)
         local rat_min rat_max rto_min rto_max rejat_min rejat_max kat_min kat_max mha_min mha_max
 
-        rat_min=$(rand_range 90 102)
-        rat_max=$(( rat_min + $(rand_range 8 15) ))
-        (( rat_max > 118 )) && rat_max=118
+        rat_min=$(rand_range 90 100)
+        rat_max=$(( rat_min + $(rand_range 6 12) ))
+        if (( rat_max > 112 )); then rat_max=112; fi
         REKEY_AFTER_TIME="${rat_min}-${rat_max}"
 
         rto_min=$(rand_range 3 5)
         rto_max=$(( rto_min + $(rand_range 2 4) ))
         REKEY_TIMEOUT="${rto_min}-${rto_max}"
 
-        rejat_min=$(( rat_max + $(rand_range 30 42) ))
-        (( rejat_min > 160 )) && rejat_min=160
-        rejat_max=$(( rejat_min + $(rand_range 10 15) ))
-        (( rejat_max > 175 )) && rejat_max=175
+        rejat_min=$(rand_range 165 172)
+        rejat_max=$(( rejat_min + $(rand_range 5 10) ))
+        if (( rejat_max > 180 )); then rejat_max=180; fi
         REJECT_AFTER_TIME="${rejat_min}-${rejat_max}"
 
         kat_min=$(rand_range 5 10)
         kat_max=$(( kat_min + $(rand_range 5 10) ))
         KEEPALIVE_TIMEOUT="${kat_min}-${kat_max}"
 
-        mha_min=$(rand_range 12 17)
-        mha_max=$(( mha_min + $(rand_range 4 8) ))
+        mha_min=$(rand_range 15 17)
+        mha_max=$(( mha_min + $(rand_range 3 5) ))
+        if (( mha_max > 22 )); then mha_max=22; fi
         MAX_HANDSHAKE_ATTEMPTS="${mha_min}-${mha_max}"
 
         RANDOM_TRAILERS="on"
@@ -1031,6 +1031,8 @@ write_server_interface_section() {
     local priv_key="$2"
     local port="$3"
     local h_key="$4"
+    local gro_flags="rx-udp-gro-forwarding off"
+    [ "${AWG_UDP_GRO:-off}" = "on" ] && gro_flags="rx-udp-gro-forwarding on rx-gro-list off"
 
     cat <<EOF > "$out_file"
 [Interface]
@@ -1067,7 +1069,7 @@ EOF
 
     cat <<EOF >> "$out_file"
 PostUp = sysctl -w net.ipv4.conf.%i.rp_filter=2 >/dev/null 2>&1 || true
-PostUp = bash -c 'w=\$(ip -4 route show default | grep -oP "dev \\K\\S+" | head -n1); [ -n "\$w" ] && command -v ethtool >/dev/null 2>&1 && ethtool -K "\$w" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true'
+PostUp = bash -c 'w=\$(ip -4 route show default | grep -oP "dev \\K\\S+" | head -n1); [ -n "\$w" ] && command -v ethtool >/dev/null 2>&1 && ethtool -K "\$w" ${gro_flags} >/dev/null 2>&1 || true'
 PostUp = bash -c "ip link show dev sb0 >/dev/null 2>&1 && ip route replace $VPN_SUBNET.0.0/16 dev %i table 111 2>/dev/null || true"
 PostUp = nft "delete table ip angum-wg-%i" 2>/dev/null || true
 PostUp = nft "add table ip angum-wg-%i"
@@ -1731,6 +1733,7 @@ awg_server_menu() {
         echo -e " Endpoint:             ${YELLOW}${SERVER_IP}:${SERVER_PORT}${NC}"
         echo -e " Внутренняя подсеть:   ${CYAN}${VPN_SUBNET}.0.0/16${NC}"
         echo -e " Клиентские DNS:       ${CYAN}${CLIENT_DNS}${NC}"
+        echo -e " UDP GRO Forwarding:   ${CYAN}${AWG_UDP_GRO:-off}${NC}"
         echo -e "${CYAN}=========================================================${NC}"
         echo " 1. Настройки обфускации, таймингов и сигнатур (I1-I5)"
         echo " 2. Изменить UDP-порт сервера"
@@ -1738,16 +1741,17 @@ awg_server_menu() {
         echo " 4. Перезапустить протокол AmneziaWG"
         echo " 5. Остановить / Запустить протокол AmneziaWG"
         echo " 6. Обновить модуль ядра и утилиты AWG 3.1"
+        echo " 7. Переключить UDP GRO Forwarding (сейчас: ${AWG_UDP_GRO:-off})"
         if [ -f "$NAIVE_CADDYFILE" ]; then
-            echo -e " 7. ${RED}Удалить AmneziaWG 3.1 (оставить только NaiveProxy)${NC}"
+            echo -e " 8. ${RED}Удалить AmneziaWG 3.1 (оставить только NaiveProxy)${NC}"
         else
-            echo -e " 7. ${RED}Удалить AmneziaWG 3.1${NC}"
+            echo -e " 8. ${RED}Удалить AmneziaWG 3.1${NC}"
         fi
         echo " 0. Назад в главное меню"
         echo -e "${CYAN}=========================================================${NC}"
 
         local awg_opt
-        read -r -p " Выберите действие (0-7): " awg_opt
+        read -r -p " Выберите действие (0-8): " awg_opt
         case "${awg_opt:-0}" in
             1) configure_params ;;
             2) change_port ;;
@@ -1756,6 +1760,24 @@ awg_server_menu() {
             5) stop_vpn_server ;;
             6) update_system ;;
             7)
+                if [ "${AWG_UDP_GRO:-off}" = "on" ]; then AWG_UDP_GRO="off"; else AWG_UDP_GRO="on"; fi
+                save_settings
+                local _wan_if
+                _wan_if=$(get_wan_interface)
+                if [ -n "$_wan_if" ] && command -v ethtool >/dev/null 2>&1; then
+                    if [ "$AWG_UDP_GRO" = "on" ]; then
+                        ethtool -K "$_wan_if" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+                    else
+                        ethtool -K "$_wan_if" rx-udp-gro-forwarding off >/dev/null 2>&1 || true
+                    fi
+                fi
+                if declare -F _api_awg_apply_server_conf >/dev/null 2>&1; then
+                    _api_awg_apply_server_conf >/dev/null 2>&1 || true
+                fi
+                echo -e " ${GREEN}UDP GRO Forwarding переключён: ${YELLOW}${AWG_UDP_GRO}${NC}"
+                sleep 1
+                ;;
+            8)
                 uninstall_awg_server
                 [ ! -f "$WG_CONF" ] && return
                 ;;

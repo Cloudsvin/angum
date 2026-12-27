@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.2)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.3)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -751,7 +751,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.9.2"))
+        ver = html.escape(str(d.get("version") or "v4.9.3"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -780,6 +780,13 @@ class AngumBot:
         tot_clients = d.get("clients_unique_total")
         if tot_clients is None:
             tot_clients = max(int(awg.get("clients_total", 0) or 0), int(nv.get("clients_total", 0) or 0))
+        online_clients = d.get("clients_unique_online")
+        if online_clients is None:
+            online_clients = max(
+                int(awg.get("clients_online", 0) or 0),
+                int(xr.get("clients_online", 0) or 0),
+                int(of.get("clients_online", 0) or 0),
+            )
 
         lines = [
             f"🛡 <b>Angum Control Panel</b> (<code>{ver}</code>)\n",
@@ -809,7 +816,7 @@ class AngumBot:
             f"<b>IP 1:</b> <code>{html.escape(ip1)}</code>",
             f"<b>IP 2:</b> <code>{html.escape(ip2)}</code>",
             f"<b>Трафик (мес):</b> ↓ {fmt_bytes(tr.get('dl_bytes', 0))} | ↑ {fmt_bytes(tr.get('ul_bytes', 0))} | Σ <b>{fmt_bytes(tr.get('total_bytes', 0))}</b>",
-            f"<b>Клиенты:</b> <b>{int(tot_clients)}</b>",
+            f"<b>Клиенты:</b> <b>{int(tot_clients)}</b> (🟢 онлайн: <b>{int(online_clients)}</b>)",
         ])
         return "\n".join(lines), self.main_menu_kb(uid, status_data=d)
 
@@ -942,7 +949,7 @@ class AngumBot:
         pr = c.get("protocols", {})
         protos = [lbl for k, lbl in (("awg", "AWG 3.1"), ("naive", "NaiveProxy"), ("xray", "Xray XHTTP"), ("openflux", "OpenFlux")) if pr.get(k)]
 
-        st_str = "⏸ На паузе" if c.get("paused") else "🟢 Активен"
+        st_str = "⏸ На паузе" if c.get("paused") else "✅ Включён"
         if c.get("paused") and c.get("auto_paused_reason"):
             st_str += f" ({c['auto_paused_reason']})"
 

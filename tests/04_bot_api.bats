@@ -451,3 +451,54 @@ for rel in ("lib/clients.sh", "lib/naive.sh", "lib/diag.sh"):
         assert not ln.rstrip().endswith("$'"), f"Literal newline in $'...' at {rel}:{idx}"
 PY_V492_STRUCT
 }
+
+@test "v4.9.3 regressions: status clients_unique_online deduplication, traffic_flush xray_month_dl marker, and hot-sync rmu-before-adu" {
+    # 1. Verify setup_traffic_accounting uses xray_month_dl marker (not stale angum-limit-actions)
+    grep -q 'grep -q "xray_month_dl" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
+    ! grep -q 'grep -q "angum-limit-actions" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
+
+    # 2. Verify status returns deduplicated clients_unique_online across AWG + Xray
+    touch "$XRAY_CONF"
+    python3 - "$WORKDIR/client_traffic.json" "$XRAY_CONF" << 'PY_ST_ON'
+import json, sys, time
+now = int(time.time())
+tr_p, xr_p = sys.argv[1:3]
+# bob is online on BOTH AWG and Xray (must count once); dave is Xray-only online -> total online = 2
+json.dump(dict(
+    schema=4, ym="2026-12", naive_boot_id="",
+    clients=dict(
+        bob=dict(awg_last_seen=now - 5, xray_last_seen=now - 5),
+        dave=dict(xray_last_seen=now - 10),
+    ),
+), open(tr_p, "w", encoding="utf-8"))
+json.dump(dict(
+    inbounds=[dict(tag="vless-xhttp-direct", settings=dict(clients=[dict(id="u1", email="bob"), dict(id="u2", email="dave")]))]
+), open(xr_p, "w", encoding="utf-8"))
+PY_ST_ON
+    run angum_api_dispatch status
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["clients_unique_total"]==2 and d["clients_unique_online"]==2' "$output"
+
+    # 3. Verify _xray_hot_sync_client "add" calls rmu before adu without restarting service
+    cat << 'MOCK_XR' > "$XRAY_BIN"
+#!/bin/sh
+echo "$*" >> "$BATS_TEST_TMPDIR/xray_api_calls.log"
+exit 0
+MOCK_XR
+    chmod 755 "$XRAY_BIN"
+    cat << 'SET' > "$SETTINGS_CONF"
+SERVER_IP="1.2.3.4"
+NAIVE_DOMAIN="bot.example.org"
+XRAY_DOMAIN="api.example.org"
+XRAY_PATH="/api/v2/sync-111111"
+SET
+    systemctl() {
+        if [ "$1" = "is-active" ]; then return 0; fi
+        echo "UNEXPECTED_SYSTEMCTL $*" >> "$BATS_TEST_TMPDIR/xray_api_calls.log"
+        return 0
+    }
+    _xray_hot_sync_client "add" "bob" "11111111-2222-4333-8444-555555555555"
+    grep -q "api rmu .* bob" "$BATS_TEST_TMPDIR/xray_api_calls.log"
+    grep -q "api adu " "$BATS_TEST_TMPDIR/xray_api_calls.log"
+    ! grep -q "UNEXPECTED_SYSTEMCTL" "$BATS_TEST_TMPDIR/xray_api_calls.log"
+}

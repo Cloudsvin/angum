@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.9.2"
+        ANGUM_VERSION="v4.9.3"
     fi
 fi
 
@@ -395,7 +395,11 @@ EOF
     local wan_if
     wan_if=$(get_wan_interface)
     if [ -n "$wan_if" ] && command -v ethtool >/dev/null 2>&1; then
-        ethtool -K "$wan_if" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+        if [ "${AWG_UDP_GRO:-off}" = "on" ]; then
+            ethtool -K "$wan_if" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+        else
+            ethtool -K "$wan_if" rx-udp-gro-forwarding off >/dev/null 2>&1 || true
+        fi
     fi
 
     if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
@@ -591,6 +595,7 @@ load_settings() {
     HEADER_KEY=""
     RANDOM_TRAILERS="on"
     DISABLE_COOKIES="on"
+    AWG_UDP_GRO="off"
     JC="4"; JMIN="10"; JMAX="50"
     S1="145"; S2="123"; S3="20"; S4="12"
     H1="1"; H2="2"; H3="3"; H4="4"
@@ -653,7 +658,7 @@ local line key val
       val="${val%\"}"
       case "$key" in
           SERVER_IP|VPN_SUBNET|CLIENT_COUNTER|SERVER_PORT|CLIENT_DNS|HEADER_KEY|\
-          RANDOM_TRAILERS|DISABLE_COOKIES|JC|JMIN|JMAX|S1|S2|S3|S4|H1|H2|H3|H4|\
+          RANDOM_TRAILERS|DISABLE_COOKIES|AWG_UDP_GRO|JC|JMIN|JMAX|S1|S2|S3|S4|H1|H2|H3|H4|\
           CONTENT_PADDING|PERSISTENT_KEEPALIVE|I1|I2|I3|I4|I5|\
           REKEY_AFTER_TIME|REKEY_TIMEOUT|REJECT_AFTER_TIME|KEEPALIVE_TIMEOUT|MAX_HANDSHAKE_ATTEMPTS|\
           PSIPHON_COUNTRY|OPERA_COUNTRY|TORRENT_BLOCK|ACTIVE_EXTWG1_CFG|ACTIVE_EXTWG2_CFG|WARP_ENABLED|\
@@ -702,6 +707,7 @@ CLIENT_DNS="$CLIENT_DNS"
 HEADER_KEY=$HEADER_KEY
 RANDOM_TRAILERS=$RANDOM_TRAILERS
 DISABLE_COOKIES=$DISABLE_COOKIES
+AWG_UDP_GRO="${AWG_UDP_GRO:-off}"
 JC=$JC
 JMIN=$JMIN
 JMAX=$JMAX

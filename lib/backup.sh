@@ -1172,6 +1172,10 @@ PY_EOF
         _xray_restart_and_verify >/dev/null 2>&1 || true
     fi
 
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+        setup_traffic_accounting "1" >/dev/null 2>&1 || true
+    fi
+
     if [ -f "$OPENFLUX_CONF" ] && (( of_cnt > 0 )); then
         [ "$skip_sb_reload" != "1" ] && reload_active_singbox >/dev/null 2>&1 || true
         if [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then

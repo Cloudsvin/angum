@@ -116,3 +116,33 @@ _set_valid_awg_params() {
     _awg_apply_cps_preset clear
     [ "$(_awg_detect_cps_preset_name)" = "Не используются" ]
 }
+
+@test "v4.9.3: generate_random_params guarantees safe RejectAfterTime (165-180s), RekeyAfterTime (<=112s), and AWG_UDP_GRO defaults off" {
+    verify_obfuscation_full() { validate_obfuscation_params "$1"; }
+    load_settings 2>/dev/null || true
+    [ "$AWG_UDP_GRO" = "off" ]
+
+    local iter rat_max rejat_min rejat_max mha_min mha_max
+    for iter in 1 2 3 4 5 6 7 8 9 10; do
+        generate_random_params
+        rat_max="${REKEY_AFTER_TIME#*-}"
+        rejat_min="${REJECT_AFTER_TIME%-*}"
+        rejat_max="${REJECT_AFTER_TIME#*-}"
+        mha_min="${MAX_HANDSHAKE_ATTEMPTS%-*}"
+        mha_max="${MAX_HANDSHAKE_ATTEMPTS#*-}"
+        (( rat_max <= 112 ))
+        (( rejat_min >= 165 && rejat_max <= 180 ))
+        (( rejat_min - rat_max >= 53 ))
+        (( mha_min >= 15 && mha_max <= 22 ))
+    done
+
+    local out_off="$BATS_TEST_TMPDIR/wg_gro_off.conf" out_on="$BATS_TEST_TMPDIR/wg_gro_on.conf"
+    AWG_UDP_GRO="off"
+    write_server_interface_section "$out_off" "PRIV" "51820" "HPK"
+    grep -q "rx-udp-gro-forwarding off" "$out_off"
+    ! grep -q "rx-udp-gro-forwarding on" "$out_off"
+
+    AWG_UDP_GRO="on"
+    write_server_interface_section "$out_on" "PRIV" "51820" "HPK"
+    grep -q "rx-udp-gro-forwarding on rx-gro-list off" "$out_on"
+}

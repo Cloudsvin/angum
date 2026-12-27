@@ -521,6 +521,9 @@ doc = {"inbounds": [{"tag": t, "protocol": "vless", "settings": {"clients": [{"i
 with open(out_p, "w", encoding="utf-8") as f:
     json.dump(doc, f)
 PY_ADU
+            for t in "${tags[@]}"; do
+                "$XRAY_BIN" api rmu --server="127.0.0.1:${XRAY_API_PORT:-10085}" -tag="$t" "$c_name" >/dev/null 2>&1 || true
+            done
             if ! "$XRAY_BIN" api adu --server="127.0.0.1:${XRAY_API_PORT:-10085}" "$tmp_adu" >/dev/null 2>&1; then
                 hot_ok=0
             fi

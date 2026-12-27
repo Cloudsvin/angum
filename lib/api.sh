@@ -58,6 +58,7 @@ PY_API_EV
 
 _api_cmd_status() {
     load_settings 2>/dev/null || true
+    _maybe_refresh_traffic_stats 15
 
     local has_awg=0 awg_act=0 awg_tot=0 awg_on=0 awg_p=0
     if [ -f "$WG_CONF" ]; then
@@ -120,8 +121,9 @@ _api_cmd_status() {
         "$sb_act" "${SB_MAIN_POOL:-}" "${SB_SITES_POOL:-}" \
         "$exit_ip" "$sec_ip" "$acc_dl" "$acc_ul" "$WG_CONF" "$CLIENTS_DIR" "$OPENFLUX_CLIENTS_DIR" \
         "${NODE_ROLE:-standalone}" "${NODE_ID:-local}" "${NODE_LABEL:-}" \
-        "$has_xray" "$xray_act" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "$xray_tot" "$xray_on" "$xray_p" << 'PY_API_ST'
-import sys, os, re, json
+        "$has_xray" "$xray_act" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "$xray_tot" "$xray_on" "$xray_p" \
+        "${XRAY_CONF:-}" "$WORKDIR/client_traffic.json" "/run/angum-naive-stats.json" << 'PY_API_ST'
+import sys, os, re, json, time
 
 (ver, host, up_s, reb, disk_mb,
  has_awg, awg_act, srv_ip, srv_port, awg_tot, awg_on, awg_p,
@@ -130,7 +132,8 @@ import sys, os, re, json
  sb_act, m_pool, s_pool,
  exit_ip, sec_ip, dl_b, ul_b, wg_conf_p, clients_dir, of_dir,
  node_role, node_id, node_label,
- has_xr, xr_act, xr_dom, xr_cdn, xr_mode, xr_xmux, xr_tot, xr_on, xr_p) = sys.argv[1:50]
+ has_xr, xr_act, xr_dom, xr_cdn, xr_mode, xr_xmux, xr_tot, xr_on, xr_p,
+ xray_conf_p, tr_db_p, nv_stats_p) = sys.argv[1:53]
 
 def clean(s):
     s = s or ""
@@ -175,6 +178,61 @@ if os.path.isdir(of_dir):
         if os.path.isfile(os.path.join(of_dir, entry, "client.conf")):
             uniq_clients.add(entry)
 
+if xray_conf_p and os.path.isfile(xray_conf_p):
+    try:
+        xcfg = json.load(open(xray_conf_p, "r", encoding="utf-8"))
+        for inb in xcfg.get("inbounds", []):
+            for cl in (inb.get("settings") or {}).get("clients", []) or []:
+                em = str(cl.get("email", "") or "").strip()
+                if em:
+                    uniq_clients.add(em)
+    except Exception:
+        pass
+
+now_ts = int(time.time())
+uniq_online = set()
+if tr_db_p and os.path.isfile(tr_db_p):
+    try:
+        tr_clients = json.load(open(tr_db_p, "r", encoding="utf-8")).get("clients", {})
+        for cname, rec in tr_clients.items():
+            if uniq_clients and cname not in uniq_clients:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            awg_ls = int(rec.get("awg_last_seen", 0) or 0)
+            nv_ls  = int(rec.get("naive_last_seen", 0) or 0)
+            nv_act_c = int(rec.get("naive_active", 0) or 0)
+            xr_ls  = int(rec.get("xray_last_seen", 0) or 0)
+            of_ls  = int(rec.get("of_last_seen", 0) or 0)
+            of_act_c = int(rec.get("of_active", 0) or 0)
+            if (
+                (awg_ls > 0 and (now_ts - awg_ls) <= 180) or
+                nv_act_c > 0 or (nv_ls > 0 and (now_ts - nv_ls) <= 180) or
+                (xr_ls > 0 and (now_ts - xr_ls) <= 180) or
+                of_act_c > 0 or (of_ls > 0 and (now_ts - of_ls) <= 180)
+            ):
+                uniq_online.add(cname)
+    except Exception:
+        pass
+
+if nv_stats_p and os.path.isfile(nv_stats_p):
+    try:
+        ns = json.load(open(nv_stats_p, "r", encoding="utf-8"))
+        pid = int(ns.get("pid", 0) or 0)
+        if pid > 0:
+            os.kill(pid, 0)
+            for u, rec in (ns.get("users") or {}).items():
+                if uniq_clients and u not in uniq_clients:
+                    continue
+                if int(rec.get("active", 0) or 0) > 0 or (now_ts - int(rec.get("last_seen", 0) or 0)) <= 180:
+                    uniq_online.add(u)
+    except Exception:
+        pass
+
+clients_online_cnt = max(len(uniq_online), int(awg_on or 0), int(xr_on or 0), int(of_on or 0))
+if len(uniq_clients) > 0 and clients_online_cnt > len(uniq_clients):
+    clients_online_cnt = len(uniq_clients)
+
 dl_i, ul_i = int(dl_b or 0), int(ul_b or 0)
 res = {
     "ok": True,
@@ -190,6 +248,7 @@ res = {
     "exit_ip": clean(exit_ip),
     "sites_exit_ip": clean(sec_ip),
     "clients_unique_total": len(uniq_clients),
+    "clients_unique_online": clients_online_cnt,
     "traffic_month": {
         "dl_bytes": dl_i,
         "ul_bytes": ul_i,
@@ -250,6 +309,7 @@ PY_API_ST
 _api_cmd_clients_json() {
     local single_target="${1:-}"
     load_settings 2>/dev/null || true
+    _maybe_refresh_traffic_stats 15
     ensure_vpn_gen >/dev/null 2>&1 || true
 
     python3 - "$WORKDIR" "$WG_CONF" "$CLIENTS_DIR" "$NAIVE_USERS" "$OPENFLUX_CLIENTS_DIR" \
@@ -2092,7 +2152,7 @@ _api_cmd_updates_run() {
             ;;
         opera)
             download_opera_proxy_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления Opera Proxy"; return 1; }
-            if systemctl is-active --quiet angum-opera.service; then
+            if systemctl is-active --quiet angum-opera.service 2>/dev/null; then
                 apply_opera_config >/dev/null 2>&1
                 systemctl restart angum-opera.service >/dev/null 2>&1 || true
                 reload_active_singbox >/dev/null 2>&1 || true

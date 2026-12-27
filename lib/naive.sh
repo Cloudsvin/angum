@@ -527,6 +527,11 @@ install_naive_server() {
             fi
         fi
 
+        if { [ -n "${XRAY_DOMAIN:-}" ] && [ "${input_domain,,}" = "${XRAY_DOMAIN,,}" ]; } ||            { [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ "${input_domain,,}" = "${XRAY_CDN_DOMAIN,,}" ]; }; then
+            echo -e " ${RED}Ошибка: Домен NaiveProxy не может совпадать с субдоменом Xray (${XRAY_DOMAIN:-}${XRAY_CDN_DOMAIN:+ / $XRAY_CDN_DOMAIN})!${NC}"
+            continue
+        fi
+
         echo -e " Проверка DNS A-записи для ${YELLOW}${input_domain}${NC}..."
         local resolved_ip
         resolved_ip=$(getent ahostsv4 "$input_domain" 2>/dev/null | awk '{ print $1 }' | head -n 1)

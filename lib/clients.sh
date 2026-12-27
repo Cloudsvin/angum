@@ -67,7 +67,7 @@ setup_traffic_accounting() {
     mkdir -p "$WORKDIR" "$NAIVE_DIR"
 
     if [ "$force" != "1" ] && [ -x "$WORKDIR/traffic_flush.sh" ] && \
-       grep -q "angum-limit-actions" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
+       grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
        [ -f /etc/systemd/system/angum-traffic.timer ]; then
         return 0
     fi
@@ -369,7 +369,12 @@ if os.path.isfile(xray_cfg_p) and os.access(xray_bin_p, os.X_OK):
             capture_output=True, text=True, timeout=4
         )
         if xr_p.returncode == 0 and xr_p.stdout.strip():
-            xr_data = json.loads(xr_p.stdout)
+            xr_raw = xr_p.stdout.strip()
+            j_s, j_e = xr_raw.find("{"), xr_raw.rfind("}")
+            if j_s >= 0 and j_e > j_s:
+                xr_data = json.loads(xr_raw[j_s:j_e + 1])
+            else:
+                xr_data = {}
             for st_item in (xr_data.get("stat") or []):
                 sname = str(st_item.get("name", "") or "")
                 sval = int(st_item.get("value", 0) or 0)
@@ -922,6 +927,26 @@ delete_single_client() {
     rebuild_client_subscriptions >/dev/null 2>&1 || true
 }
 
+_maybe_refresh_traffic_stats() {
+    local max_age="${1:-15}"
+    [ "${ANGUM_TESTING:-0}" = "1" ] && return 0
+    [ "$EUID" -eq 0 ] || return 0
+    if [ -f /etc/systemd/system/angum-traffic.timer ]; then
+        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+            setup_traffic_accounting "1" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -x "$WORKDIR/traffic_flush.sh" ]; then
+        local now_ts mtime=0
+        now_ts=$(date +%s)
+        [ -f "$TRAFFIC_STATE" ] && mtime=$(stat -c %Y "$TRAFFIC_STATE" 2>/dev/null || echo 0)
+        if [ ! -f "$TRAFFIC_STATE" ] || (( now_ts - mtime >= max_age )); then
+            "$WORKDIR/traffic_flush.sh" >/dev/null 2>&1 || true
+        fi
+    fi
+    return 0
+}
+
 get_monthly_traffic() {
     local force="${1:-0}"
     local dl=0 ul=0 total=0
@@ -930,7 +955,7 @@ get_monthly_traffic() {
     now_ts=$(date +%s)
 
     if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "xray_month_dl" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
-        setup_traffic_accounting
+        setup_traffic_accounting "1"
     fi
 
     [ -f "$TRAFFIC_STATE" ] && file_mtime=$(stat -c %Y "$TRAFFIC_STATE" 2>/dev/null || echo 0)
