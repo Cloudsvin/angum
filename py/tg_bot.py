@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.5)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.6)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -671,7 +671,7 @@ def run_notify(config_path: str, raw_payload: str) -> int:
                 if tg_id_str.isdigit():
                     c_uid = int(tg_id_str)
                     if c_uid not in cfg.get("admins", []):
-                        tg.send_message(c_uid, client_msg)
+                        tg.send_message(c_uid, client_msg, reply_markup=del_kb)
             except Exception:
                 pass
     return 0
@@ -798,7 +798,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.9.5"))
+        ver = html.escape(str(d.get("version") or "v4.9.6"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -947,7 +947,7 @@ class AngumBot:
         page = max(0, min(page, max_page))
         chunk = clients[page * CLIENTS_PER_PAGE : (page + 1) * CLIENTS_PER_PAGE]
 
-        online_cnt = sum(1 for c in clients if c.get("online"))
+        online_cnt = sum(1 for c in clients if c.get("online") and not c.get("paused"))
         paused_cnt = sum(1 for c in clients if c.get("paused"))
         text = (
             f"👥 <b>Клиенты</b> (всего: <b>{total}</b> | 🟢 онлайн: <b>{online_cnt}</b> | ⏸ пауза: <b>{paused_cnt}</b>)\n"
@@ -2481,7 +2481,7 @@ class AngumBot:
             elif act == "links":
                 self.clear_ephemeral(chat_id)
                 l_txt, l_kb = self.render_client_links_panel(c_name)
-                r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb, disable_web_page_preview=True)
+                r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb)
                 self.track_ephemeral(chat_id, r)
             elif act == "conf":
                 self.clear_ephemeral(chat_id)
@@ -2669,7 +2669,7 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "links":
                 l_txt, l_kb = self.render_client_links_panel(c_name)
-                r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb, disable_web_page_preview=True)
+                r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb)
                 self.track_ephemeral(chat_id, r)
             elif act == "conf":
                 self._send_awg_conf(chat_id, c_name)

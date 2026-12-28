@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.9.5).
+Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.9.6).
 Builds per-client static subscription artifacts served by Nginx:
   - /s/<tok>              -> Auto-selected by User-Agent / ?format= (Karing, Throne, Incy, Browser Portal)
   - /s/<tok>/portal       -> Standalone HTML portal styled to match decoy palette with cached SVG QR codes
-  - /s/<tok>/throne       -> Sing-box JSON profile for Throne (Naive + AWG 3.1 + GitHub client-routing/throne/rules.json)
+  - /s/<tok>/throne       -> Base64 URI subscription for Throne (Naive + Xray XHTTP + AWG 3.1 + `routing` header)
   - /s/<tok>/incy         -> Base64 URI subscription for Incy (VLESS XHTTP + AmneziaWG 3.1 amneziawg://)
   - /s/<tok>/awg.conf     -> Raw AmneziaWG 3.1 .conf
   - /s/<tok>/awg.vpn      -> Raw vpn:// URI for AmneziaVPN
@@ -192,204 +192,78 @@ def build_incy_sub_lines(client_name: str, nodes: list) -> list:
     return lines
 
 
-def build_throne_profile(client_name: str, nodes: list, routing_rules: dict) -> dict:
+def build_throne_routing_header(routing_rules: dict) -> str:
     """
-    Generate Sing-box JSON profile for Throne (supports NaiveProxy + Xray VLESS XHTTP + AmneziaWG 3.1 + client routing).
-    Works identically for 1 local node (standalone) and N remote nodes (multi-node cluster).
+    Build official `routing` HTTP response header (`happ://routing/onadd/<base64>`)
+    supported natively by Throne & Happ so client-side routing rules are synced on subscription update
+    without forcing Throne into sing-box-only JSON mode (which rejects Xray XHTTP).
     """
-    outbounds = []
-    node_tags = []
-    used_tags = set()
+    direct_sites = []
+    direct_ips = []
+    proxy_sites = []
+    proxy_ips = []
+    block_sites = []
+    block_ips = []
 
-    def _uniq_tag(base: str) -> str:
-        t = base
-        n = 2
-        while t in used_tags:
-            t = f"{base} ({n})"
-            n += 1
-        used_tags.add(t)
-        return t
+    def _add_unique(dst_list: list, items) -> None:
+        if isinstance(items, str):
+            items = [items]
+        for it in (items or []):
+            s = str(it or "").strip()
+            if s and s not in dst_list:
+                dst_list.append(s)
 
-    for idx, node in enumerate(nodes):
-        # 1. NaiveProxy outbound (HTTP/2 TLS)
-        if node.get("naive_domain") and node.get("naive_user") and node.get("naive_pass"):
-            tag = _uniq_tag(f"Naive - {node['naive_domain']}")
-            outbounds.append({
-                "type": "naive",
-                "tag": tag,
-                "server": node["naive_domain"],
-                "server_port": int(node.get("naive_port", 443) or 443),
-                "username": node["naive_user"],
-                "password": node["naive_pass"],
-                "tls": {
-                    "enabled": True,
-                    "server_name": node["naive_domain"],
-                },
-            })
-            node_tags.append(tag)
+    for rule in (routing_rules or {}).get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        ob = str(rule.get("outbound") or "").strip().lower()
+        if ob == "direct":
+            s_tgt, ip_tgt = direct_sites, direct_ips
+        elif ob == "proxy":
+            s_tgt, ip_tgt = proxy_sites, proxy_ips
+        elif ob == "block":
+            s_tgt, ip_tgt = block_sites, block_ips
+        else:
+            continue
 
-        # 2. Xray VLESS + XHTTP (Direct)
-        x_uid = str(node.get("xray_uuid") or "").strip()
-        x_dom = str(node.get("xray_domain") or "").strip()
-        x_path = str(node.get("xray_path") or "").strip()
-        if x_uid and x_dom and x_path:
-            p = x_path if x_path.startswith("/") else "/" + x_path
-            x_mode = str(node.get("xray_mode") or "packet-up").strip()
-            if x_mode not in ("packet-up", "auto", "stream-up", "stream-one"):
-                x_mode = "packet-up"
-            tag = _uniq_tag(f"XHTTP - {x_dom}")
-            outbounds.append({
-                "type": "vless",
-                "tag": tag,
-                "server": x_dom,
-                "server_port": int(node.get("xray_port", 443) or 443),
-                "uuid": x_uid,
-                "tls": {
-                    "enabled": True,
-                    "server_name": x_dom,
-                    "alpn": ["h2"],
-                    "utls": {
-                        "enabled": True,
-                        "fingerprint": "chrome",
-                    },
-                },
-                "transport": {
-                    "type": "xhttp",
-                    "host": x_dom,
-                    "path": p,
-                    "mode": x_mode,
-                },
-            })
-            node_tags.append(tag)
+        if rule.get("ip_is_private"):
+            _add_unique(ip_tgt, ["geoip:private", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])
+        _add_unique(ip_tgt, rule.get("ip_cidr"))
+        _add_unique(s_tgt, rule.get("domain"))
+        for d in (rule.get("domain_suffix") or []):
+            ds = str(d or "").strip().lstrip(".")
+            if ds:
+                _add_unique(s_tgt, f"domain:{ds}" if ":" not in ds else ds)
+        for rs in (rule.get("rule_set") or []):
+            r_str = str(rs or "").strip()
+            if r_str.startswith("geosite-"):
+                _add_unique(s_tgt, "geosite:" + r_str[8:])
+            elif r_str.startswith("geoip-"):
+                _add_unique(ip_tgt, "geoip:" + r_str[6:])
 
-        # 3. Xray VLESS + XHTTP (CDN)
-        xc_dom = str(node.get("xray_cdn_domain") or "").strip()
-        xc_path = str(node.get("xray_cdn_path") or "").strip()
-        if x_uid and xc_dom and xc_path:
-            cp = xc_path if xc_path.startswith("/") else "/" + xc_path
-            tag = _uniq_tag(f"XHTTP CDN - {xc_dom}")
-            outbounds.append({
-                "type": "vless",
-                "tag": tag,
-                "server": xc_dom,
-                "server_port": 443,
-                "uuid": x_uid,
-                "tls": {
-                    "enabled": True,
-                    "server_name": xc_dom,
-                    "alpn": ["h2", "http/1.1"],
-                    "utls": {
-                        "enabled": True,
-                        "fingerprint": "chrome",
-                    },
-                },
-                "transport": {
-                    "type": "xhttp",
-                    "host": xc_dom,
-                    "path": cp,
-                    "mode": "packet-up",
-                },
-            })
-            node_tags.append(tag)
+    if not direct_ips:
+        direct_ips = ["geoip:private", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 
-        # 4. AmneziaWG 3.1 outbound (WireGuard + AWG 3.1 extensions)
-        awg = node.get("awg_parsed") or {}
-        if awg.get("endpoint") and awg.get("private_key") and awg.get("server_public_key"):
-            tag = _uniq_tag(f"AWG - {awg['endpoint']}")
-            wg_ob = {
-                "type": "wireguard",
-                "tag": tag,
-                "server": awg["endpoint"],
-                "server_port": int(awg.get("port", 51820) or 51820),
-                "local_address": awg.get("address") or ["10.90.0.2/32"],
-                "private_key": awg["private_key"],
-                "peer_public_key": awg["server_public_key"],
-                "mtu": int(awg.get("mtu", 1280) or 1280),
-            }
-            if awg.get("preshared_key"):
-                wg_ob["pre_shared_key"] = awg["preshared_key"]
-            obf = awg.get("obfuscation") or {}
-            if obf:
-                amnezia_ext = {}
-                for int_k, json_k in (
-                    ("Jc", "jc"), ("Jmin", "jmin"), ("Jmax", "jmax"),
-                    ("S1", "s1"), ("S2", "s2"), ("S3", "s3"), ("S4", "s4"),
-                ):
-                    if int_k in obf and str(obf[int_k]).isdigit():
-                        amnezia_ext[json_k] = int(obf[int_k])
-                for str_k, json_k in (
-                    ("H1", "h1"), ("H2", "h2"), ("H3", "h3"), ("H4", "h4"),
-                    ("I1", "i1"), ("I2", "i2"), ("I3", "i3"), ("I4", "i4"), ("I5", "i5"),
-                    ("HeaderProtectionKey", "header_protection_key"),
-                    ("ContentPaddingAddition", "content_padding_addition"),
-                    ("RandomTrailers", "random_trailers"),
-                    ("DisableCookies", "disable_cookies"),
-                ):
-                    if str_k in obf:
-                        amnezia_ext[json_k] = obf[str_k]
-                if amnezia_ext:
-                    wg_ob["amnezia"] = amnezia_ext
-            outbounds.append(wg_ob)
-            node_tags.append(tag)
-
-    sel_members = list(node_tags)
-    groups = []
-    if len(node_tags) >= 2:
-        groups.append({
-            "type": "urltest",
-            "tag": "auto",
-            "outbounds": list(node_tags),
-            "url": "http://www.gstatic.com/generate_204",
-            "interval": "3m",
-            "tolerance": 50,
-        })
-        sel_members = ["auto"] + sel_members
-
-    groups.insert(0, {
-        "type": "selector",
-        "tag": "proxy",
-        "outbounds": sel_members or ["direct"],
-        "default": sel_members[0] if sel_members else "direct",
-    })
-
-    all_outbounds = groups + outbounds + [
-        {"type": "direct", "tag": "direct"},
-        {"type": "block", "tag": "block"},
-    ]
-
-    route_rules = list(routing_rules.get("rules") or [{"ip_is_private": True, "outbound": "direct"}])
-    route_block = {
-        "rules": route_rules,
-        "final": str(routing_rules.get("final") or "proxy"),
-        "auto_detect_interface": True,
+    final_ob = str((routing_rules or {}).get("final") or "proxy").strip().lower()
+    payload = {
+        "Name": "Angum",
+        "GlobalProxy": "true" if final_ob != "direct" else "false",
+        "RemoteDNSType": "DoH",
+        "RemoteDNSDomain": "https://1.1.1.1/dns-query",
+        "RemoteDNSIP": "1.1.1.1",
+        "DomesticDNSType": "UDP",
+        "DomesticDNSDomain": "1.1.1.1",
+        "DomesticDNSIP": "1.1.1.1",
+        "DirectSites": direct_sites,
+        "DirectIp": direct_ips,
+        "ProxySites": proxy_sites,
+        "ProxyIp": proxy_ips,
+        "BlockSites": block_sites,
+        "BlockIp": block_ips,
+        "DomainStrategy": "IPIfNonMatch",
     }
-    if routing_rules.get("rule_set"):
-        route_block["rule_set"] = routing_rules["rule_set"]
-
-    return {
-        "log": {"level": "warn"},
-        "dns": {
-            "servers": [
-                {"tag": "dns-remote", "address": "https://1.1.1.1/dns-query", "detour": "proxy"},
-                {"tag": "dns-direct", "address": "1.1.1.1", "detour": "direct"},
-            ],
-            "final": "dns-remote",
-        },
-        "inbounds": [
-            {
-                "type": "tun",
-                "tag": "tun-in",
-                "inet4_address": "172.19.0.1/30",
-                "mtu": 1280,
-                "auto_route": True,
-                "strict_route": True,
-                "stack": "system",
-                "sniff": True,
-            }
-        ],
-        "outbounds": all_outbounds,
-        "route": route_block,
-    }
+    raw_b64 = base64.b64encode(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).decode("ascii")
+    return f"happ://routing/onadd/{raw_b64}"
 
 
 def _render_app_redirect_html(app_name: str, deep_url: str, portal_url: str, pal: dict) -> str:
@@ -431,18 +305,17 @@ def write_nginx_subs_map(map_path: str) -> bool:
         return False
     map_conf = """# Auto-generated by Angum — Smart Subscription User-Agent Routing
 map $http_user_agent $angum_ua_variant {
-    default                                                     "sub.txt";
-    ~*(Throne|NekoRay)                                          "throne.json";
-    ~*Incy                                                      "incy.txt";
-    ~*(Karing|NekoBox|v2ray|Happ|sing-box|Clash|Mihomo|Exclave) "sub.txt";
-    ~*Mozilla                                                   "portal.html";
+    default                                                                    "sub.txt";
+    ~*Incy                                                                     "incy.txt";
+    ~*(Throne|NekoRay|Karing|NekoBox|v2ray|Happ|sing-box|Clash|Mihomo|Exclave) "sub.txt";
+    ~*Mozilla                                                                  "portal.html";
 }
 
 map $arg_format $angum_sub_file {
     default         $angum_ua_variant;
     "raw"           "sub.txt";
     "karing"        "sub.txt";
-    "throne"        "throne.json";
+    "throne"        "sub.txt";
     "incy"          "incy.txt";
     "portal"        "portal.html";
 }
@@ -610,7 +483,20 @@ def build_subscriptions_for_local_server(
                 if lnk:
                     of_links[entry] = lnk
 
+    xray_present = set()
+    if xray_conf and os.path.isfile(xray_conf):
+        try:
+            xcfg = json.load(open(xray_conf, "r", encoding="utf-8"))
+            for inb in xcfg.get("inbounds", []):
+                for xcl in (inb.get("settings") or {}).get("clients", []) or []:
+                    em = str(xcl.get("email", "") or "").strip()
+                    if em:
+                        xray_present.add(em)
+        except Exception:
+            pass
+
     throne_rules = load_client_routing_rules("throne", client_routing_dir, bundled_routing_dir)
+    routing_hdr = build_throne_routing_header(throne_rules)
     use_ua_map = write_nginx_subs_map(nginx_map)
 
     os.makedirs(subs_dir, exist_ok=True)
@@ -619,7 +505,7 @@ def build_subscriptions_for_local_server(
     valid_tokens = set()
     nginx_blocks = []
 
-    all_clients = sorted(set(awg_present) | set(naive_pass.keys()) | set(of_links.keys()))
+    all_clients = sorted(set(awg_present) | set(naive_pass.keys()) | set(of_links.keys()) | xray_present)
     for c in all_clients:
         m = meta.get(c, {})
         tok = str(m.get("sub_token", "") or "").strip()
@@ -703,7 +589,7 @@ def build_subscriptions_for_local_server(
             os.chmod(os.path.join(c_dir, "awg.vpn"), 0o640)
 
         # Clean legacy subscription files from older versions
-        for legacy_fn in ("singbox.json", "shadowrocket.txt", "incy.json"):
+        for legacy_fn in ("singbox.json", "shadowrocket.txt", "incy.json", "throne.json"):
             old_f = os.path.join(c_dir, legacy_fn)
             if os.path.exists(old_f):
                 try:
@@ -742,14 +628,7 @@ def build_subscriptions_for_local_server(
             f.write(sub_b64)
         os.chmod(os.path.join(c_dir, "sub.txt"), 0o640)
 
-        # 2. Throne Sing-box JSON (Naive + AWG 3.1 + client-routing/throne/rules.json)
-        throne_obj = build_throne_profile(c, nodes_list, throne_rules)
-        with open(os.path.join(c_dir, "throne.json"), "w", encoding="utf-8") as f:
-            json.dump(throne_obj, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.chmod(os.path.join(c_dir, "throne.json"), 0o640)
-
-        # 3. Incy Base64 URI subscription (VLESS XHTTP + AmneziaWG 3.1 amneziawg://)
+        # 2. Incy Base64 URI subscription (VLESS XHTTP + AmneziaWG 3.1 amneziawg://)
         incy_lines = build_incy_sub_lines(c, nodes_list)
         incy_b64 = base64.b64encode(("\n".join(incy_lines) + ("\n" if incy_lines else "")).encode("utf-8")).decode("ascii")
         with open(os.path.join(c_dir, "incy.txt"), "w", encoding="utf-8") as f:
@@ -789,7 +668,7 @@ def build_subscriptions_for_local_server(
               </div>
               <div class="row">
                 <button class="btn" data-copy="{html.escape(sub_url, quote=True)}" data-msg="Subscription URL copied" onclick="cpBtn(this)">Copy Subscription URL</button>
-                <button class="btn" data-copy="{html.escape(throne_url, quote=True)}" data-msg="Throne URL copied" onclick="cpBtn(this)">Throne (JSON)</button>
+                <button class="btn" data-copy="{html.escape(throne_url, quote=True)}" data-msg="Throne URL copied" onclick="cpBtn(this)">Throne (Base64)</button>
                 <button class="btn" data-copy="{html.escape(incy_url, quote=True)}" data-msg="Incy URL copied" onclick="cpBtn(this)">Incy (Base64)</button>
                 {sub_qr_btn}
               </div>
@@ -960,6 +839,7 @@ function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('o
             f"    add_header Profile-Title \"base64:{title_b64}\" always;\n"
             f"    add_header Profile-Update-Interval \"12\" always;\n"
             f"    add_header Subscription-Userinfo \"{userinfo_hdr}\" always;\n"
+            f"    add_header routing \"{routing_hdr}\" always;\n"
             f"    add_header Cache-Control \"no-store\" always;\n"
         )
         if use_ua_map:
@@ -991,10 +871,10 @@ function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('o
             f"    alias {c_dir}/portal.html;\n"
             f"}}\n"
             f"location = /s/{tok}/throne {{\n"
-            f"    default_type application/json;\n"
-            f"    add_header Content-Type \"application/json; charset=utf-8\" always;\n"
+            f"    default_type text/plain;\n"
+            f"    add_header Content-Type \"text/plain; charset=utf-8\" always;\n"
             f"{common_hdrs}"
-            f"    alias {c_dir}/throne.json;\n"
+            f"    alias {c_dir}/sub.txt;\n"
             f"}}\n"
             f"location = /s/{tok}/incy {{\n"
             f"    default_type text/plain;\n"

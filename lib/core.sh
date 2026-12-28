@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.9.5"
+        ANGUM_VERSION="v4.9.6"
     fi
 fi
 
@@ -1103,6 +1103,9 @@ self_update_angum() {
     done < <(find "$ANGUM_RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
 
     rm -rf "$tmp_upd_dir"
+    if [ "${ANGUM_TESTING:-0}" != "1" ] && [ -x "$SHORTCUT_BIN" ]; then
+        "$SHORTCUT_BIN" --post-update >/dev/null 2>&1 || true
+    fi
     _angum_emit_event "angum_updated" "$target_tag" "from:${ANGUM_VERSION}"
     _restart_bot_after_update
     echo -e " ${GREEN}Angum успешно обновлён: ${YELLOW}${ANGUM_VERSION}${GREEN} -> ${YELLOW}${target_tag}${NC}"

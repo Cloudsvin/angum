@@ -454,7 +454,7 @@ PY_V492_STRUCT
 
 @test "v4.9.3 regressions: status clients_unique_online deduplication, traffic_flush xray_month_dl marker, and hot-sync rmu-before-adu" {
     # 1. Verify setup_traffic_accounting uses xray_month_dl marker (not stale angum-limit-actions)
-    grep -q 'grep -q "sharing_guard_v1" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'grep -q "sharing_guard_v2" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
     ! grep -q 'grep -q "angum-limit-actions" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
 
     # 2. Verify status returns deduplicated clients_unique_online across AWG + Xray
@@ -537,5 +537,56 @@ SET
     grep -q 'json:"ips,omitempty"' "$ANGUM_ROOT/lib/naive.sh"
     grep -q 'header_up X-Real-IP {remote_host}' "$ANGUM_ROOT/lib/naive.sh"
     grep -q '/run/angum-xray-access.log' "$ANGUM_ROOT/lib/xray.sh"
-    grep -q 'sharing_guard_v1' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'sharing_guard_v2' "$ANGUM_ROOT/lib/clients.sh"
+}
+
+@test "v4.9.6 regressions: paused clients never count online, clear_ips resets recent_ips, sb-stack removed, --post-update & Xray log optional port" {
+    # 1. sb-stack must be rejected as unknown command
+    run angum_api_dispatch sb-stack system
+    [ "$status" -ne 0 ]
+
+    # 2. Pause bob while bob has fresh traffic timestamps -> online must be False in client-info AND clients_unique_online == 0 in status
+    python3 - "$WORKDIR/client_traffic.json" << 'PY_P_TR'
+import json, sys, time
+now = int(time.time())
+json.dump(dict(
+    schema=4, ym="2026-12", naive_boot_id="",
+    clients=dict(bob=dict(
+        awg_last_seen=now - 5, naive_last_seen=now - 5, naive_active=2, xray_last_seen=now - 5,
+        recent_ips={"1.1.1.1": now - 5, "2.2.2.2": now - 5, "3.3.3.3": now - 5},
+    ))
+), open(sys.argv[1], "w", encoding="utf-8"))
+PY_P_TR
+    sed -i 's|^# Client: bob$|# Client: bob [PAUSED]|' "$WG_CONF"
+    sed -i 's|^bob:|#PAUSED#bob:|' "$NAIVE_USERS"
+
+    run angum_api_dispatch client-info "bob"
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); c=d["client"]; assert d["ok"] and c["paused"] is True and c["online"] is False' "$output"
+
+    run angum_api_dispatch status
+    [ "$status" -eq 0 ]
+    python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["ok"] and d["clients_unique_online"] == 0' "$output"
+
+    # 3. _modify_client_traffic_db clear_ips empties recent_ips for bob
+    _modify_client_traffic_db "clear_ips" "bob"
+    python3 - "$WORKDIR/client_traffic.json" << 'PY_CLR_CHK'
+import json, sys
+db = json.load(open(sys.argv[1], encoding="utf-8"))
+assert db["clients"]["bob"]["recent_ips"] == {}
+PY_CLR_CHK
+
+    # 4. Verify traffic_flush.sh writes client_traffic.json AFTER clearing recent_ips on sharing_expired & supports optional port in Xray log
+    python3 - "$ANGUM_ROOT/lib/clients.sh" "$ANGUM_ROOT/lib/cli.sh" << 'PY_ORD_CHK'
+import re, sys
+cl = open(sys.argv[1], encoding="utf-8").read()
+cli = open(sys.argv[2], encoding="utf-8").read()
+i1 = cl.index('write_atomic "$WORKDIR/traffic_flush.sh"')
+i2 = cl.index("cat << 'EOF' > /etc/systemd/system/angum-traffic.service", i1)
+tf = cl[i1:i2]
+assert tf.index('c_tr["recent_ips"] = {}') < tf.index("os.replace(tmp_db, db_path)"), "db saved before recent_ips clear!"
+m1 = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[?[0-9a-fA-F.:]+\]?)(?::\d+)?\b.*?email:\s*(\S+)", "2026/12/28 12:00:00 from 8.8.8.8 accepted tcp:example.com:443 email: bob")
+assert m1 and m1.group(2) == "8.8.8.8" and m1.group(3) == "bob"
+assert "--post-update)" in cli
+PY_ORD_CHK
 }

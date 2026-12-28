@@ -278,7 +278,7 @@ _purge_system_core() {
           /etc/systemd/system/multi-user.target.wants/awg-quick@*.service \
           /etc/systemd/resolved.conf.d/99-fast-dns.conf \
           /run/angum-wg-probes.cache /run/angum-naive.sock \
-          /run/angum-naive-stats.json /run/angum-traffic.lock 2>/dev/null || true
+          /run/angum-naive-stats.json /run/angum-xray-access.log /run/angum-traffic.lock 2>/dev/null || true
     invalidate_exit_ip_cache
 
     if [ "$mode" = "uninstall" ]; then
@@ -460,6 +460,16 @@ handle_cli_args() {
         --rebuild-subs)
             rebuild_client_subscriptions
             exit $?
+            ;;
+        --post-update)
+            load_settings 2>/dev/null || true
+            if [ -f /etc/systemd/system/angum-traffic.timer ]; then
+                setup_traffic_accounting >/dev/null 2>&1 || true
+            fi
+            if [ -f "$NAIVE_CADDYFILE" ]; then
+                rebuild_client_subscriptions >/dev/null 2>&1 || true
+            fi
+            exit 0
             ;;
         --pause-auto)
             local _pc="${2:-}" _pr="${3:-quota}" _meta_pr=""

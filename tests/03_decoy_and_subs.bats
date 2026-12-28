@@ -214,24 +214,26 @@ PY_SYNC_TEST
     [ -f "$SUBS_DIR/.qr_cache.json" ]
 
     local tok_dir
-    tok_dir=$(dirname "$(find "$SUBS_DIR" -maxdepth 2 -name "throne.json" | head -n 1)")
-    [ -f "$tok_dir/throne.json" ]
+    tok_dir=$(dirname "$(find "$SUBS_DIR" -maxdepth 2 -name "sub.txt" | head -n 1)")
+    [ -f "$tok_dir/sub.txt" ]
     [ -f "$tok_dir/incy.txt" ]
+    [ ! -f "$tok_dir/throne.json" ]
     [ ! -f "$tok_dir/incy.json" ]
     [ ! -f "$tok_dir/shadowrocket.txt" ]
+    grep -q 'add_header routing "happ://routing/onadd/' "$NGINX_SUBS_INC"
 
-    python3 - "$tok_dir" "${ANGUM_ROOT}/py" << 'PY_CHK_SUBS'
-import base64, json, os, sys
-td, py_root = sys.argv[1:3]
+    python3 - "$tok_dir" "${ANGUM_ROOT}/py" "$NGINX_SUBS_INC" << 'PY_CHK_SUBS'
+import base64, json, os, re, sys
+td, py_root, ngx_inc = sys.argv[1:4]
 sys.path.insert(0, py_root)
 from decoy_personalize import generate_palette
 
-th = json.load(open(os.path.join(td, "throne.json"), encoding="utf-8"))
-ob_types = {o["type"] for o in th["outbounds"]}
-assert "naive" in ob_types and "wireguard" in ob_types and "selector" in ob_types
-wg_ob = next(o for o in th["outbounds"] if o["type"] == "wireguard")
-assert wg_ob["amnezia"]["jc"] == 6 and wg_ob["amnezia"]["s1"] == 18
-assert any("gosuslugi.ru" in r.get("domain_suffix", []) for r in th["route"]["rules"])
+# Verify `routing` HTTP header carries synced gosuslugi.ru direct rule for Throne/Happ
+inc_txt = open(ngx_inc, encoding="utf-8").read()
+m_rt = re.search(r'add_header routing "happ://routing/onadd/([A-Za-z0-9+/=]+)"', inc_txt)
+assert m_rt, "Missing Throne/Happ routing HTTP header in angum-subs.inc"
+rt_obj = json.loads(base64.b64decode(m_rt.group(1)).decode("utf-8"))
+assert "domain:gosuslugi.ru" in rt_obj["DirectSites"], f"Missing synced rule in routing header: {rt_obj}"
 
 inc_lines = base64.b64decode(open(os.path.join(td, "incy.txt")).read().strip()).decode("utf-8").splitlines()
 assert len(inc_lines) == 1 and inc_lines[0].startswith("amneziawg://"), f"Unexpected incy.txt: {inc_lines}"
@@ -385,33 +387,26 @@ AWG
     [ "$status" -eq 0 ]
 
     local tok_dir
-    tok_dir=$(dirname "$(find "$SUBS_DIR" -maxdepth 2 -name "throne.json" | head -n 1)")
+    tok_dir=$(dirname "$(find "$SUBS_DIR" -maxdepth 2 -name "sub.txt" | head -n 1)")
     [ -f "$tok_dir/open-karing.html" ]
     [ -f "$tok_dir/open-throne.html" ]
     [ -f "$tok_dir/open-incy.html" ]
+    [ ! -f "$tok_dir/throne.json" ]
     grep -q '/open/karing' "$NGINX_SUBS_INC"
     grep -q '/open/throne' "$NGINX_SUBS_INC"
     grep -q '/open/incy' "$NGINX_SUBS_INC"
+    grep -q 'alias .*/sub.txt;' "$NGINX_SUBS_INC"
+    ! grep -q 'throne.json' "$NGINX_SUBS_MAP"
 
     python3 - "$tok_dir" << 'PY_CHK_V495_SUBS'
 import base64, json, os, sys, urllib.parse
 td = sys.argv[1]
 
-th = json.load(open(os.path.join(td, "throne.json"), encoding="utf-8"))
-tags = {o["tag"]: o for o in th["outbounds"]}
-assert "Naive - main.example.org" in tags
-assert "XHTTP - api.example.org" in tags
-assert "XHTTP CDN - cdn.example.org" in tags
-assert "AWG - 1.2.3.4" in tags
-
-xr_d = tags["XHTTP - api.example.org"]
-assert xr_d["type"] == "vless" and xr_d["transport"]["type"] == "xhttp" and xr_d["transport"]["mode"] == "packet-up"
-assert xr_d["transport"]["path"] == "/api/v2/sync-112233"
-
-xr_c = tags["XHTTP CDN - cdn.example.org"]
-assert xr_c["type"] == "vless" and xr_c["transport"]["type"] == "xhttp" and xr_c["transport"]["path"] == "/api/v2/edge-445566"
-
 sub_lines = base64.b64decode(open(os.path.join(td, "sub.txt")).read().strip()).decode("utf-8").splitlines()
+assert any(l.startswith("naive+https://") for l in sub_lines)
+assert any(l.startswith("vless://") and "type=xhttp" in l and "api.example.org:443" in l for l in sub_lines)
+assert any(l.startswith("vless://") and "type=xhttp" in l and "cdn.example.org:443" in l for l in sub_lines)
+assert any(l.startswith("vpn://") for l in sub_lines)
 frags = [urllib.parse.unquote(l.split("#", 1)[1]) for l in sub_lines if "#" in l]
 assert "Naive - main.example.org" in frags
 assert "XHTTP - api.example.org" in frags

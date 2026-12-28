@@ -15,6 +15,42 @@ for pyf in "$ROOT_DIR"/py/*.py "$ROOT_DIR"/py/angum/*.py; do
     [ -f "$pyf" ] || continue
     python3 -m py_compile "$pyf"
 done
+python3 - "$ROOT_DIR/py/tg_bot.py" << 'PY_SIG_CHK'
+import ast, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+tree = ast.parse(src, filename=sys.argv[1])
+cls_sigs = {}
+for node in ast.walk(tree):
+    if isinstance(node, ast.ClassDef) and node.name in ("TelegramAPI", "AngumCLI"):
+        cls_sigs[node.name] = {}
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef):
+                args = [a.arg for a in item.args.args if a.arg != "self"]
+                kwonly = [a.arg for a in item.args.kwonlyargs]
+                cls_sigs[node.name][item.name] = (args, kwonly, item.args.kwarg is not None)
+errs = []
+for node in ast.walk(tree):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        mname = node.func.attr
+        v = node.func.value
+        tcls = None
+        if (isinstance(v, ast.Name) and v.id == "tg") or (isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == "self" and v.attr == "tg"):
+            tcls = "TelegramAPI"
+        elif isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == "self" and v.attr == "angum":
+            tcls = "AngumCLI"
+        if tcls and tcls in cls_sigs:
+            if mname not in cls_sigs[tcls]:
+                errs.append(f"L{node.lineno}: unknown method {tcls}.{mname}")
+            else:
+                args, kwonly, has_kw = cls_sigs[tcls][mname]
+                if not has_kw:
+                    for kw in node.keywords:
+                        if kw.arg and kw.arg not in args and kw.arg not in kwonly:
+                            errs.append(f"L{node.lineno}: invalid kwarg {kw.arg}= in {tcls}.{mname}()")
+if errs:
+    sys.stderr.write("[FAIL] tg_bot.py AST signature errors:\n  " + "\n  ".join(errs) + "\n")
+    sys.exit(1)
+PY_SIG_CHK
 
 echo "[3/6] Checking embedded Python & Bash heredocs in lib/*.sh..."
 python3 - "$ROOT_DIR" << 'PY_PREFLIGHT'
@@ -48,7 +84,7 @@ print(f"  OK: {py_cnt} Python heredocs, {sh_cnt} embedded Bash scripts")
 PY_PREFLIGHT
 
 echo "[4/6] Checking bundled decoy template (decoy/)..."
-for req in "decoy/index.html" "decoy/.decoy-template.json" "decoy/assets/css/cloud.css" "decoy/assets/svg/logo.svg" "client-routing/manifest.json" "client-routing/throne/rules.json" "client-routing/incy/rules.json"; do
+for req in "decoy/index.html" "decoy/.decoy-template.json" "decoy/assets/css/cloud.css" "decoy/assets/svg/logo.svg" "client-routing/manifest.json" "client-routing/throne/rules.json" "client-routing/incy/rules.json" "guides/manifest.json" "guides/android.md" "guides/ios.md" "guides/windows.md" "guides/macos.md" "guides/linux.md"; do
     if [ ! -f "$ROOT_DIR/$req" ]; then
         echo "[FAIL] Missing required decoy asset: $req" >&2
         exit 1

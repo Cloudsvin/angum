@@ -53,8 +53,8 @@ Angum объединяет несколько независимых сетев�
 | Протокол / Формат | Android | iOS / iPadOS | Windows / macOS / Linux |
 | :--- | :--- | :--- | :--- |
 | **AmneziaWG 3.1 (`.conf` / `vpn://`)** | AmneziaWG, AmneziaVPN | AmneziaWG, AmneziaVPN | AmneziaWG, AmneziaVPN |
-| **NaiveProxy (`naive+https://`)** | Exclave, NekoBox, Karing | Shadowrocket, Karing | Throne (Nekoray), Karing, Sing-box |
-| **Единая подписка (`/s/<token>`)** | Karing, NekoBox, Exclave | Karing, Shadowrocket | Karing, Throne (Nekoray) |
+| **NaiveProxy (`naive+https://`)** | Throne, Karing, NekoBox | Karing | Throne, Karing, Sing-box |
+| **Единая подписка (`/s/<token>`)** | Throne, Incy, Karing | Karing, Incy | Throne, Karing |
 | **OpenFlux (`openflux://`)** | OpenFlux Client | OpenFlux Client | OpenFlux Client |
 
 ---

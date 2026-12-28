@@ -45,6 +45,15 @@ elif mode == "clear_openflux":
                 c[k] = 0
         if "of_boot_id" in c:
             c["of_boot_id"] = ""
+elif mode == "clear_ips":
+    if arg:
+        c_rec = db.get("clients", {}).get(arg)
+        if isinstance(c_rec, dict):
+            c_rec["recent_ips"] = {}
+    else:
+        for c in db.get("clients", {}).values():
+            if isinstance(c, dict):
+                c["recent_ips"] = {}
 
 fd, tmp_p = tempfile.mkstemp(dir=os.path.dirname(db_path) or ".", prefix=".traffic.tmp.")
 try:
@@ -67,7 +76,7 @@ setup_traffic_accounting() {
     mkdir -p "$WORKDIR" "$NAIVE_DIR"
 
     if [ "$force" != "1" ] && [ -x "$WORKDIR/traffic_flush.sh" ] && \
-       grep -q "sharing_guard_v1" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
+       grep -q "sharing_guard_v2" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
        [ -f /etc/systemd/system/angum-traffic.timer ]; then
         return 0
     fi
@@ -153,7 +162,7 @@ if os.path.exists(db_path):
 
 clients = db["clients"]
 
-# sharing_guard_v1
+# sharing_guard_v2
 import ipaddress
 
 def ensure_client(c):
@@ -448,7 +457,7 @@ if os.path.isfile(xray_access_log):
                 xf.readline()
             tail_lines = xf.read().decode("utf-8", errors="ignore").splitlines()
         for xln in tail_lines:
-            m_ac = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[?[0-9a-fA-F.:]+\]?):\d+.*?email:\s*(\S+)", xln)
+            m_ac = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[?[0-9a-fA-F.:]+\]?)(?::\d+)?\b.*?email:\s*(\S+)", xln)
             if not m_ac:
                 continue
             ts_str, raw_ip, u_em = m_ac.group(1), m_ac.group(2), m_ac.group(3)
@@ -464,12 +473,6 @@ if os.path.isfile(xray_access_log):
                 xf_w.write("\n".join(keep) + ("\n" if keep else ""))
     except Exception:
         pass
-
-tmp_db = f"{db_path}.tmp.{os.getpid()}"
-with open(tmp_db, "w", encoding="utf-8") as f:
-    json.dump(db, f, indent=2, ensure_ascii=False)
-os.chmod(tmp_db, 0o600)
-os.replace(tmp_db, db_path)
 
 tot_dl = sum(c["awg_month_dl"] + c["naive_month_dl"] + c["xray_month_dl"] + c["of_month_dl"] for c in clients.values())
 tot_ul = sum(c["awg_month_ul"] + c["naive_month_ul"] + c["xray_month_ul"] + c["of_month_ul"] for c in clients.values())
@@ -590,6 +593,12 @@ if local_quota_enforce and os.path.exists(meta_path):
             os.replace(tmp_m, meta_path)
     except Exception:
         pass
+
+tmp_db = f"{db_path}.tmp.{os.getpid()}"
+with open(tmp_db, "w", encoding="utf-8") as f:
+    json.dump(db, f, indent=2, ensure_ascii=False)
+os.chmod(tmp_db, 0o600)
+os.replace(tmp_db, db_path)
 
 if actions:
     try:
@@ -1042,7 +1051,7 @@ _maybe_refresh_traffic_stats() {
     [ "${ANGUM_TESTING:-0}" = "1" ] && return 0
     [ "$EUID" -eq 0 ] || return 0
     if [ -f /etc/systemd/system/angum-traffic.timer ]; then
-        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v1" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v2" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
             setup_traffic_accounting "1" >/dev/null 2>&1 || true
         fi
     fi
@@ -1064,7 +1073,7 @@ get_monthly_traffic() {
     cur_ym=$(date +"%Y-%m")
     now_ts=$(date +%s)
 
-    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v1" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v2" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
         setup_traffic_accounting "1"
     fi
 
@@ -1993,6 +2002,7 @@ toggle_pause_client() {
         fi
         _set_client_meta_field "$target" "auto_paused_reason" "" >/dev/null 2>&1 || true
         _set_client_meta_field "$target" "auto_resume_at" "0" >/dev/null 2>&1 || true
+        _modify_client_traffic_db "clear_ips" "$target" >/dev/null 2>&1 || true
         if [ -f "$XRAY_CONF" ] && declare -F _provision_xray_for_client >/dev/null 2>&1; then
             _provision_xray_for_client "$target" >/dev/null 2>&1 || true
         fi

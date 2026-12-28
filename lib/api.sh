@@ -143,6 +143,7 @@ def clean(s):
     return s.strip()
 
 uniq_clients = set()
+paused_clients = set()
 if os.path.isfile(wg_conf_p):
     with open(wg_conf_p, "r", encoding="utf-8", errors="ignore") as f:
         for ln in f:
@@ -151,6 +152,8 @@ if os.path.isfile(wg_conf_p):
                 c = s.split(":", 1)[1].strip()
                 if c.endswith("[PAUSED]"):
                     c = c[:-8].strip()
+                    if c:
+                        paused_clients.add(c)
                 if c:
                     uniq_clients.add(c)
 if os.path.isdir(clients_dir):
@@ -168,15 +171,23 @@ if os.path.isfile(nv_users_p):
             u = s.split(":", 1)[0]
             if u.startswith("#PAUSED#"):
                 nv_tot += 1; nv_p += 1
-                uniq_clients.add(u[8:])
+                uname = u[8:]
+                uniq_clients.add(uname)
+                paused_clients.add(uname)
             elif not u.startswith("#"):
                 nv_tot += 1
                 uniq_clients.add(u)
 
 if os.path.isdir(of_dir):
     for entry in os.listdir(of_dir):
-        if os.path.isfile(os.path.join(of_dir, entry, "client.conf")):
+        cf_of = os.path.join(of_dir, entry, "client.conf")
+        if os.path.isfile(cf_of):
             uniq_clients.add(entry)
+            try:
+                if any(l.strip().startswith("OPENFLUX_PAUSED=") and "1" in l for l in open(cf_of, "r", encoding="utf-8", errors="ignore")):
+                    paused_clients.add(entry)
+            except Exception:
+                pass
 
 if xray_conf_p and os.path.isfile(xray_conf_p):
     try:
@@ -195,6 +206,8 @@ if tr_db_p and os.path.isfile(tr_db_p):
     try:
         tr_clients = json.load(open(tr_db_p, "r", encoding="utf-8")).get("clients", {})
         for cname, rec in tr_clients.items():
+            if cname in paused_clients:
+                continue
             if uniq_clients and cname not in uniq_clients:
                 continue
             if not isinstance(rec, dict):
@@ -222,6 +235,8 @@ if nv_stats_p and os.path.isfile(nv_stats_p):
         if pid > 0:
             os.kill(pid, 0)
             for u, rec in (ns.get("users") or {}).items():
+                if u in paused_clients:
+                    continue
                 if uniq_clients and u not in uniq_clients:
                     continue
                 if int(rec.get("active", 0) or 0) > 0 or (now_ts - int(rec.get("last_seen", 0) or 0)) <= 180:
@@ -229,9 +244,10 @@ if nv_stats_p and os.path.isfile(nv_stats_p):
     except Exception:
         pass
 
+active_clients_cnt = max(0, len(uniq_clients) - len(paused_clients))
 clients_online_cnt = max(len(uniq_online), int(awg_on or 0), int(xr_on or 0), int(of_on or 0))
-if len(uniq_clients) > 0 and clients_online_cnt > len(uniq_clients):
-    clients_online_cnt = len(uniq_clients)
+if len(uniq_clients) > 0 and clients_online_cnt > active_clients_cnt:
+    clients_online_cnt = active_clients_cnt
 
 dl_i, ul_i = int(dl_b or 0), int(ul_b or 0)
 res = {
@@ -404,7 +420,19 @@ if os.path.isdir(of_dir):
         if os.path.isfile(sl):
             of_links[entry] = open(sl, "r", encoding="utf-8", errors="ignore").read().strip()
 
-all_names = sorted(awg_set | set(naive_pass.keys()) | of_set)
+xray_set = set()
+if xray_conf and os.path.isfile(xray_conf):
+    try:
+        xcfg = json.load(open(xray_conf, "r", encoding="utf-8"))
+        for inb in xcfg.get("inbounds", []):
+            for xcl in (inb.get("settings") or {}).get("clients", []) or []:
+                em = str(xcl.get("email", "") or "").strip()
+                if em:
+                    xray_set.add(em)
+    except Exception:
+        pass
+
+all_names = sorted(awg_set | set(naive_pass.keys()) | of_set | xray_set)
 if single_target:
     if single_target not in all_names:
         print(json.dumps({"ok": False, "error": f"client '{single_target}' not found"}, ensure_ascii=False))
@@ -434,7 +462,8 @@ for c in target_names:
     nv_act = int(tr.get("naive_active", 0) or 0)
     of_act = int(tr.get("of_active", 0) or 0)
     last_seen = max(awg_ls, nv_ls, of_ls, xr_ls)
-    online = bool(
+    is_paused = bool(c in awg_paused or c in naive_paused or c in of_paused)
+    online = (not is_paused) and bool(
         (awg_ls > 0 and (now_ts - awg_ls) <= 180) or
         nv_act > 0 or (nv_ls > 0 and (now_ts - nv_ls) <= 180) or
         (xr_ls > 0 and (now_ts - xr_ls) <= 180) or
@@ -447,7 +476,7 @@ for c in target_names:
 
     rec = {
         "name": c,
-        "paused": bool(c in awg_paused or c in naive_paused or c in of_paused),
+        "paused": is_paused,
         "auto_paused_reason": str(m.get("auto_paused_reason", "") or ""),
         "online": online,
         "last_seen": last_seen,
@@ -1737,17 +1766,6 @@ _api_cmd_sb_torrent() {
     _api_cmd_sb_eng_info
 }
 
-_api_cmd_sb_stack() {
-    load_settings 2>/dev/null || true
-    case "${1:-}" in
-        system|mixed|gvisor) SB_TUN_STACK="$1" ;;
-        *) _api_json_err "allowed: system, mixed, gvisor"; return 1 ;;
-    esac
-    save_settings
-    reload_active_singbox >/dev/null 2>&1 || true
-    _api_cmd_sb_eng_info
-}
-
 _api_cmd_tunnel_opera() {
     local act="${1:-}" region="${2:-EU}"
     load_settings 2>/dev/null || true
@@ -2780,7 +2798,6 @@ angum_api_dispatch() {
         sb-dns)                 _api_cmd_sb_dns "$@" ;;
         sb-watchdog)            _api_cmd_sb_watchdog "$@" ;;
         sb-torrent)             _api_cmd_sb_torrent "$@" ;;
-        sb-stack)               _api_cmd_sb_stack "$@" ;;
         tunnel-opera)           _api_cmd_tunnel_opera "$@" ;;
         tunnel-psiphon)         _api_cmd_tunnel_psiphon "$@" ;;
         tunnel-warp)            _api_cmd_tunnel_warp "$@" ;;
