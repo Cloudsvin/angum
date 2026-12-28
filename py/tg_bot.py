@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.6)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.7)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -798,7 +798,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.9.6"))
+        ver = html.escape(str(d.get("version") or "v4.9.7"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -1017,15 +1017,10 @@ class AngumBot:
 
         if for_client_self:
             kb = [
-                [{"text": "🔗 Ссылки и подписка", "callback_data": f"me:links:{name}"},
-                 {"text": "📱 QR-коды", "callback_data": f"me:qrm:{name}"}],
+                [{"text": "🔗 Ссылки и подписки", "callback_data": f"me:links:{name}"}],
+                [{"text": "📖 Инструкции", "callback_data": "gd:menu:me"},
+                 {"text": "🔄 Обновить", "callback_data": f"me:v:{name}"}],
             ]
-            if c.get("awg_conf_path"):
-                kb.append([{"text": "📄 Скачать .conf (AmneziaWG)", "callback_data": f"me:conf:{name}"}])
-            kb.append([
-                {"text": "📖 Инструкции", "callback_data": "gd:menu:me"},
-                {"text": "🔄 Обновить", "callback_data": f"me:v:{name}"},
-            ])
             return "\n".join(lines), {"inline_keyboard": kb}
 
         pause_btn = (
@@ -1034,11 +1029,8 @@ class AngumBot:
             else {"text": "⏸ Пауза", "callback_data": f"c:pause:{name}"}
         )
         kb = [
-            [{"text": "🔗 Ссылки", "callback_data": f"c:links:{name}"},
-             {"text": "📱 QR-коды", "callback_data": f"c:qrm:{name}"}],
+            [{"text": "🔗 Ссылки и подписки", "callback_data": f"c:links:{name}"}],
         ]
-        if c.get("awg_conf_path"):
-            kb[0].append({"text": "📄 .conf", "callback_data": f"c:conf:{name}"})
 
         kb.extend([
             [pause_btn,
@@ -1055,39 +1047,39 @@ class AngumBot:
         ])
         return "\n".join(lines), {"inline_keyboard": kb}
 
-    def render_client_links_panel(self, name: str):
+    def render_client_links_panel(self, name: str, prefix: str = "c"):
         res = self.angum.api("client-info", name)
         if not res.get("ok"):
             return f"❌ Клиент <code>{html.escape(name)}</code> не найден.", self.ephemeral_kb()
         c = res["client"]
-        lines = [f"🔗 <b>Ссылки и подписки — {html.escape(name)}</b>\n"]
 
         app_btns = []
         if c.get("open_throne_url"):
             app_btns.append({"text": "📲 Открыть в Throne", "url": c["open_throne_url"]})
         if c.get("open_karing_url"):
             app_btns.append({"text": "📲 Открыть в Karing", "url": c["open_karing_url"]})
-        if c.get("open_incy_url") and (c.get("xray_direct_uri") or c.get("awg_conf_path")):
+        if c.get("open_incy_url") and (c.get("xray_direct_uri") or c.get("awg_conf_path") or c.get("awg_vpn_uri")):
             app_btns.append({"text": "📲 Открыть в Incy", "url": c["open_incy_url"]})
 
-        if app_btns:
-            lines.append("<i>Нажмите кнопку ниже для мгновенного импорта в VPN-клиент:</i>\n")
-
+        proto_btns = []
         if c.get("sub_url"):
-            lines.append(f"<b>Единая подписка (Karing / Throne / Incy):</b>\n<code>{html.escape(c['sub_url'])}</code>\n")
-        if c.get("portal_url"):
-            p_esc = html.escape(c["portal_url"], quote=True)
-            lines.append(f"<b>Веб-карточка:</b> <a href=\"{p_esc}\">Открыть в браузере</a>\n<code>{html.escape(c['portal_url'])}</code>\n")
+            proto_btns.append({"text": "📋 Единая подписка", "callback_data": f"{prefix}:qr:{name}:sub"})
         if c.get("naive_uri"):
-            lines.append(f"<b>NaiveProxy:</b>\n<code>{html.escape(c['naive_uri'])}</code>\n")
+            proto_btns.append({"text": "📋 NaiveProxy", "callback_data": f"{prefix}:qr:{name}:naive"})
         if c.get("xray_direct_uri"):
-            lines.append(f"<b>Xray VLESS XHTTP (Direct):</b>\n<code>{html.escape(c['xray_direct_uri'])}</code>\n")
+            proto_btns.append({"text": "📋 Xray VLESS XHTTP", "callback_data": f"{prefix}:qr:{name}:xray"})
         if c.get("xray_cdn_uri"):
-            lines.append(f"<b>Xray VLESS XHTTP (CDN):</b>\n<code>{html.escape(c['xray_cdn_uri'])}</code>\n")
+            proto_btns.append({"text": "📋 Xray CDN", "callback_data": f"{prefix}:qr:{name}:xray_cdn"})
         if c.get("awg_vpn_uri"):
-            lines.append(f"<b>AmneziaVPN (vpn://):</b>\n<code>{html.escape(c['awg_vpn_uri'])}</code>\n")
+            proto_btns.append({"text": "📋 AmneziaVPN", "callback_data": f"{prefix}:qr:{name}:awg_vpn"})
         if c.get("openflux_uri"):
-            lines.append(f"<b>OpenFlux:</b>\n<code>{html.escape(c['openflux_uri'])}</code>\n")
+            proto_btns.append({"text": "📋 OpenFlux", "callback_data": f"{prefix}:qr:{name}:openflux"})
+
+        lines = [f"🔗 <b>Ссылки и подписки — {html.escape(name)}</b>"]
+        if app_btns or proto_btns or c.get("portal_url"):
+            lines.append("\n<i>Выберите приложение для мгновенного импорта или протокол для получения ссылки и QR-кода:</i>")
+        else:
+            lines.append("\n⚠️ У клиента пока нет активных ссылок подключения.")
 
         kb_rows = []
         if app_btns:
@@ -1095,6 +1087,8 @@ class AngumBot:
                 kb_rows.append(app_btns[idx:idx + 2])
         if c.get("portal_url"):
             kb_rows.append([{"text": "🌐 Открыть веб-карточку", "url": c["portal_url"]}])
+        for pb in proto_btns:
+            kb_rows.append([pb])
         kb_rows.append([{"text": "✖️ Закрыть", "callback_data": "ep:del"}])
         return "\n".join(lines), {"inline_keyboard": kb_rows}
 
@@ -2480,42 +2474,10 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "links":
                 self.clear_ephemeral(chat_id)
-                l_txt, l_kb = self.render_client_links_panel(c_name)
+                l_txt, l_kb = self.render_client_links_panel(c_name, prefix="me")
                 r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb)
                 self.track_ephemeral(chat_id, r)
-            elif act == "conf":
-                self.clear_ephemeral(chat_id)
-                self._send_awg_conf(chat_id, c_name)
-            elif act == "qrm":
-                self.clear_ephemeral(chat_id)
-                c_res = self.angum.api("client-info", c_name)
-                ci = c_res.get("client", {}) if c_res.get("ok") else {}
-                q_rows = []
-                row1 = []
-                if ci.get("sub_url"):
-                    row1.append({"text": "🔗 Подписка", "callback_data": f"me:qr:{c_name}:sub"})
-                if ci.get("naive_uri"):
-                    row1.append({"text": "🌐 NaiveProxy", "callback_data": f"me:qr:{c_name}:naive"})
-                if row1:
-                    q_rows.append(row1)
-                row2 = []
-                if ci.get("xray_direct_uri"):
-                    row2.append({"text": "🛰 Xray XHTTP", "callback_data": f"me:qr:{c_name}:xray"})
-                if ci.get("xray_cdn_uri"):
-                    row2.append({"text": "☁️ Xray CDN", "callback_data": f"me:qr:{c_name}:xray_cdn"})
-                if row2:
-                    q_rows.append(row2)
-                row3 = []
-                if ci.get("awg_vpn_uri"):
-                    row3.append({"text": "🟣 AmneziaVPN (vpn://)", "callback_data": f"me:qr:{c_name}:awg_vpn"})
-                if ci.get("awg_conf_path"):
-                    row3.append({"text": "📄 AWG .conf", "callback_data": f"me:qr:{c_name}:awg_conf"})
-                if row3:
-                    q_rows.append(row3)
-                q_rows.append([{"text": "⬅️ Назад", "callback_data": f"me:v:{c_name}"}])
-                self.tg.edit_message(chat_id, msg_id, f"📱 <b>QR-коды — <code>{html.escape(c_name)}</code></b>\nВыберите протокол:", reply_markup={"inline_keyboard": q_rows})
             elif act == "qr":
-                self.clear_ephemeral(chat_id)
                 qtype = parts[3] if len(parts) > 3 else "sub"
                 self._send_client_qr(chat_id, c_name, qtype)
             return
@@ -2668,25 +2630,9 @@ class AngumBot:
                 txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "links":
-                l_txt, l_kb = self.render_client_links_panel(c_name)
+                l_txt, l_kb = self.render_client_links_panel(c_name, prefix="c")
                 r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb)
                 self.track_ephemeral(chat_id, r)
-            elif act == "conf":
-                self._send_awg_conf(chat_id, c_name)
-            elif act == "qrm":
-                kb = {
-                    "inline_keyboard": [
-                        [{"text": "🔗 Подписка", "callback_data": f"c:qr:{c_name}:sub"},
-                         {"text": "📄 AWG .conf", "callback_data": f"c:qr:{c_name}:awg_conf"}],
-                        [{"text": "🟣 AmneziaVPN (vpn://)", "callback_data": f"c:qr:{c_name}:awg_vpn"},
-                         {"text": "🌐 NaiveProxy", "callback_data": f"c:qr:{c_name}:naive"}],
-                        [{"text": "🛰 Xray XHTTP", "callback_data": f"c:qr:{c_name}:xray"},
-                         {"text": "☁️ Xray CDN", "callback_data": f"c:qr:{c_name}:xray_cdn"}],
-                        [{"text": "⚡ OpenFlux", "callback_data": f"c:qr:{c_name}:openflux"},
-                         {"text": "⬅️ Назад", "callback_data": f"c:v:{c_name}"}],
-                    ]
-                }
-                self.tg.edit_message(chat_id, msg_id, f"📱 <b>QR-коды для <code>{html.escape(c_name)}</code></b>\nВыберите тип:", reply_markup=kb)
             elif act == "qr":
                 qtype = parts[3] if len(parts) > 3 else "sub"
                 self._send_client_qr(chat_id, c_name, qtype)
@@ -3756,25 +3702,6 @@ class AngumBot:
         txt, kb = self.render_routing_constructor(uid, fresh_data=res)
         self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
 
-    def _send_awg_conf(self, chat_id: int, c_name: str) -> None:
-        res = self.angum.api("client-info", c_name)
-        if not res.get("ok"):
-            r = self.tg.send_message(chat_id, "❌ Конфигурация не найдена.", reply_markup=self.ephemeral_kb())
-            self.track_ephemeral(chat_id, r)
-            return
-        conf_p = res["client"].get("awg_conf_path", "")
-        if conf_p and os.path.isfile(conf_p):
-            r = self.tg.send_document(
-                chat_id, conf_p,
-                caption=f"📄 Конфигурация AmneziaWG 3.1 для <b>{html.escape(c_name)}</b>",
-                filename=f"{c_name}.conf",
-                reply_markup=self.ephemeral_kb(),
-            )
-            self.track_ephemeral(chat_id, r)
-        else:
-            r = self.tg.send_message(chat_id, "⚠️ У клиента нет файла AmneziaWG (.conf).", reply_markup=self.ephemeral_kb())
-            self.track_ephemeral(chat_id, r)
-
     def _send_client_qr(self, chat_id: int, c_name: str, qtype: str) -> None:
         res = self.angum.api("client-info", c_name)
         if not res.get("ok"):
@@ -3783,42 +3710,64 @@ class AngumBot:
             return
         c = res["client"]
         payload = ""
-        cap = ""
+        title = ""
         if qtype == "sub":
-            payload = c.get("sub_url") or c.get("naive_uri") or c.get("awg_vpn_uri") or ""
-            cap = f"📱 Единая подписка — <b>{html.escape(c_name)}</b>"
-        elif qtype == "awg_vpn":
-            payload = c.get("awg_vpn_uri") or ""
-            cap = f"📱 AmneziaVPN (vpn://) — <b>{html.escape(c_name)}</b>"
-        elif qtype == "awg_conf":
-            cp = c.get("awg_conf_path", "")
-            if cp and os.path.isfile(cp):
-                payload = open(cp, "r", encoding="utf-8", errors="ignore").read()
-            cap = f"📱 AmneziaWG (.conf) — <b>{html.escape(c_name)}</b>"
+            payload = c.get("sub_url") or ""
+            title = f"🔗 <b>Единая подписка</b> — <code>{html.escape(c_name)}</code>"
         elif qtype == "naive":
             payload = c.get("naive_uri") or ""
-            cap = f"📱 NaiveProxy — <b>{html.escape(c_name)}</b>"
+            title = f"🌐 <b>NaiveProxy</b> — <code>{html.escape(c_name)}</code>"
         elif qtype == "xray":
             payload = c.get("xray_direct_uri") or ""
-            cap = f"📱 Xray XHTTP (Direct) — <b>{html.escape(c_name)}</b>"
+            title = f"🛰 <b>Xray VLESS XHTTP</b> — <code>{html.escape(c_name)}</code>"
         elif qtype == "xray_cdn":
             payload = c.get("xray_cdn_uri") or ""
-            cap = f"📱 Xray XHTTP (CDN) — <b>{html.escape(c_name)}</b>"
+            title = f"☁️ <b>Xray VLESS XHTTP (CDN)</b> — <code>{html.escape(c_name)}</code>"
+        elif qtype == "awg_vpn":
+            payload = c.get("awg_vpn_uri") or ""
+            title = f"🟣 <b>AmneziaVPN</b> — <code>{html.escape(c_name)}</code>"
         elif qtype == "openflux":
             payload = c.get("openflux_uri") or ""
-            cap = f"📱 OpenFlux — <b>{html.escape(c_name)}</b>"
+            title = f"⚡ <b>OpenFlux</b> — <code>{html.escape(c_name)}</code>"
 
         if not payload:
-            r = self.tg.send_message(chat_id, f"⚠️ Данные для QR ({html.escape(qtype)}) отсутствуют у клиента <code>{html.escape(c_name)}</code>.", reply_markup=self.ephemeral_kb())
+            r = self.tg.send_message(
+                chat_id,
+                f"⚠️ Ссылка ({html.escape(qtype)}) отсутствует у клиента <code>{html.escape(c_name)}</code>.",
+                reply_markup=self.ephemeral_kb(),
+            )
             self.track_ephemeral(chat_id, r)
             return
+
+        full_msg = f"{title}\n\n<code>{html.escape(payload)}</code>"
         png = self.angum.make_qr_png(payload)
+
         if not png:
-            r = self.tg.send_message(chat_id, f"⚠️ Не удалось сгенерировать QR (проверьте qrencode).\n<code>{html.escape(payload)}</code>", reply_markup=self.ephemeral_kb())
+            r = self.tg.send_message(chat_id, full_msg, reply_markup=self.ephemeral_kb())
             self.track_ephemeral(chat_id, r)
             return
-        r = self.tg.send_photo_bytes(chat_id, png, caption=cap, filename=f"{c_name}_{qtype}.png", reply_markup=self.ephemeral_kb())
-        self.track_ephemeral(chat_id, r)
+
+        # Universal Telegram photo caption limit check (1024 chars) for ALL protocols (XHTTP, AmneziaVPN, etc.)
+        if len(full_msg) <= 1000:
+            r = self.tg.send_photo_bytes(
+                chat_id,
+                png,
+                caption=full_msg,
+                filename=f"{c_name}_{qtype}.png",
+                reply_markup=self.ephemeral_kb(),
+            )
+            self.track_ephemeral(chat_id, r)
+        else:
+            r_qr = self.tg.send_photo_bytes(
+                chat_id,
+                png,
+                caption=title,
+                filename=f"{c_name}_{qtype}.png",
+                reply_markup=self.ephemeral_kb(),
+            )
+            self.track_ephemeral(chat_id, r_qr)
+            r_txt = self.tg.send_message(chat_id, full_msg, reply_markup=self.ephemeral_kb())
+            self.track_ephemeral(chat_id, r_txt)
 
     def _safe_handle_update(self, upd: dict) -> None:
         try:

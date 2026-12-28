@@ -236,7 +236,7 @@ assert any(b.get("callback_data") == "ep:del" for r in delivered[0]["reply_marku
 PY_TEST_NOTIFY
 }
 
-@test "v4.9.6+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+@test "v4.9.7+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
@@ -301,7 +301,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.6", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.9.7", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
@@ -353,7 +353,7 @@ bot.angum.api = fake_api
 # 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.9.6" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.9.7" in o_txt
 assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
 assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
@@ -434,7 +434,7 @@ assert any("Инженерные настройки Sing-box" in txt for _, _, t
 PY_TEST_V485
 }
 
-@test "v4.9.6 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
+@test "v4.9.7 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$ANGUM_BOT_EPHEMERAL" << 'PY_TEST_V488'
 import http.server, importlib.util, json, os, subprocess, sys, threading, time
 
@@ -469,7 +469,7 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTG)
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{srv.server_address[1]}", ANGUM_BOT_EPHEMERAL=eph_path)
-ev = json.dumps({"event": "angum_updated", "target": "v4.9.6", "detail": "from:v4.8.7"})
+ev = json.dumps({"event": "angum_updated", "target": "v4.9.7", "detail": "from:v4.8.7"})
 r = subprocess.run([sys.executable, bot_py, "--notify", ev, "--config", bot_conf], env=env, capture_output=True, text=True)
 srv.shutdown()
 
@@ -495,7 +495,7 @@ bot.angum.api = lambda *a, **kw: (
                  traffic=dict(dl_bytes=100, ul_bytes=50, total_bytes=150, awg_bytes=150, naive_bytes=0, openflux_bytes=0)),
             dict(name="bob", paused=False, online=False, last_seen=0, limit_gb=0, expire_date="",
                  traffic=dict(dl_bytes=200, ul_bytes=100, total_bytes=300, awg_bytes=0, naive_bytes=300, openflux_bytes=0)),
-        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.6", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
+        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.7", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(awg=dict(installed=True, active=True), naive=dict(installed=True, active=True), openflux=dict(installed=False)))
     )
@@ -518,7 +518,7 @@ assert "\n\n2. " in st_txt, f"Expected blank line before client 2 in stats:\n{st
 PY_TEST_V488
 }
 
-@test "v4.9.6 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
+@test "v4.9.7 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V490'
 import importlib.util, json, sys
 
@@ -544,7 +544,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.6", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
+            ok=True, version="v4.9.7", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(
                 awg=dict(installed=True, active=True),
@@ -590,8 +590,10 @@ assert "Xray XHTTP:" in txt1 and "(+CDN)" in txt1
 bot.handle_callback({"id": "c1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "xr:guide"})
 assert any("Yandex / Selectel CDN" in t and "KeySecret999" in t for _, _, t, _ in edited)
 
-links_txt = bot.render_client_links_text("ivan")
-assert "Xray VLESS XHTTP (Direct)" in links_txt and "Xray VLESS XHTTP (CDN)" in links_txt
+links_txt, links_kb = bot.render_client_links_panel("ivan")
+links_cbs = [b.get("callback_data", "") for r in links_kb["inline_keyboard"] for b in r]
+assert "c:qr:ivan:xray" in links_cbs and "c:qr:ivan:xray_cdn" in links_cbs
+assert "vless://" not in links_txt and "naive+https://" not in links_txt
 
 # 4. Log menu contains Xray (XHTTP) button
 edited.clear()
@@ -623,7 +625,7 @@ assert "✅ Включён" in card_txt and "🟢 Активен" not in card_tx
 PY_TEST_V490
 }
 
-@test "v4.9.6 bot: UDP GRO toggle in AWG menu, Anti-Sharing menu & Owner ACL, and sharing alert notifications" {
+@test "v4.9.7 bot: UDP GRO toggle in AWG menu, Anti-Sharing menu & Owner ACL, and sharing alert notifications" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V494'
 import importlib.util, json, sys
 
@@ -696,7 +698,7 @@ finally:
 PY_TEST_V494
 }
 
-@test "v4.9.6 bot: no notes/TUN-stack UI, Speedtest in Maintenance (Owner-only), client cabinet QR submenu + 1-tap links, Owner-only Delete button on bind alerts, and GitHub Guides" {
+@test "v4.9.7 bot: no notes/TUN-stack UI, Speedtest in Maintenance (Owner-only), compact Links panel with protocol QR/link buttons + 1-tap links (no separate QR menu / .conf), Owner-only Delete button on bind alerts, and GitHub Guides" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "${ANGUM_ROOT}" << 'PY_TEST_V495'
 import http.server, importlib.util, json, os, sys, threading
 
@@ -769,26 +771,58 @@ assert len(owner_alerts) == 1 and "привязал Telegram" in owner_alerts[0]
 assert any(b.get("callback_data") == "ep:del" for r in owner_alerts[0][2]["reply_markup"]["inline_keyboard"] for b in r)
 assert len(admin_alerts) == 0
 
-# 3. Client personal menu: QR submenu (sub, naive, xray, xray_cdn, awg) & 1-tap URL buttons in Links
+# 3. Client & Admin cards have NO separate QR menu and NO .conf button; compact Links panel has 1-tap URLs + protocol QR/link buttons
+assert not any("qrm" in b.get("callback_data", "") or ":conf:" in b.get("callback_data", "") for r in kb_o["inline_keyboard"] for b in r)
 card_me, kb_me = bot.render_client_card("pixel", for_client_self=True)
 me_cbs = [b["callback_data"] for r in kb_me["inline_keyboard"] for b in r]
-assert "me:qrm:pixel" in me_cbs and "me:links:pixel" in me_cbs and "gd:menu:me" in me_cbs
+assert "me:links:pixel" in me_cbs and "gd:menu:me" in me_cbs
+assert not any("qrm" in c or ":conf:" in c for c in me_cbs), f"Unexpected qrm/conf in client menu: {me_cbs}"
 
-edited.clear()
-bot.handle_callback({"id": "c_qrm", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 5}, "data": "me:qrm:pixel"})
-qr_cbs = [b["callback_data"] for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
-for must_qr in ("me:qr:pixel:sub", "me:qr:pixel:naive", "me:qr:pixel:xray", "me:qr:pixel:awg_vpn"):
-    assert must_qr in qr_cbs, f"Missing {must_qr} in client QR menu: {qr_cbs}"
-
+client_obj["openflux_uri"] = "openflux://test-secret-uri"
 sent.clear()
 bot.handle_callback({"id": "c_lnk", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 5}, "data": "me:links:pixel"})
 lnk_txt, lnk_kb = sent[-1][1], sent[-1][2]["reply_markup"]["inline_keyboard"]
 urls = [b["url"] for r in lnk_kb for b in r if "url" in b]
+cbs_lnk = [b["callback_data"] for r in lnk_kb for b in r if "callback_data" in b]
 assert "https://main.ex.org/s/tok/open/throne" in urls
 assert "https://main.ex.org/s/tok/open/karing" in urls
 assert "https://main.ex.org/s/tok/open/incy" in urls
 assert "https://main.ex.org/s/tok/portal" in urls
-assert "https://main.ex.org/s/tok" in lnk_txt and "NaiveProxy" in lnk_txt and "Xray VLESS XHTTP" in lnk_txt
+for must_p in ("me:qr:pixel:sub", "me:qr:pixel:naive", "me:qr:pixel:xray", "me:qr:pixel:xray_cdn", "me:qr:pixel:awg_vpn", "me:qr:pixel:openflux"):
+    assert must_p in cbs_lnk, f"Missing {must_p} in Links panel: {cbs_lnk}"
+for forbidden_raw in ("https://", "naive+https://", "vless://", "vpn://", "openflux://", "Веб-карточка"):
+    assert forbidden_raw not in lnk_txt, f"Raw link/duplicate leaked into compact Links panel: {forbidden_raw}"
+
+# 3b. Universal QR + link delivery: short link -> 1 photo with link in caption; long (>1000 chars) XHTTP & AmneziaVPN -> QR photo + separate link message
+photos = []
+bot.tg.send_photo_bytes = lambda cid, png, caption="", filename="qr.png", reply_markup=None: (photos.append((cid, caption, reply_markup)), {"ok": True, "result": {"message_id": 200 + len(photos)}})[1]
+bot.angum.make_qr_png = lambda payload: b"PNGDATA"
+
+# Short NaiveProxy -> single photo message containing both QR and copyable <code> link
+sent.clear(); photos.clear()
+bot.handle_callback({"id": "c_p_nv", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 5}, "data": "me:qr:pixel:naive"})
+assert len(photos) == 1 and len(sent) == 0
+assert "<code>naive+https://pixel:pw@main.ex.org:443?padding=true#Naive%20-%20main.ex.org</code>" in photos[0][1]
+
+# Long XHTTP (>1000 chars) -> 1 QR photo with short title + 1 text message with full <code> link, both tracked ephemeral
+long_xhttp = "vless://u@api.ex.org:443?type=xhttp&extra=" + ("A" * 1100) + "#XHTTP%20-%20api.ex.org"
+client_obj["xray_direct_uri"] = long_xhttp
+sent.clear(); photos.clear()
+bot.handle_callback({"id": "c_p_xr", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 5}, "data": "me:qr:pixel:xray"})
+assert len(photos) == 1 and len(sent) == 1
+assert len(photos[0][1]) <= 1000 and "Xray VLESS XHTTP" in photos[0][1]
+import html as _h
+assert _h.escape(long_xhttp) in sent[0][1]
+assert 201 in bot.ephemeral_msgs.get(555, [])
+
+# Long AmneziaVPN (>1000 chars) -> same split mechanism
+long_vpn = "vpn://" + ("B" * 1200)
+client_obj["awg_vpn_uri"] = long_vpn
+sent.clear(); photos.clear()
+bot.handle_callback({"id": "c_p_awg", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 5}, "data": "me:qr:pixel:awg_vpn"})
+assert len(photos) == 1 and len(sent) == 1
+assert len(photos[0][1]) <= 1000 and "AmneziaVPN" in photos[0][1]
+assert long_vpn in sent[0][1]
 
 # 4. Guides menu & 5 platforms + GitHub sync
 edited.clear()
@@ -820,7 +854,7 @@ srv.shutdown()
 assert s_res["ok"] and len(s_res["updated"]) == 5
 assert "Updated Guide" in open(os.path.join(cache_d, "android.md"), encoding="utf-8").read()
 
-# 5. Regression v4.9.6: verify me:links & c:links work against REAL TelegramAPI.send_message signature (no invalid kwargs!)
+# 5. Regression v4.9.7: verify me:links & c:links work against REAL TelegramAPI.send_message signature (no invalid kwargs!)
 real_calls = []
 bot.tg.send_message = mod.TelegramAPI.send_message.__get__(bot.tg, mod.TelegramAPI)
 bot.tg.call = lambda method, params=None, timeout=15: (real_calls.append((method, params)), {"ok": True, "result": {"message_id": 99}})[1]
