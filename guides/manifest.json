@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "updated_at": "2026-12-28",
+  "platforms": {
+    "android": {
+      "title": "Android (Throne / Incy)",
+      "file": "android.md"
+    },
+    "ios": {
+      "title": "iPhone / iOS (Karing / Incy)",
+      "file": "ios.md"
+    },
+    "windows": {
+      "title": "Windows (Throne)",
+      "file": "windows.md"
+    },
+    "macos": {
+      "title": "macOS (Throne)",
+      "file": "macos.md"
+    },
+    "linux": {
+      "title": "Linux (Throne)",
+      "file": "linux.md"
+    }
+  }
+}

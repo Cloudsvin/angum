@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.9.4).
+Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.9.5).
 Builds per-client static subscription artifacts served by Nginx:
   - /s/<tok>              -> Auto-selected by User-Agent / ?format= (Karing, Throne, Incy, Browser Portal)
   - /s/<tok>/portal       -> Standalone HTML portal styled to match decoy palette with cached SVG QR codes
@@ -157,8 +157,8 @@ def make_xray_vless_uri(
         ("extra", json.dumps(extra, separators=(",", ":"))),
     ]
     q = urllib.parse.urlencode(params, safe="")
-    prefix = "XHTTP-CDN" if kind == "cdn" else "XHTTP"
-    lbl = f"{prefix}-{node_label}-{client_name}" if node_label else f"{prefix}-{client_name}"
+    prefix = "XHTTP CDN" if kind == "cdn" else "XHTTP"
+    lbl = f"{prefix} - {domain}"
     frag = urllib.parse.quote(lbl, safe="-_.")
     return f"vless://{xray_uuid}@{domain}:{int(port or 443)}?{q}#{frag}"
 
@@ -183,8 +183,9 @@ def build_incy_sub_lines(client_name: str, nodes: list) -> list:
             lines.append(node["xray_cdn_uri"])
         raw_awg = node.get("awg_conf_raw", "")
         if raw_awg:
-            n_lbl = node.get("label") or f"node{idx + 1}"
-            lbl = f"AWG-{n_lbl}-{client_name}" if n_lbl else f"AWG-{client_name}"
+            awg_ep = ((node.get("awg_parsed") or {}).get("endpoint") or "").strip()
+            ep_lbl = awg_ep or node.get("label") or f"node{idx + 1}"
+            lbl = f"AWG - {ep_lbl}"
             awg_u = make_incy_awg_uri(raw_awg, lbl)
             if awg_u:
                 lines.append(awg_u)
@@ -193,20 +194,26 @@ def build_incy_sub_lines(client_name: str, nodes: list) -> list:
 
 def build_throne_profile(client_name: str, nodes: list, routing_rules: dict) -> dict:
     """
-    Generate Sing-box JSON profile for Throne (supports NaiveProxy + AmneziaWG 3.1 + client routing).
+    Generate Sing-box JSON profile for Throne (supports NaiveProxy + Xray VLESS XHTTP + AmneziaWG 3.1 + client routing).
     Works identically for 1 local node (standalone) and N remote nodes (multi-node cluster).
     """
     outbounds = []
     node_tags = []
+    used_tags = set()
+
+    def _uniq_tag(base: str) -> str:
+        t = base
+        n = 2
+        while t in used_tags:
+            t = f"{base} ({n})"
+            n += 1
+        used_tags.add(t)
+        return t
 
     for idx, node in enumerate(nodes):
-        n_id = node.get("id") or f"node{idx + 1}"
-        n_lbl = node.get("label") or n_id
-        tag_base = re.sub(r"[^a-zA-Z0-9_-]", "-", f"{n_id}").strip("-") or f"n{idx + 1}"
-
         # 1. NaiveProxy outbound (HTTP/2 TLS)
         if node.get("naive_domain") and node.get("naive_user") and node.get("naive_pass"):
-            tag = f"naive-{tag_base}"
+            tag = _uniq_tag(f"Naive - {node['naive_domain']}")
             outbounds.append({
                 "type": "naive",
                 "tag": tag,
@@ -221,10 +228,74 @@ def build_throne_profile(client_name: str, nodes: list, routing_rules: dict) -> 
             })
             node_tags.append(tag)
 
-        # 2. AmneziaWG 3.1 outbound (WireGuard + AWG 3.1 extensions)
+        # 2. Xray VLESS + XHTTP (Direct)
+        x_uid = str(node.get("xray_uuid") or "").strip()
+        x_dom = str(node.get("xray_domain") or "").strip()
+        x_path = str(node.get("xray_path") or "").strip()
+        if x_uid and x_dom and x_path:
+            p = x_path if x_path.startswith("/") else "/" + x_path
+            x_mode = str(node.get("xray_mode") or "packet-up").strip()
+            if x_mode not in ("packet-up", "auto", "stream-up", "stream-one"):
+                x_mode = "packet-up"
+            tag = _uniq_tag(f"XHTTP - {x_dom}")
+            outbounds.append({
+                "type": "vless",
+                "tag": tag,
+                "server": x_dom,
+                "server_port": int(node.get("xray_port", 443) or 443),
+                "uuid": x_uid,
+                "tls": {
+                    "enabled": True,
+                    "server_name": x_dom,
+                    "alpn": ["h2"],
+                    "utls": {
+                        "enabled": True,
+                        "fingerprint": "chrome",
+                    },
+                },
+                "transport": {
+                    "type": "xhttp",
+                    "host": x_dom,
+                    "path": p,
+                    "mode": x_mode,
+                },
+            })
+            node_tags.append(tag)
+
+        # 3. Xray VLESS + XHTTP (CDN)
+        xc_dom = str(node.get("xray_cdn_domain") or "").strip()
+        xc_path = str(node.get("xray_cdn_path") or "").strip()
+        if x_uid and xc_dom and xc_path:
+            cp = xc_path if xc_path.startswith("/") else "/" + xc_path
+            tag = _uniq_tag(f"XHTTP CDN - {xc_dom}")
+            outbounds.append({
+                "type": "vless",
+                "tag": tag,
+                "server": xc_dom,
+                "server_port": 443,
+                "uuid": x_uid,
+                "tls": {
+                    "enabled": True,
+                    "server_name": xc_dom,
+                    "alpn": ["h2", "http/1.1"],
+                    "utls": {
+                        "enabled": True,
+                        "fingerprint": "chrome",
+                    },
+                },
+                "transport": {
+                    "type": "xhttp",
+                    "host": xc_dom,
+                    "path": cp,
+                    "mode": "packet-up",
+                },
+            })
+            node_tags.append(tag)
+
+        # 4. AmneziaWG 3.1 outbound (WireGuard + AWG 3.1 extensions)
         awg = node.get("awg_parsed") or {}
         if awg.get("endpoint") and awg.get("private_key") and awg.get("server_public_key"):
-            tag = f"awg-{tag_base}"
+            tag = _uniq_tag(f"AWG - {awg['endpoint']}")
             wg_ob = {
                 "type": "wireguard",
                 "tag": tag,
@@ -319,6 +390,36 @@ def build_throne_profile(client_name: str, nodes: list, routing_rules: dict) -> 
         "outbounds": all_outbounds,
         "route": route_block,
     }
+
+
+def _render_app_redirect_html(app_name: str, deep_url: str, portal_url: str, pal: dict) -> str:
+    """Generate a lightweight HTTPS redirect page so Telegram inline URL buttons launch VPN apps directly."""
+    bg = pal.get("bg_950", "#090706")
+    card = pal.get("bg_800", "#1a1512")
+    ac = pal.get("a500", "#f59e0b")
+    btn_fg = pal.get("btn_fg", "#090b0f")
+    esc_app = html.escape(app_name)
+    esc_deep = html.escape(deep_url, quote=True)
+    esc_portal = html.escape(portal_url, quote=True)
+    js_deep = json.dumps(deep_url)
+    return (
+        f'<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<meta name="robots" content="noindex,nofollow">'
+        f'<meta http-equiv="refresh" content="0;url={esc_deep}">'
+        f'<title>Open in {esc_app}</title>'
+        f'<style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:{bg};color:#f5f5f4;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:20px}}'
+        f'.c{{max-width:420px;width:100%;background:{card};border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:22px;text-align:center}}'
+        f'.b{{display:inline-block;margin-top:14px;padding:11px 18px;border-radius:10px;background:{ac};color:{btn_fg};font-weight:700;text-decoration:none}}'
+        f'.s{{display:block;margin-top:12px;color:#a8a29e;font-size:.86rem;text-decoration:none}}</style>'
+        f'</head><body><div class="c">'
+        f'<h2>Открытие {esc_app}...</h2>'
+        f'<p style="color:#a8a29e;font-size:.9rem">Если приложение не открылось автоматически, нажмите кнопку ниже:</p>'
+        f'<a class="b" href="{esc_deep}">Открыть в {esc_app}</a>'
+        f'<a class="s" href="{esc_portal}">Перейти к веб-карточке профиля</a>'
+        f'</div><script>try{{window.location.replace({js_deep});}}catch(e){{window.location.href={js_deep};}}</script>'
+        f'</body></html>\n'
+    )
 
 
 def write_nginx_subs_map(map_path: str) -> bool:
@@ -560,8 +661,8 @@ def build_subscriptions_for_local_server(
         awg_dl_url = f"https://{domain}/s/{tok}/awg.conf"
 
         n_pass = naive_pass.get(c, "")
-        naive_label = f"Naive-{node_label}-{c}" if node_label else f"Naive-{c}"
-        naive_uri = f"naive+https://{c}:{n_pass}@{domain}:{nport}?padding=true#{urllib.parse.quote(naive_label, safe='-_')}" if n_pass else ""
+        naive_label = f"Naive - {domain}"
+        naive_uri = f"naive+https://{c}:{n_pass}@{domain}:{nport}?padding=true#{urllib.parse.quote(naive_label, safe='-_.')}" if n_pass else ""
 
         xr_active = bool(xray_conf and os.path.isfile(xray_conf) and xray_domain and xray_path)
         xr_uuid = str(m.get("xray_uuid", "") or "").strip() if xr_active else ""
@@ -622,6 +723,14 @@ def build_subscriptions_for_local_server(
             "awg_conf_raw": raw_awg,
             "awg_parsed": awg_parsed,
             "awg_vpn_uri": awg_uri,
+            "xray_uuid": xr_uuid,
+            "xray_domain": xray_domain if xr_active else "",
+            "xray_port": int(nport or 443),
+            "xray_path": xray_path if xr_active else "",
+            "xray_mode": xray_mode,
+            "xray_xmux": xmux_bool,
+            "xray_cdn_domain": xray_cdn_domain if xr_active else "",
+            "xray_cdn_path": xray_cdn_path if xr_active else "",
             "xray_direct_uri": xray_direct_uri,
             "xray_cdn_uri": xray_cdn_uri,
         }]
@@ -836,6 +945,17 @@ function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('o
             f.write(portal_html)
         os.chmod(os.path.join(c_dir, "portal.html"), 0o640)
 
+        portal_url_full = f"https://{domain}/s/{tok}/portal"
+        for redir_fn, app_title, deep_target in (
+            ("open-karing.html", "Karing", karing_deep),
+            ("open-throne.html", "Throne", throne_deep),
+            ("open-incy.html",   "Incy",   incy_deep),
+        ):
+            rp = os.path.join(c_dir, redir_fn)
+            with open(rp, "w", encoding="utf-8") as rf:
+                rf.write(_render_app_redirect_html(app_title, deep_target, portal_url_full, pal))
+            os.chmod(rp, 0o640)
+
         common_hdrs = (
             f"    add_header Profile-Title \"base64:{title_b64}\" always;\n"
             f"    add_header Profile-Update-Interval \"12\" always;\n"
@@ -881,6 +1001,21 @@ function tqr(id){var el=document.getElementById(id);if(el)el.classList.toggle('o
             f"    add_header Content-Type \"text/plain; charset=utf-8\" always;\n"
             f"{common_hdrs}"
             f"    alias {c_dir}/incy.txt;\n"
+            f"}}\n"
+            f"location = /s/{tok}/open/karing {{\n"
+            f"    default_type text/html;\n"
+            f"    add_header Cache-Control \"no-store\" always;\n"
+            f"    alias {c_dir}/open-karing.html;\n"
+            f"}}\n"
+            f"location = /s/{tok}/open/throne {{\n"
+            f"    default_type text/html;\n"
+            f"    add_header Cache-Control \"no-store\" always;\n"
+            f"    alias {c_dir}/open-throne.html;\n"
+            f"}}\n"
+            f"location = /s/{tok}/open/incy {{\n"
+            f"    default_type text/html;\n"
+            f"    add_header Cache-Control \"no-store\" always;\n"
+            f"    alias {c_dir}/open-incy.html;\n"
             f"}}"
         )
         if has_awg_conf:

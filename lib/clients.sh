@@ -1356,7 +1356,7 @@ display_unified_client_card() {
         if [ -n "$n_line" ]; then
             has_naive=1
             NAIVE_PASS="${n_line#*:}"
-            NAIVE_LINK="naive+https://${CLIENT_NAME}:${NAIVE_PASS}@${NAIVE_DOMAIN}:${NAIVE_PORT:-443}?padding=true#Naive-${CLIENT_NAME}"
+            NAIVE_LINK="naive+https://${CLIENT_NAME}:${NAIVE_PASS}@${NAIVE_DOMAIN}:${NAIVE_PORT:-443}?padding=true#Naive%20-%20${NAIVE_DOMAIN}"
         fi
     fi
 

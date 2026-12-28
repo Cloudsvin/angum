@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.4)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.9.5)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -27,6 +27,28 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_BOT_PY_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BOT_PY_DIR not in sys.path:
+    sys.path.insert(0, _BOT_PY_DIR)
+try:
+    from angum.guides import (
+        PLATFORMS as GUIDE_PLATFORMS,
+        load_guide_markdown,
+        markdown_to_telegram_html,
+        sync_guides_from_github,
+    )
+except Exception:
+    GUIDE_PLATFORMS = (
+        ("android", "🤖 Android (Throne / Incy)", "android.md"),
+        ("ios",     "🍎 iPhone / iOS (Karing / Incy)", "ios.md"),
+        ("windows", "🪟 Windows (Throne)", "windows.md"),
+        ("macos",   "🍏 macOS (Throne)", "macos.md"),
+        ("linux",   "🐧 Linux (Throne)", "linux.md"),
+    )
+    load_guide_markdown = None
+    markdown_to_telegram_html = None
+    sync_guides_from_github = None
 import uuid
 
 DEFAULT_CONFIG = "/opt/angum/bot.json"
@@ -628,13 +650,16 @@ def run_notify(config_path: str, raw_payload: str) -> int:
     else:
         admin_msg = f"ℹ️ <b>Событие Angum</b>: <code>{html.escape(ev_type)}</code> ({html.escape(target)} {html.escape(detail)})"
 
-    close_kb = {"inline_keyboard": [[{"text": "✖️ Закрыть", "callback_data": "ep:del"}]]}
-    for adm_id in cfg.get("admins", []):
-        resp = tg.send_message(int(adm_id), admin_msg, reply_markup=close_kb)
+    del_kb = {"inline_keyboard": [[{"text": "🗑 Удалить", "callback_data": "ep:del"}]]}
+    owner_id = int(cfg.get("owner_id", 0) or 0)
+    if not owner_id and cfg.get("admins"):
+        owner_id = int(cfg["admins"][0])
+    if owner_id and admin_msg:
+        resp = tg.send_message(owner_id, admin_msg, reply_markup=del_kb)
         if isinstance(resp, dict) and resp.get("ok"):
             mid = (resp.get("result") or {}).get("message_id")
             if mid:
-                _append_persisted_ephemeral(int(adm_id), int(mid))
+                _append_persisted_ephemeral(owner_id, int(mid))
 
     if client_msg and target:
         meta_path = os.environ.get("ANGUM_CLIENT_META") or DEFAULT_CLIENT_META
@@ -748,8 +773,8 @@ class AngumBot:
                 rows.append([{"text": "⚡ Настройки OpenFlux", "callback_data": "of:menu"}])
             rows.extend([
                 [{"text": "🔀 Маршрутизация (Sing-box)", "callback_data": "rt:show"}],
-                [{"text": "🚀 Спидтест", "callback_data": "spd:menu"},
-                 {"text": "🛠 Обслуживание", "callback_data": "mnt:menu"}],
+                [{"text": "🛠 Обслуживание", "callback_data": "mnt:menu"},
+                 {"text": "📖 Инструкции", "callback_data": "gd:menu:home"}],
                 [{"text": "👑 Админы", "callback_data": "adm:menu"},
                  {"text": "🔄 Обновить", "callback_data": "m:home"}],
             ])
@@ -757,7 +782,7 @@ class AngumBot:
             rows = [
                 [{"text": "👥 Клиенты", "callback_data": "cl:0"},
                  {"text": "📊 Статистика", "callback_data": "m:stats"}],
-                [{"text": "🚀 Спидтест", "callback_data": "spd:menu"},
+                [{"text": "📖 Инструкции", "callback_data": "gd:menu:home"},
                  {"text": "🔁 Рестарт", "callback_data": "rst:menu"}],
                 [{"text": "🔄 Обновить", "callback_data": "m:home"}],
             ]
@@ -773,7 +798,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.9.4"))
+        ver = html.escape(str(d.get("version") or "v4.9.5"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -989,17 +1014,18 @@ class AngumBot:
         if not for_client_self:
             if c.get("tg_id"):
                 lines.append(f"Привязан TG ID: <code>{html.escape(str(c['tg_id']))}</code>")
-            if c.get("note"):
-                lines.append(f"Заметка: <i>{html.escape(str(c['note']))}</i>")
 
         if for_client_self:
             kb = [
                 [{"text": "🔗 Ссылки и подписка", "callback_data": f"me:links:{name}"},
-                 {"text": "📱 QR-код", "callback_data": f"me:qr:{name}"}],
+                 {"text": "📱 QR-коды", "callback_data": f"me:qrm:{name}"}],
             ]
             if c.get("awg_conf_path"):
                 kb.append([{"text": "📄 Скачать .conf (AmneziaWG)", "callback_data": f"me:conf:{name}"}])
-            kb.append([{"text": "🔄 Обновить", "callback_data": f"me:v:{name}"}])
+            kb.append([
+                {"text": "📖 Инструкции", "callback_data": "gd:menu:me"},
+                {"text": "🔄 Обновить", "callback_data": f"me:v:{name}"},
+            ])
             return "\n".join(lines), {"inline_keyboard": kb}
 
         pause_btn = (
@@ -1019,7 +1045,6 @@ class AngumBot:
              {"text": "📊 Квота", "callback_data": f"c:qm:{name}"},
              {"text": "📅 Срок", "callback_data": f"c:em:{name}"}],
             [{"text": "👤 Привязать TG", "callback_data": f"c:bind:{name}"},
-             {"text": "📝 Заметка", "callback_data": f"c:note:{name}"},
              {"text": "🔑 Токен", "callback_data": f"c:rot:{name}"}],
         ])
         if viewer_is_owner:
@@ -1030,16 +1055,29 @@ class AngumBot:
         ])
         return "\n".join(lines), {"inline_keyboard": kb}
 
-    def render_client_links_text(self, name: str) -> str:
+    def render_client_links_panel(self, name: str):
         res = self.angum.api("client-info", name)
         if not res.get("ok"):
-            return f"❌ Клиент <code>{html.escape(name)}</code> не найден."
+            return f"❌ Клиент <code>{html.escape(name)}</code> не найден.", self.ephemeral_kb()
         c = res["client"]
-        lines = [f"🔗 <b>Ссылки подключения — {html.escape(name)}</b>\n"]
+        lines = [f"🔗 <b>Ссылки и подписки — {html.escape(name)}</b>\n"]
+
+        app_btns = []
+        if c.get("open_throne_url"):
+            app_btns.append({"text": "📲 Открыть в Throne", "url": c["open_throne_url"]})
+        if c.get("open_karing_url"):
+            app_btns.append({"text": "📲 Открыть в Karing", "url": c["open_karing_url"]})
+        if c.get("open_incy_url") and (c.get("xray_direct_uri") or c.get("awg_conf_path")):
+            app_btns.append({"text": "📲 Открыть в Incy", "url": c["open_incy_url"]})
+
+        if app_btns:
+            lines.append("<i>Нажмите кнопку ниже для мгновенного импорта в VPN-клиент:</i>\n")
+
         if c.get("sub_url"):
-            lines.append(f"<b>Единая подписка (Karing / Throne / NekoBox):</b>\n<code>{html.escape(c['sub_url'])}</code>\n")
+            lines.append(f"<b>Единая подписка (Karing / Throne / Incy):</b>\n<code>{html.escape(c['sub_url'])}</code>\n")
         if c.get("portal_url"):
-            lines.append(f"<b>Веб-карточка:</b>\n<code>{html.escape(c['portal_url'])}</code>\n")
+            p_esc = html.escape(c["portal_url"], quote=True)
+            lines.append(f"<b>Веб-карточка:</b> <a href=\"{p_esc}\">Открыть в браузере</a>\n<code>{html.escape(c['portal_url'])}</code>\n")
         if c.get("naive_uri"):
             lines.append(f"<b>NaiveProxy:</b>\n<code>{html.escape(c['naive_uri'])}</code>\n")
         if c.get("xray_direct_uri"):
@@ -1050,7 +1088,56 @@ class AngumBot:
             lines.append(f"<b>AmneziaVPN (vpn://):</b>\n<code>{html.escape(c['awg_vpn_uri'])}</code>\n")
         if c.get("openflux_uri"):
             lines.append(f"<b>OpenFlux:</b>\n<code>{html.escape(c['openflux_uri'])}</code>\n")
-        return "\n".join(lines)
+
+        kb_rows = []
+        if app_btns:
+            for idx in range(0, len(app_btns), 2):
+                kb_rows.append(app_btns[idx:idx + 2])
+        if c.get("portal_url"):
+            kb_rows.append([{"text": "🌐 Открыть веб-карточку", "url": c["portal_url"]}])
+        kb_rows.append([{"text": "✖️ Закрыть", "callback_data": "ep:del"}])
+        return "\n".join(lines), {"inline_keyboard": kb_rows}
+
+    def render_client_links_text(self, name: str) -> str:
+        txt, _ = self.render_client_links_panel(name)
+        return txt
+
+    def render_guides_menu(self, back: str = "home", is_owner: bool = False):
+        lines = [
+            "📖 <b>Инструкции по подключению</b>\n",
+            "Выберите вашу платформу — внутри пошаговая инструкция по установке клиента, импорту подписки и настройке маршрутизации:",
+        ]
+        kb = [
+            [{"text": lbl, "callback_data": f"gd:show:{key}:{back}"}]
+            for key, lbl, _ in GUIDE_PLATFORMS
+        ]
+        if is_owner:
+            kb.append([{"text": "🔄 Обновить инструкции с GitHub", "callback_data": f"gd:sync:{back}"}])
+        back_cb = "me:home" if back == "me" else "m:home"
+        kb.append([{"text": "⬅️ Назад", "callback_data": back_cb}])
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    def render_guide_platform(self, platform: str, back: str = "home", force_remote: bool = False):
+        cache_dir = os.path.join(os.path.dirname(self.config_path) or "/opt/angum", "guides")
+        bundled_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guides")
+        if load_guide_markdown and markdown_to_telegram_html:
+            md, src = load_guide_markdown(
+                platform,
+                cache_dir=cache_dir,
+                bundled_dir=bundled_dir,
+                max_age_sec=0 if force_remote else 3600,
+                allow_remote=True,
+            )
+            txt = markdown_to_telegram_html(md) if md else "❌ Инструкция для этой платформы пока не найдена."
+        else:
+            txt = "❌ Модуль инструкций недоступен."
+        kb = {
+            "inline_keyboard": [
+                [{"text": "⬅️ Все платформы", "callback_data": f"gd:menu:{back}"}],
+                [{"text": "🏠 В меню", "callback_data": "me:home" if back == "me" else "m:home"}],
+            ]
+        }
+        return txt, kb
 
     # ---------- Owner: AmneziaWG 3.1 Settings ----------
 
@@ -1488,7 +1575,6 @@ class AngumBot:
         lines = [
             f"🛠 <b>Инженерные настройки Sing-box</b> (<code>{html.escape(str(d.get('singbox_version') or ''))}</code>)\n",
             f"Тайминги: <code>{html.escape(str(d.get('urltest_interval', '60s')))}</code> | tolerance: <code>{d.get('urltest_tolerance', 100)} мс</code>",
-            f"Стек TUN sb0: <code>{html.escape(str(d.get('tun_stack', 'system')))}</code>",
             f"DNS клиентов: <code>{html.escape(str(d.get('client_dns', '')))}</code>",
             f"Geo-базы: <b>{d.get('srs_count', 0)}</b> .srs | GeoBlock: <b>{d.get('geoblock_domains', 0)}</b> доменов",
             f"Блокировка торрентов: <b>{'🟢 ВКЛ' if bt else '🟡 ВЫКЛ'}</b>",
@@ -1502,7 +1588,6 @@ class AngumBot:
              {"text": f"📆 Авто-Geo: {'Выкл' if geo else 'Вкл'}", "callback_data": f"sbe:geoa:{'off' if geo else 'on'}"}],
             [{"text": f"🛡 Watchdog: {'Выкл' if wd else 'Вкл'}", "callback_data": f"sbe:wd:{'off' if wd else 'on'}"},
              {"text": f"🚫 Торренты: {'Выкл' if bt else 'Вкл'}", "callback_data": f"sbe:bt:{'off' if bt else 'on'}"}],
-            [{"text": "🔧 Стек TUN (system/mixed/gvisor)", "callback_data": "sbe:stkm"}],
             [{"text": "🔁 Рестарт Sing-box", "callback_data": "sbe:rst"},
              {"text": "⬅️ Конструктор", "callback_data": "rt:show"}],
         ]
@@ -1615,7 +1700,8 @@ class AngumBot:
                  {"text": "📜 Логи служб", "callback_data": "log:menu"}],
                 [{"text": "🛡 Защита VPS (SSH/F2B)", "callback_data": "vps:menu"},
                  {"text": "🔒 Анти-шеринг", "callback_data": "shr:menu"}],
-                [{"text": "⚡ OpenFlux", "callback_data": "of:menu"}],
+                [{"text": "🚀 Спидтест", "callback_data": "spd:menu"},
+                 {"text": "⚡ OpenFlux", "callback_data": "of:menu"}],
                 [{"text": "🔁 Рестарт служб", "callback_data": "rst:menu"},
                  {"text": "🔄 Reboot VPS", "callback_data": "mnt:rebq"}],
                 [{"text": "🏠 Меню", "callback_data": "m:home"}],
@@ -1815,11 +1901,17 @@ class AngumBot:
             self.tg.send_message(uid, f"✅ <b>Вы добавлены в администраторы Angum!</b>\n\n{txt}", reply_markup=kb)
             if owner_id and owner_id != uid:
                 uname_s = f" (@{html.escape(username)})" if username else ""
-                self.tg.send_message(
+                del_kb = {"inline_keyboard": [[{"text": "🗑 Удалить", "callback_data": "ep:del"}]]}
+                r_adm = self.tg.send_message(
                     owner_id,
                     f"🛡 <b>Новый администратор активировал приглашение:</b>\n"
                     f"{html.escape(first_name)}{uname_s} — <code>{uid}</code>",
+                    reply_markup=del_kb,
                 )
+                if isinstance(r_adm, dict) and r_adm.get("ok"):
+                    mid = (r_adm.get("result") or {}).get("message_id")
+                    if mid:
+                        _append_persisted_ephemeral(int(owner_id), int(mid))
             return True
 
         if role == "client":
@@ -1833,11 +1925,17 @@ class AngumBot:
                 txt, kb = self.render_client_card(c_name, for_client_self=True)
                 self.tg.send_message(uid, f"✅ <b>Профиль привязан к вашему Telegram!</b>\n\n{txt}", reply_markup=kb)
                 if owner_id and owner_id != uid:
-                    self.tg.send_message(
+                    del_kb = {"inline_keyboard": [[{"text": "🗑 Удалить", "callback_data": "ep:del"}]]}
+                    r_cl = self.tg.send_message(
                         owner_id,
                         f"👤 Клиент <code>{html.escape(c_name)}</code> привязал Telegram: "
                         f"{html.escape(first_name)} (<code>{uid}</code>)",
+                        reply_markup=del_kb,
                     )
+                    if isinstance(r_cl, dict) and r_cl.get("ok"):
+                        mid = (r_cl.get("result") or {}).get("message_id")
+                        if mid:
+                            _append_persisted_ephemeral(int(owner_id), int(mid))
                 return True
         return False
 
@@ -1902,6 +2000,7 @@ class AngumBot:
                 self.tg.send_message(uid, txt, reply_markup=kb)
             else:
                 kb = [[{"text": f"👤 {c['name']}", "callback_data": f"me:v:{c['name']}"}] for c in my_clients]
+                kb.append([{"text": "📖 Инструкции", "callback_data": "gd:menu:me"}])
                 self.tg.send_message(uid, "👤 <b>Ваши VPN-профили</b>\nВыберите профиль:", reply_markup={"inline_keyboard": kb})
             return
 
@@ -1957,17 +2056,6 @@ class AngumBot:
                 return
             txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
             self.tg.send_message(uid, f"✅ Срок действия обновлён!\n\n{txt}", reply_markup=kb)
-            return
-
-        if step == "client_note":
-            c_name = data.get("name", "")
-            val = "" if text.strip() in ("-", "0") else text.strip()[:200]
-            res = self.angum.api("client-set-meta", c_name, "note", val)
-            if not res.get("ok"):
-                self.tg.send_message(uid, f"❌ Ошибка: <code>{html.escape(str(res.get('error', '')))}</code>")
-                return
-            txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
-            self.tg.send_message(uid, f"✅ Заметка сохранена!\n\n{txt}", reply_markup=kb)
             return
 
         # All remaining interactive inputs are Owner-only
@@ -2333,10 +2421,42 @@ class AngumBot:
                 _pop_persisted_ephemeral(chat_id, remove_mid=msg_id)
             return
 
+        # Guides callbacks (gd:...) — available to authorized clients, admins and owner
+        if data.startswith("gd:"):
+            is_adm = self.is_admin(uid)
+            is_own = self.is_owner(uid)
+            has_client = bool(self.get_clients_for_tg_user(uid)) if not is_adm else False
+            if not (is_adm or has_client):
+                self.tg.answer_callback(cb_id, "⛔ Нет доступа", show_alert=True)
+                return
+            self.tg.answer_callback(cb_id)
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else "menu"
+            if act == "menu":
+                back = parts[2] if len(parts) > 2 else ("home" if is_adm else "me")
+                txt, kb = self.render_guides_menu(back=back, is_owner=is_own)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "show" and len(parts) > 2:
+                plat = parts[2]
+                back = parts[3] if len(parts) > 3 else ("home" if is_adm else "me")
+                txt, kb = self.render_guide_platform(plat, back=back)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "sync":
+                back = parts[2] if len(parts) > 2 else "home"
+                if not is_own:
+                    self.tg.answer_callback(cb_id, "⛔ Доступно только Владельцу", show_alert=True)
+                    return
+                cache_dir = os.path.join(os.path.dirname(self.config_path) or "/opt/angum", "guides")
+                res = sync_guides_from_github(cache_dir) if sync_guides_from_github else {"ok": False, "updated": []}
+                txt, kb = self.render_guides_menu(back=back, is_owner=True)
+                note = f"✅ Обновлено с GitHub: <b>{len(res.get('updated', []))}</b> инструкций.\n\n" if res.get("ok") else "⚠️ Не удалось загрузить с GitHub (используются локальные файлы).\n\n"
+                self.tg.edit_message(chat_id, msg_id, note + txt, reply_markup=kb)
+            return
+
         # Client self-service callbacks (me:...)
         if data.startswith("me:"):
             my_clients = {c["name"] for c in self.get_clients_for_tg_user(uid)}
-            parts = data.split(":", 2)
+            parts = data.split(":")
             act = parts[1] if len(parts) > 1 else ""
             c_name = parts[2] if len(parts) > 2 else ""
             if act == "home":
@@ -2345,6 +2465,10 @@ class AngumBot:
                 if len(my_clients) == 1:
                     txt, kb = self.render_client_card(next(iter(my_clients)), for_client_self=True)
                     self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+                elif len(my_clients) > 1:
+                    kb = [[{"text": f"👤 {cn}", "callback_data": f"me:v:{cn}"}] for cn in sorted(my_clients)]
+                    kb.append([{"text": "📖 Инструкции", "callback_data": "gd:menu:me"}])
+                    self.tg.edit_message(chat_id, msg_id, "👤 <b>Ваши VPN-профили</b>\nВыберите профиль:", reply_markup={"inline_keyboard": kb})
                 return
             if c_name not in my_clients:
                 self.tg.answer_callback(cb_id, "⛔ Нет доступа к этому профилю", show_alert=True)
@@ -2356,14 +2480,44 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "links":
                 self.clear_ephemeral(chat_id)
-                r = self.tg.send_message(chat_id, self.render_client_links_text(c_name), reply_markup=self.ephemeral_kb())
+                l_txt, l_kb = self.render_client_links_panel(c_name)
+                r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb, disable_web_page_preview=True)
                 self.track_ephemeral(chat_id, r)
             elif act == "conf":
                 self.clear_ephemeral(chat_id)
                 self._send_awg_conf(chat_id, c_name)
+            elif act == "qrm":
+                self.clear_ephemeral(chat_id)
+                c_res = self.angum.api("client-info", c_name)
+                ci = c_res.get("client", {}) if c_res.get("ok") else {}
+                q_rows = []
+                row1 = []
+                if ci.get("sub_url"):
+                    row1.append({"text": "🔗 Подписка", "callback_data": f"me:qr:{c_name}:sub"})
+                if ci.get("naive_uri"):
+                    row1.append({"text": "🌐 NaiveProxy", "callback_data": f"me:qr:{c_name}:naive"})
+                if row1:
+                    q_rows.append(row1)
+                row2 = []
+                if ci.get("xray_direct_uri"):
+                    row2.append({"text": "🛰 Xray XHTTP", "callback_data": f"me:qr:{c_name}:xray"})
+                if ci.get("xray_cdn_uri"):
+                    row2.append({"text": "☁️ Xray CDN", "callback_data": f"me:qr:{c_name}:xray_cdn"})
+                if row2:
+                    q_rows.append(row2)
+                row3 = []
+                if ci.get("awg_vpn_uri"):
+                    row3.append({"text": "🟣 AmneziaVPN (vpn://)", "callback_data": f"me:qr:{c_name}:awg_vpn"})
+                if ci.get("awg_conf_path"):
+                    row3.append({"text": "📄 AWG .conf", "callback_data": f"me:qr:{c_name}:awg_conf"})
+                if row3:
+                    q_rows.append(row3)
+                q_rows.append([{"text": "⬅️ Назад", "callback_data": f"me:v:{c_name}"}])
+                self.tg.edit_message(chat_id, msg_id, f"📱 <b>QR-коды — <code>{html.escape(c_name)}</code></b>\nВыберите протокол:", reply_markup={"inline_keyboard": q_rows})
             elif act == "qr":
                 self.clear_ephemeral(chat_id)
-                self._send_client_qr(chat_id, c_name, "sub")
+                qtype = parts[3] if len(parts) > 3 else "sub"
+                self._send_client_qr(chat_id, c_name, qtype)
             return
 
         if not self.is_admin(uid):
@@ -2371,7 +2525,7 @@ class AngumBot:
             return
 
         is_own = self.is_owner(uid)
-        owner_only_prefixes = ("awg:", "nv:", "xr:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:", "shr:")
+        owner_only_prefixes = ("awg:", "nv:", "xr:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:", "shr:", "spd:")
         if data in ("m:diag", "m:diagfix", "cl:delallq", "cl:delall") or data.startswith(owner_only_prefixes):
             if not is_own:
                 self.tg.answer_callback(cb_id, "⛔ Доступно только Владельцу (Owner)", show_alert=True)
@@ -2433,7 +2587,7 @@ class AngumBot:
                         [{"text": "🌐 Через активные туннели", "callback_data": "spd:tunnel"}],
                         [{"text": "🖥 Direct (напрямую с VPS)", "callback_data": "spd:direct"}],
                         [{"text": "⚡ Полный тест (Direct + Туннели)", "callback_data": "spd:full"}],
-                        [{"text": "🏠 Меню", "callback_data": "m:home"}],
+                        [{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}, {"text": "🏠 Меню", "callback_data": "m:home"}],
                     ]
                 }
                 self.tg.edit_message(chat_id, msg_id, "🚀 <b>Замер скорости и пинга</b>\nВыберите режим:", reply_markup=kb)
@@ -2514,7 +2668,8 @@ class AngumBot:
                 txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "links":
-                r = self.tg.send_message(chat_id, self.render_client_links_text(c_name), reply_markup=self.ephemeral_kb())
+                l_txt, l_kb = self.render_client_links_panel(c_name)
+                r = self.tg.send_message(chat_id, l_txt, reply_markup=l_kb, disable_web_page_preview=True)
                 self.track_ephemeral(chat_id, r)
             elif act == "conf":
                 self._send_awg_conf(chat_id, c_name)
@@ -2585,10 +2740,6 @@ class AngumBot:
                 with self._lock:
                     self.states[uid] = {"step": "client_expire_custom", "data": {"name": c_name}}
                 self.tg.edit_message(chat_id, msg_id, f"✏️ Введите дату для <code>{html.escape(c_name)}</code> (<code>ГГГГ-ММ-ДД</code>, <code>+60d</code> или <code>0</code>):")
-            elif act == "note":
-                with self._lock:
-                    self.states[uid] = {"step": "client_note", "data": {"name": c_name}}
-                self.tg.edit_message(chat_id, msg_id, f"📝 Введите заметку для <code>{html.escape(c_name)}</code> (или <code>-</code> для очистки, /cancel — отмена):")
             elif act == "rot":
                 self.angum.api("client-rotate-sub", c_name)
                 txt, kb = self.render_client_card(c_name, viewer_is_owner=is_own)
@@ -3124,20 +3275,7 @@ class AngumBot:
                 res = self.angum.api("sb-torrent", arg)
                 txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
-            elif act == "stkm":
-                kb = {
-                    "inline_keyboard": [
-                        [{"text": "system (рекомендуется)", "callback_data": "sbe:stk:system"}],
-                        [{"text": "mixed", "callback_data": "sbe:stk:mixed"},
-                         {"text": "gvisor", "callback_data": "sbe:stk:gvisor"}],
-                        [{"text": "⬅️ Назад", "callback_data": "sbe:menu"}],
-                    ]
-                }
-                self.tg.edit_message(chat_id, msg_id, "🔧 <b>Выберите стек TUN-интерфейса sb0:</b>", reply_markup=kb)
-            elif act == "stk":
-                res = self.angum.api("sb-stack", arg)
-                txt, kb = self.render_sb_eng_menu(res if res.get("ok") else None)
-                self.tg.edit_message(chat_id, msg_id, f"✅ Стек TUN изменён на <code>{html.escape(arg)}</code>.\n\n{txt}", reply_markup=kb)
+
             elif act == "rst":
                 self.angum.api("restart", "singbox")
                 txt, kb = self.render_sb_eng_menu()

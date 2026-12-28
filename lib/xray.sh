@@ -74,8 +74,8 @@ params = [
     ("extra", json.dumps(extra, separators=(",", ":"))),
 ]
 q = urllib.parse.urlencode(params, safe="")
-prefix = "XHTTP-CDN" if kind == "cdn" else "XHTTP"
-lbl = f"{prefix}-{nlbl}-{c_name}" if nlbl else f"{prefix}-{c_name}"
+prefix = "XHTTP CDN" if kind == "cdn" else "XHTTP"
+lbl = f"{prefix} - {dom}"
 frag = urllib.parse.quote(lbl, safe="-_.")
 print(f"vless://{c_uuid}@{dom}:{int(port or 443)}?{q}#{frag}")
 PY_XRAY_URI

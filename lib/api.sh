@@ -492,7 +492,12 @@ for c in target_names:
             rec["awg_conf_path"] = ""
         rec["awg_vpn_uri"] = awg_uri
         np = naive_pass.get(c, "")
-        rec["naive_uri"] = f"naive+https://{c}:{np}@{domain}:{nport}?padding=true#Naive-{c}" if (np and domain) else ""
+        import urllib.parse as _up
+        _nv_frag = _up.quote(f"Naive - {domain}", safe="-_.") if domain else ""
+        rec["naive_uri"] = f"naive+https://{c}:{np}@{domain}:{nport}?padding=true#{_nv_frag}" if (np and domain) else ""
+        rec["open_karing_url"] = f"https://{domain}/s/{tok}/open/karing" if (domain and tok) else ""
+        rec["open_throne_url"] = f"https://{domain}/s/{tok}/open/throne" if (domain and tok) else ""
+        rec["open_incy_url"] = f"https://{domain}/s/{tok}/open/incy" if (domain and tok) else ""
         x_uid = str(m.get("xray_uuid", "") or "").strip()
         xmux_b = str(xr_xmux or "on").lower() not in ("off", "0", "false", "no")
         rec["xray_direct_uri"] = (

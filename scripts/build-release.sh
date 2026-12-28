@@ -19,7 +19,7 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 PKG_DIR="${STAGE_DIR}/angum-${TAG}"
 mkdir -p "$PKG_DIR"
 
-cp -a "$ROOT_DIR/VERSION" "$ROOT_DIR/angum.sh" "$ROOT_DIR/lib" "$ROOT_DIR/py" "$ROOT_DIR/decoy" "$ROOT_DIR/client-routing" "$PKG_DIR/"
+cp -a "$ROOT_DIR/VERSION" "$ROOT_DIR/angum.sh" "$ROOT_DIR/lib" "$ROOT_DIR/py" "$ROOT_DIR/decoy" "$ROOT_DIR/client-routing" "$ROOT_DIR/guides" "$PKG_DIR/"
 find "$PKG_DIR" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 chmod 755 "$PKG_DIR/angum.sh"
 chmod 700 "$PKG_DIR"/py/*.py

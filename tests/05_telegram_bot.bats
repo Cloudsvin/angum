@@ -192,7 +192,7 @@ assert any(cid == 999 and "Доступ запрещён" in txt for cid, txt, _
 PY_TEST_MULTI
 }
 
-@test "tg_bot.py --notify delivers quota alert to all admins and to affected bound client" {
+@test "tg_bot.py --notify delivers quota alert only to owner (with Delete button) and to affected bound client" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$CLIENT_META" << 'PY_TEST_NOTIFY'
 import http.server, json, os, subprocess, sys, threading
 
@@ -231,11 +231,12 @@ srv.shutdown()
 
 assert r.returncode == 0, r.stderr
 ids = sorted(m["chat_id"] for m in delivered)
-assert ids == [111, 222, 555], f"Expected [111, 222, 555], got {ids}"
+assert ids == [111, 555], f"Expected owner 111 + client 555 only (not regular admin 222), got {ids}"
+assert any(b.get("callback_data") == "ep:del" for r in delivered[0]["reply_markup"]["inline_keyboard"] for b in r)
 PY_TEST_NOTIFY
 }
 
-@test "v4.9.4+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+@test "v4.9.5+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
@@ -300,7 +301,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.4", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.9.5", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
@@ -352,13 +353,13 @@ bot.angum.api = fake_api
 # 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.9.4" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.9.5" in o_txt
 assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
 assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
 o_cbs = [b["callback_data"] for row in o_kw["reply_markup"]["inline_keyboard"] for b in row]
 assert "new:start" not in o_cbs
-for must in ("cl:0", "m:stats", "awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "spd:menu", "mnt:menu", "adm:menu", "m:home"):
+for must in ("cl:0", "m:stats", "awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "mnt:menu", "gd:menu:home", "adm:menu", "m:home"):
     assert must in o_cbs, f"Missing Owner button {must}"
 
 # 2. Admin /start -> Clients, Stats, Speedtest, Restart, Refresh
@@ -366,10 +367,10 @@ sent.clear()
 bot.handle_message({"chat": {"id": 222, "type": "private"}, "from": {"id": 222}, "text": "/start"})
 _, _, a_txt, a_kw = sent[-1]
 a_cbs = [b["callback_data"] for row in a_kw["reply_markup"]["inline_keyboard"] for b in row]
-assert a_cbs == ["cl:0", "m:stats", "spd:menu", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
+assert a_cbs == ["cl:0", "m:stats", "gd:menu:home", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
 
 # 3. Admin blocked from Owner-only sections, allowed to Restart
-for forbidden in ("awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "sbe:menu", "tun:menu", "st:menu", "bkp:menu", "m:diag", "mnt:menu", "upd:menu", "log:menu", "vps:menu", "adm:menu", "cl:delallq"):
+for forbidden in ("awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "sbe:menu", "tun:menu", "st:menu", "bkp:menu", "m:diag", "mnt:menu", "upd:menu", "log:menu", "vps:menu", "adm:menu", "cl:delallq", "spd:menu"):
     alerts.clear()
     bot.handle_callback({"id": "cb_f", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": forbidden})
     assert alerts and alerts[-1][2] is True and "Владельцу" in alerts[-1][1], f"Admin not blocked on {forbidden}"
@@ -433,7 +434,7 @@ assert any("Инженерные настройки Sing-box" in txt for _, _, t
 PY_TEST_V485
 }
 
-@test "v4.9.4 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
+@test "v4.9.5 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$ANGUM_BOT_EPHEMERAL" << 'PY_TEST_V488'
 import http.server, importlib.util, json, os, subprocess, sys, threading, time
 
@@ -468,7 +469,7 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTG)
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{srv.server_address[1]}", ANGUM_BOT_EPHEMERAL=eph_path)
-ev = json.dumps({"event": "angum_updated", "target": "v4.9.4", "detail": "from:v4.8.7"})
+ev = json.dumps({"event": "angum_updated", "target": "v4.9.5", "detail": "from:v4.8.7"})
 r = subprocess.run([sys.executable, bot_py, "--notify", ev, "--config", bot_conf], env=env, capture_output=True, text=True)
 srv.shutdown()
 
@@ -494,7 +495,7 @@ bot.angum.api = lambda *a, **kw: (
                  traffic=dict(dl_bytes=100, ul_bytes=50, total_bytes=150, awg_bytes=150, naive_bytes=0, openflux_bytes=0)),
             dict(name="bob", paused=False, online=False, last_seen=0, limit_gb=0, expire_date="",
                  traffic=dict(dl_bytes=200, ul_bytes=100, total_bytes=300, awg_bytes=0, naive_bytes=300, openflux_bytes=0)),
-        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.4", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
+        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.5", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(awg=dict(installed=True, active=True), naive=dict(installed=True, active=True), openflux=dict(installed=False)))
     )
@@ -517,7 +518,7 @@ assert "\n\n2. " in st_txt, f"Expected blank line before client 2 in stats:\n{st
 PY_TEST_V488
 }
 
-@test "v4.9.4 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
+@test "v4.9.5 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V490'
 import importlib.util, json, sys
 
@@ -543,7 +544,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.4", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
+            ok=True, version="v4.9.5", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(
                 awg=dict(installed=True, active=True),
@@ -622,7 +623,7 @@ assert "✅ Включён" in card_txt and "🟢 Активен" not in card_tx
 PY_TEST_V490
 }
 
-@test "v4.9.4 bot: UDP GRO toggle in AWG menu, Anti-Sharing menu & Owner ACL, and sharing alert notifications" {
+@test "v4.9.5 bot: UDP GRO toggle in AWG menu, Anti-Sharing menu & Owner ACL, and sharing alert notifications" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V494'
 import importlib.util, json, sys
 
@@ -693,4 +694,130 @@ try:
 finally:
     mod.TelegramAPI.send_message = orig_send
 PY_TEST_V494
+}
+
+@test "v4.9.5 bot: no notes/TUN-stack UI, Speedtest in Maintenance (Owner-only), client cabinet QR submenu + 1-tap links, Owner-only Delete button on bind alerts, and GitHub Guides" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "${ANGUM_ROOT}" << 'PY_TEST_V495'
+import http.server, importlib.util, json, os, sys, threading
+
+bot_py, bot_conf, angum_root = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V495_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111, 222],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}, "222": {"name": "Admin", "role": "admin"}},
+    notifications=True,
+    invites={"BINDTOK1": {"role": "client", "client_name": "pixel", "expires_at": 9999999999}},
+)
+mod.save_bot_config(bot_conf, cfg)
+bot = mod.AngumBot(bot_conf)
+
+sent = []
+edited = []
+bot.tg.send_message = lambda cid, txt, **kw: (sent.append((cid, txt, kw)), {"ok": True, "result": {"message_id": 50 + len(sent)}})[1]
+bot.tg.edit_message = lambda cid, mid, txt, **kw: (edited.append((cid, mid, txt, kw)), {"ok": True})[1]
+bot.tg.answer_callback = lambda *a, **kw: {"ok": True}
+
+client_obj = dict(
+    name="pixel", paused=False, auto_paused_reason="", online=True, last_seen=0,
+    protocols=dict(awg=True, naive=True, xray=True, openflux=False),
+    limit_gb=0, expire_date="", tg_id="555", note="legacy note must be hidden",
+    traffic=dict(dl_bytes=1024, ul_bytes=512, total_bytes=1536),
+    sub_url="https://main.ex.org/s/tok",
+    portal_url="https://main.ex.org/s/tok/portal",
+    open_throne_url="https://main.ex.org/s/tok/open/throne",
+    open_karing_url="https://main.ex.org/s/tok/open/karing",
+    open_incy_url="https://main.ex.org/s/tok/open/incy",
+    naive_uri="naive+https://pixel:pw@main.ex.org:443?padding=true#Naive%20-%20main.ex.org",
+    xray_direct_uri="vless://u@api.ex.org:443?type=xhttp#XHTTP%20-%20api.ex.org",
+    xray_cdn_uri="vless://u@cdn.ex.org:443?type=xhttp#XHTTP%20CDN%20-%20cdn.ex.org",
+    awg_vpn_uri="vpn://abc", awg_conf_path="/tmp/pixel.conf", openflux_uri="",
+)
+def fake_api(*args, **kw):
+    cmd = args[0]
+    if cmd == "clients":
+        return dict(ok=True, clients=[client_obj])
+    if cmd == "client-info":
+        return dict(ok=True, client=client_obj)
+    if cmd == "sb-eng-info":
+        return dict(ok=True, singbox_version="1.12", urltest_interval="60s", urltest_tolerance=100, tun_stack="system", client_dns="1.1.1.1", srs_count=5, geoblock_domains=10, torrent_block=True, watchdog_active=True, geo_autoupdate_active=True)
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+# 1. No notes in client card, no TUN stack in Sing-box engineering menu, Speedtest in Maintenance
+card_o, kb_o = bot.render_client_card("pixel", viewer_is_owner=True)
+assert "Заметка" not in card_o and "legacy note" not in card_o
+assert not any("note" in b.get("callback_data", "") for r in kb_o["inline_keyboard"] for b in r)
+
+sbe_txt, sbe_kb = bot.render_sb_eng_menu()
+assert "Стек TUN" not in sbe_txt
+assert not any("stkm" in b.get("callback_data", "") for r in sbe_kb["inline_keyboard"] for b in r)
+
+_, mnt_kb = bot.render_maintenance_menu()
+assert any(b.get("callback_data") == "spd:menu" for r in mnt_kb["inline_keyboard"] for b in r)
+
+# 2. Client bind alert goes ONLY to owner_id (111) and has Delete button (ep:del)
+sent.clear()
+ok_inv = bot.handle_invite_token(555, {"first_name": "Анна"}, "BINDTOK1")
+assert ok_inv is True
+owner_alerts = [(cid, t, kw) for cid, t, kw in sent if cid == 111]
+admin_alerts = [(cid, t, kw) for cid, t, kw in sent if cid == 222]
+assert len(owner_alerts) == 1 and "привязал Telegram" in owner_alerts[0][1]
+assert any(b.get("callback_data") == "ep:del" for r in owner_alerts[0][2]["reply_markup"]["inline_keyboard"] for b in r)
+assert len(admin_alerts) == 0
+
+# 3. Client personal menu: QR submenu (sub, naive, xray, xray_cdn, awg) & 1-tap URL buttons in Links
+card_me, kb_me = bot.render_client_card("pixel", for_client_self=True)
+me_cbs = [b["callback_data"] for r in kb_me["inline_keyboard"] for b in r]
+assert "me:qrm:pixel" in me_cbs and "me:links:pixel" in me_cbs and "gd:menu:me" in me_cbs
+
+edited.clear()
+bot.handle_callback({"id": "c_qrm", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 5}, "data": "me:qrm:pixel"})
+qr_cbs = [b["callback_data"] for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
+for must_qr in ("me:qr:pixel:sub", "me:qr:pixel:naive", "me:qr:pixel:xray", "me:qr:pixel:awg_vpn"):
+    assert must_qr in qr_cbs, f"Missing {must_qr} in client QR menu: {qr_cbs}"
+
+sent.clear()
+bot.handle_callback({"id": "c_lnk", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 5}, "data": "me:links:pixel"})
+lnk_txt, lnk_kb = sent[-1][1], sent[-1][2]["reply_markup"]["inline_keyboard"]
+urls = [b["url"] for r in lnk_kb for b in r if "url" in b]
+assert "https://main.ex.org/s/tok/open/throne" in urls
+assert "https://main.ex.org/s/tok/open/karing" in urls
+assert "https://main.ex.org/s/tok/open/incy" in urls
+assert "https://main.ex.org/s/tok/portal" in urls
+assert "https://main.ex.org/s/tok" in lnk_txt and "NaiveProxy" in lnk_txt and "Xray VLESS XHTTP" in lnk_txt
+
+# 4. Guides menu & 5 platforms + GitHub sync
+edited.clear()
+bot.handle_callback({"id": "c_gd", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 6}, "data": "gd:menu:me"})
+gd_cbs = [b["callback_data"] for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
+for plat in ("android", "ios", "windows", "macos", "linux"):
+    assert f"gd:show:{plat}:me" in gd_cbs, f"Missing guide platform {plat}"
+assert not any(c.startswith("gd:sync") for c in gd_cbs)
+
+# Render each platform guide from bundled guides/
+from angum.guides import sync_guides_from_github, load_guide_markdown, markdown_to_telegram_html
+for plat in ("android", "ios", "windows", "macos", "linux"):
+    md, src = load_guide_markdown(plat, cache_dir="", bundled_dir=os.path.join(angum_root, "guides"), allow_remote=False)
+    h = markdown_to_telegram_html(md)
+    assert src == "bundled" and "<b>" in h and len(h) > 500
+
+# Verify mock GitHub sync updates local cache
+class MockGH(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        raw = f"# Updated Guide for {self.path}\n\n**Step 1:** Open app and connect.\n".encode("utf-8")
+        self.send_response(200); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGH)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+cache_d = os.path.join(os.path.dirname(bot_conf), "guides_test_cache")
+s_res = sync_guides_from_github(cache_d, base_url=f"http://127.0.0.1:{srv.server_address[1]}")
+srv.shutdown()
+assert s_res["ok"] and len(s_res["updated"]) == 5
+assert "Updated Guide" in open(os.path.join(cache_d, "android.md"), encoding="utf-8").read()
+PY_TEST_V495
 }

@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.9.4"
+        ANGUM_VERSION="v4.9.5"
     fi
 fi
 

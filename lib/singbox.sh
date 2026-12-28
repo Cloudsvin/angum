@@ -2152,7 +2152,7 @@ singbox_engineering_menu() {
         echo -e " Инженерные настройки маршрутизатора Sing-box"
         echo -e "${CYAN}=========================================================${NC}"
         echo -e " Тайминги:    Интервал: ${YELLOW}${SB_URLTEST_INTERVAL:-60s}${NC} | Порог: ${YELLOW}${SB_URLTEST_TOLERANCE:-100} мс${NC}"
-        echo -e " Стек TUN:    ${CYAN}${SB_TUN_STACK:-system}${NC} | DNS: ${CYAN}${CLIENT_DNS:-1.1.1.1, 1.0.0.1}${NC}"
+        echo -e " DNS клиентов:${CYAN} ${CLIENT_DNS:-1.1.1.1, 1.0.0.1}${NC}"
         echo -e " Базы Geo:    ${GREEN}${srs_cnt}${NC}${gb_cnt}"
         echo -e " Торренты:    $BT_STATUS"
         echo -e " Watchdog:    $WD_STATUS"
@@ -2164,14 +2164,13 @@ singbox_engineering_menu() {
         echo " 4. Изменить DNS-серверы для клиентов"
         echo " 5. Watchdog туннелей: включить / отключить"
         echo " 6. Блокировка торрентов: включить / отключить"
-        echo " 7. Сменить стек TUN sb0 (system/mixed/gvisor)"
-        echo " 8. Показать конфиг $SINGBOX_CONF"
-        echo " 9. Принудительно перезапустить службу Sing-box"
+        echo " 7. Показать конфиг $SINGBOX_CONF"
+        echo " 8. Принудительно перезапустить службу Sing-box"
         echo " 0. Назад в конструктор"
         echo -e "${CYAN}=========================================================${NC}"
 
         local e_opt
-        read -r -p " Выберите действие (0-9): " e_opt
+        read -r -p " Выберите действие (0-8): " e_opt
         case "${e_opt:-0}" in
             1) configure_singbox_timings ;;
             2)
@@ -2214,19 +2213,6 @@ singbox_engineering_menu() {
                 sleep 1
                 ;;
             7)
-                local st_s
-                read -r -p " Введите стек (1 - system, 2 - mixed, 3 - gvisor, Enter - отмена): " st_s
-                case "$st_s" in
-                    1) SB_TUN_STACK="system" ;;
-                    2) SB_TUN_STACK="mixed" ;;
-                    3) SB_TUN_STACK="gvisor" ;;
-                    *) continue ;;
-                esac
-                save_settings
-                reload_active_singbox
-                sleep 1
-                ;;
-            8)
                 echo ""
                 if [ -f "$SINGBOX_CONF" ]; then
                     "$SINGBOX_BIN" check -c "$SINGBOX_CONF" 2>&1 && echo -e " ${GREEN}[OK] Синтаксис singbox.json корректен!${NC}\n"
@@ -2234,7 +2220,7 @@ singbox_engineering_menu() {
                 fi
                 read -r -p " Нажмите Enter..."
                 ;;
-            9) reload_active_singbox; sleep 1 ;;
+            8) reload_active_singbox; sleep 1 ;;
             0) return ;;
             *) echo -e " ${RED}Неверный выбор!${NC}"; sleep 1 ;;
         esac

@@ -142,7 +142,7 @@ def parse_and_generate_link(config_text, client_name="Client"):
     }
 
     last_config_dict = {k: v for k, v in last_config_dict.items() if v != ""}
-    desc = f"AWG - {client_name} ({host})" if host else f"AWG - {client_name}"
+    desc = f"AWG - {host}" if host else f"AWG - {client_name}"
 
     amnezia_json = {
         "containers": [{

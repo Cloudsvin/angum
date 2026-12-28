@@ -339,3 +339,91 @@ assert not os.path.exists(os.path.join(td, "shadowrocket.txt"))
 assert "Xray VLESS + XHTTP" in portal and "Copy XHTTP Direct" in portal and "Copy XHTTP CDN" in portal
 PY_CHK_XRAY_SUBS
 }
+
+@test "v4.9.5: Throne JSON includes VLESS XHTTP (Direct + CDN), protocol tags follow 'Proto - host', and /open/{karing,throne,incy} redirect pages are built" {
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat << 'QR' > "$BATS_TEST_TMPDIR/bin/qrencode"
+#!/bin/sh
+echo '<svg viewBox="0 0 21 21" xmlns="http://www.w3.org/2000/svg"><path d="M0 0h21v21H0z"/></svg>'
+QR
+    chmod 755 "$BATS_TEST_TMPDIR/bin/qrencode"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="api.example.org"
+XRAY_CDN_DOMAIN="cdn.example.org"
+XRAY_PATH="/api/v2/sync-112233"
+XRAY_CDN_PATH="/api/v2/edge-445566"
+XRAY_MODE="packet-up"
+XRAY_XMUX="on"
+SET
+    touch "$NGINX_DECOY_CONF" "$XRAY_CONF"
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+    printf "# Client: alice\n[Peer]\n" > "$WG_CONF"
+    cat << 'AWG' > "$CLIENTS_DIR/alice.conf"
+[Interface]
+Address = 10.90.0.2/32
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+MTU = 1280
+Jc = 6
+S1 = 18
+S2 = 18
+S3 = 18
+S4 = 18
+DNS = 1.1.1.1, 1.0.0.1
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+Endpoint = 1.2.3.4:51820
+AllowedIPs = 0.0.0.0/0
+AWG
+
+    run rebuild_client_subscriptions
+    [ "$status" -eq 0 ]
+
+    local tok_dir
+    tok_dir=$(dirname "$(find "$SUBS_DIR" -maxdepth 2 -name "throne.json" | head -n 1)")
+    [ -f "$tok_dir/open-karing.html" ]
+    [ -f "$tok_dir/open-throne.html" ]
+    [ -f "$tok_dir/open-incy.html" ]
+    grep -q '/open/karing' "$NGINX_SUBS_INC"
+    grep -q '/open/throne' "$NGINX_SUBS_INC"
+    grep -q '/open/incy' "$NGINX_SUBS_INC"
+
+    python3 - "$tok_dir" << 'PY_CHK_V495_SUBS'
+import base64, json, os, sys, urllib.parse
+td = sys.argv[1]
+
+th = json.load(open(os.path.join(td, "throne.json"), encoding="utf-8"))
+tags = {o["tag"]: o for o in th["outbounds"]}
+assert "Naive - main.example.org" in tags
+assert "XHTTP - api.example.org" in tags
+assert "XHTTP CDN - cdn.example.org" in tags
+assert "AWG - 1.2.3.4" in tags
+
+xr_d = tags["XHTTP - api.example.org"]
+assert xr_d["type"] == "vless" and xr_d["transport"]["type"] == "xhttp" and xr_d["transport"]["mode"] == "packet-up"
+assert xr_d["transport"]["path"] == "/api/v2/sync-112233"
+
+xr_c = tags["XHTTP CDN - cdn.example.org"]
+assert xr_c["type"] == "vless" and xr_c["transport"]["type"] == "xhttp" and xr_c["transport"]["path"] == "/api/v2/edge-445566"
+
+sub_lines = base64.b64decode(open(os.path.join(td, "sub.txt")).read().strip()).decode("utf-8").splitlines()
+frags = [urllib.parse.unquote(l.split("#", 1)[1]) for l in sub_lines if "#" in l]
+assert "Naive - main.example.org" in frags
+assert "XHTTP - api.example.org" in frags
+assert "XHTTP CDN - cdn.example.org" in frags
+
+incy_lines = base64.b64decode(open(os.path.join(td, "incy.txt")).read().strip()).decode("utf-8").splitlines()
+incy_frags = [urllib.parse.unquote(l.split("#", 1)[1]) for l in incy_lines if "#" in l]
+assert "XHTTP - api.example.org" in incy_frags
+assert "AWG - 1.2.3.4" in incy_frags
+
+assert "karing://install-config?url=" in open(os.path.join(td, "open-karing.html"), encoding="utf-8").read()
+assert "throne://addsub/" in open(os.path.join(td, "open-throne.html"), encoding="utf-8").read()
+assert "incy://import/https://main.example.org/s/" in open(os.path.join(td, "open-incy.html"), encoding="utf-8").read()
+PY_CHK_V495_SUBS
+}
