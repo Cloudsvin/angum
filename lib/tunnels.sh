@@ -571,6 +571,45 @@ reprobe_warp_endpoint() {
     fi
 }
 
+auto_reprobe_warp_endpoint() {
+    local prev_rtt="${1:-0}"
+    load_settings 2>/dev/null || true
+    [ "${WARP_ENABLED:-off}" = "on" ] && [ -s "$WARP_CONF" ] || return 1
+
+    local old_ep=""
+    old_ep=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(f"{d.get(\"endpoint_ip\",\"\")}:{d.get(\"endpoint_port\",2408)}")' "$WARP_CONF" 2>/dev/null || true)
+
+    local tmp_warp="${SESSION_TMP:-/tmp}/warp-reprobe.$$.json"
+    cp -f "$WARP_CONF" "$tmp_warp" && chmod 600 "$tmp_warp"
+    local p_res=""
+    p_res=$(_probe_warp_endpoint "$tmp_warp" "0" 2>/dev/null | tail -n 1 || true)
+    if [[ "$p_res" != OK\|* ]]; then
+        rm -f "$tmp_warp"
+        logger -t angum-watchdog "WARP auto-reprobe: no better endpoint found (${p_res#FAIL|})" 2>/dev/null || true
+        return 1
+    fi
+
+    local new_ep="${p_res#OK|}"
+    if [ -n "$old_ep" ] && [ "$new_ep" = "$old_ep" ]; then
+        rm -f "$tmp_warp"
+        logger -t angum-watchdog "WARP auto-reprobe: best endpoint unchanged (${new_ep}), skipping sing-box restart" 2>/dev/null || true
+        return 0
+    fi
+
+    mv -f "$tmp_warp" "$WARP_CONF"
+    chmod 600 "$WARP_CONF"
+    reload_active_singbox >/dev/null 2>&1 || true
+    sleep 2
+
+    local new_rtt="?"
+    new_rtt=$(LC_ALL=C curl -s --socks5 127.0.0.1:10882 -o /dev/null -w "%{http_code} %{time_starttransfer}" --connect-timeout 5 --max-time 7 "http://1.1.1.1/cdn-cgi/trace" 2>/dev/null | LC_ALL=C awk '$1 ~ /^[0-9]+$/ && ($1 + 0) >= 200 && ($1 + 0) < 400 {printf "%.0f", $2 * 1000}')
+    [ -z "$new_rtt" ] && new_rtt="?"
+
+    logger -t angum-watchdog "WARP auto-reprobe: switched endpoint ${old_ep} -> ${new_ep} (RTT: ${prev_rtt}ms -> ${new_rtt}ms)" 2>/dev/null || true
+    _angum_emit_event "warp_reprobed" "${new_ep}" "${old_ep}|${prev_rtt}|${new_rtt}"
+    return 0
+}
+
 _probe_live_wg_iface() {
     local iface="$1"
     ip link show "$iface" >/dev/null 2>&1 || { echo "FAIL|Интерфейс не поднят"; return 1; }

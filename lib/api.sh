@@ -2104,9 +2104,18 @@ _api_cmd_diag_fix() {
 }
 
 _api_cmd_healthcheck() {
-    local mode="${1:-quick}"
-    [[ "$mode" = "deep" ]] || mode="quick"
+    local mode="${1:-deep}"
+    [[ "$mode" = "quick" ]] || mode="deep"
     run_health_check_py "$mode" "json"
+}
+
+_api_cmd_autofix() {
+    local mode="${1:-targeted}"
+    case "$mode" in
+        targeted|seamless|full) ;;
+        *) mode="targeted" ;;
+    esac
+    run_targeted_autofix "$mode" "json"
 }
 
 _api_cmd_health_daily_set() {
@@ -2923,6 +2932,7 @@ angum_api_dispatch() {
         diag)                   _api_cmd_diag ;;
         diag-fix)               _api_cmd_diag_fix ;;
         healthcheck)            _api_cmd_healthcheck "$@" ;;
+        autofix)                _api_cmd_autofix "$@" ;;
         health-daily-set)       _api_cmd_health_daily_set "$@" ;;
         offsite-backup-info)    _api_cmd_offsite_backup_info ;;
         offsite-backup-set)     _api_cmd_offsite_backup_set "$@" ;;

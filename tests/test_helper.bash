@@ -21,6 +21,7 @@ setup_angum_env() {
     NAIVE_CADDY_DIR="$BATS_TEST_TMPDIR/angum-naive-etc"
     NAIVE_CERT_STORE="$BATS_TEST_TMPDIR/angum-certs"
     NAIVE_CADDYFILE="$BATS_TEST_TMPDIR/Caddyfile"
+    NAIVE_SVC="$BATS_TEST_TMPDIR/angum-naive.service"
     HEALTH_SVC="$BATS_TEST_TMPDIR/angum-health.service"
     HEALTH_TMR="$BATS_TEST_TMPDIR/angum-health.timer"
     OFFSITE_BKP_KEY="$WORKDIR/offsite_backup.key"

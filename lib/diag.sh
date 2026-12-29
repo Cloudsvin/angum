@@ -1220,15 +1220,19 @@ ensure_speedtest_cli() {
 }
 
 run_health_check_py() {
-    local mode="${1:-quick}"
+    local mode="${1:-deep}"
     local fmt="${2:-json}"
     local layer="${3:-}"
+    local use_color="${4:-0}"
     local hc_py="${ANGUM_ROOT}/py/angum/healthcheck.py"
     if [ ! -f "$hc_py" ]; then
         echo '{"ok":false,"error":"healthcheck.py not found"}'
         return 1
     fi
     load_settings 2>/dev/null || true
+    local extra_args=()
+    [ -n "$layer" ] && extra_args+=(--layer "$layer")
+    [ "$use_color" = "1" ] && extra_args+=(--color)
     ANGUM_WORKDIR="$WORKDIR" \
     ANGUM_CONF_DIR="$CONF_DIR" \
     ANGUM_SETTINGS="$SETTINGS_CONF" \
@@ -1249,12 +1253,295 @@ run_health_check_py() {
     ANGUM_SINGBOX_CONF="$SINGBOX_CONF" \
     ANGUM_SB_RULESETS_DIR="$SB_RULESETS_DIR" \
     ANGUM_NGINX_DECOY_CONF="$NGINX_DECOY_CONF" \
+    ANGUM_NGINX_DECOY_DIR="$NGINX_DECOY_DIR" \
     ANGUM_NGINX_SUBS_INC="$NGINX_SUBS_INC" \
     ANGUM_NGINX_SUBS_MAP="$NGINX_SUBS_MAP" \
     ANGUM_SUBS_DIR="$SUBS_DIR" \
     ANGUM_WATCHDOG_SCRIPT="$WATCHDOG_SCRIPT" \
     ANGUM_OPENFLUX_CONF="$OPENFLUX_CONF" \
-    python3 "$hc_py" --mode "$mode" --format "$fmt" --version "${ANGUM_VERSION:-v4.9.9}" ${layer:+--layer "$layer"}
+    ANGUM_OPENFLUX_CLIENTS_DIR="$OPENFLUX_CLIENTS_DIR" \
+    ANGUM_IPOPTS_GUARD="$IPOPTS_GUARD_BIN" \
+    python3 "$hc_py" --mode "$mode" --format "$fmt" --version "${ANGUM_VERSION:-v4.10.1}" "${extra_args[@]}"
+}
+
+_apply_single_fix_id() {
+    local fid="$1"
+    load_settings 2>/dev/null || true
+    case "$fid" in
+        dpkg_repair)
+            dpkg --configure -a >> "$LOG_FILE" 2>&1 || return 1
+            apt_safe install -f -y >> "$LOG_FILE" 2>&1 || return 1
+            ;;
+        perms)
+            check_file_permissions >/dev/null 2>&1 || true
+            [ -f "$NAIVE_USERS" ] && chmod 600 "$NAIVE_USERS" 2>/dev/null || true
+            [ -f "$CLIENT_META" ] && chmod 600 "$CLIENT_META" 2>/dev/null || true
+            [ -f "$BOT_CONF" ] && chmod 600 "$BOT_CONF" 2>/dev/null || true
+            [ -f "$XRAY_CONF" ] && chmod 600 "$XRAY_CONF" 2>/dev/null || true
+            ;;
+        sysctl)
+            apply_sysctl_tuning >/dev/null 2>&1 || return 1
+            [ -f "$SYSCTL_SEC_CONF" ] && sysctl -p "$SYSCTL_SEC_CONF" >> "$LOG_FILE" 2>&1 || true
+            ;;
+        unit_naive)
+            [ -f "$NAIVE_SVC" ] || return 0
+            local _chg=0
+            if ! grep -q "^TimeoutStopSec=" "$NAIVE_SVC" 2>/dev/null; then
+                sed -i '/^Restart=always/i TimeoutStopSec=10' "$NAIVE_SVC" 2>/dev/null || true
+                _chg=1
+            fi
+            if ! grep -q "^StartLimitIntervalSec=" "$NAIVE_SVC" 2>/dev/null; then
+                sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$NAIVE_SVC" 2>/dev/null || true
+                _chg=1
+            fi
+            [ "$_chg" -eq 1 ] && systemctl daemon-reload >/dev/null 2>&1 || true
+            ;;
+        unit_xray)
+            [ -f "$XRAY_SVC" ] || return 0
+            if ! grep -q "^StartLimitIntervalSec=" "$XRAY_SVC" 2>/dev/null; then
+                sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$XRAY_SVC" 2>/dev/null || true
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            ;;
+        caddy_contract)
+            [ -f "$NAIVE_CADDYFILE" ] || return 0
+            local _cbak="${SESSION_TMP:-/tmp}/Caddyfile.bak.$$"
+            cp -f "$NAIVE_CADDYFILE" "$_cbak" 2>/dev/null || true
+            rebuild_naive_caddyfile >/dev/null 2>&1 || { cp -f "$_cbak" "$NAIVE_CADDYFILE" 2>/dev/null; rm -f "$_cbak"; return 1; }
+            if [ -x "$NAIVE_BIN" ] && ! "$NAIVE_BIN" validate --config "$NAIVE_CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+                cp -f "$_cbak" "$NAIVE_CADDYFILE" 2>/dev/null || true
+                rm -f "$_cbak"
+                return 1
+            fi
+            rm -f "$_cbak"
+            reload_or_restart_naive >/dev/null 2>&1 || true
+            ;;
+        xray_tff)
+            [ -f "$XRAY_CONF" ] || return 0
+            local _xbak="${SESSION_TMP:-/tmp}/xray.bak.$$"
+            cp -f "$XRAY_CONF" "$_xbak" 2>/dev/null || true
+            rebuild_xray_config >/dev/null 2>&1 || { cp -f "$_xbak" "$XRAY_CONF" 2>/dev/null; rm -f "$_xbak"; return 1; }
+            if [ -x "$XRAY_BIN" ] && ! "$XRAY_BIN" run -test -c "$XRAY_CONF" >/dev/null 2>&1; then
+                cp -f "$_xbak" "$XRAY_CONF" 2>/dev/null || true
+                rm -f "$_xbak"
+                return 1
+            fi
+            rm -f "$_xbak"
+            if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
+                systemctl restart angum-xray.service >/dev/null 2>&1 || return 1
+            fi
+            ;;
+        watchdog_update)
+            setup_ext_watchdog >/dev/null 2>&1 || return 1
+            ;;
+        traffic_flush_update)
+            setup_traffic_accounting "1" >/dev/null 2>&1 || return 1
+            ;;
+        awg_sync)
+            [ -f "$WG_CONF" ] || return 0
+            ensure_vpn_gen "force" >/dev/null 2>&1 || true
+            update_all_clients_obfuscation >/dev/null 2>&1 || return 1
+            ;;
+        geo_srs)
+            ensure_sb_geo_resources "0" >/dev/null 2>&1 || return 1
+            ;;
+        decoy_fouc)
+            deploy_nginx_decoy "preserve" >/dev/null 2>&1 || return 1
+            ;;
+        ipopts_fix)
+            [ -x "$IPOPTS_GUARD_BIN" ] && _vps_setup_ipopts_guard >/dev/null 2>&1 || true
+            ;;
+        ufw_sync)
+            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qiwE "(active|активен)"; then
+                _ensure_ufw_ssh_ports_allowed
+                if [ -f "$WG_CONF" ]; then
+                    ufw allow "$SERVER_PORT/udp" >> "$LOG_FILE" 2>&1 || true
+                    ufw allow in on wg0 to any port 10880 proto tcp >> "$LOG_FILE" 2>&1 || true
+                    ufw allow in on sb0 >> "$LOG_FILE" 2>&1 || true
+                    ufw route allow in on wg0 out on sb0 >> "$LOG_FILE" 2>&1 || true
+                    ufw route allow in on sb0 out on wg0 >> "$LOG_FILE" 2>&1 || true
+                fi
+                if [ -f "$NAIVE_CADDYFILE" ]; then
+                    ufw allow 80/tcp >> "$LOG_FILE" 2>&1 || true
+                    ufw allow "${NAIVE_PORT:-443}/tcp" >> "$LOG_FILE" 2>&1 || true
+                fi
+                ufw reload >> "$LOG_FILE" 2>&1 || true
+            fi
+            ;;
+        awg_ks)
+            [ -f "$WG_CONF" ] || return 0
+            local srv_priv cur_hpk l_port peers_blk tmp_wg_mig
+            srv_priv=$(grep -m1 "^[[:space:]]*PrivateKey" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+            cur_hpk=$(grep -m1 "^[[:space:]]*HeaderProtectionKey" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+            l_port=$(grep -m1 "^[[:space:]]*ListenPort" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+            peers_blk=$(awk '/^# Client:|^\[Peer\]|^#PAUSED# \[Peer\]/{flag=1} flag{print}' "$WG_CONF")
+            if [ -n "$srv_priv" ]; then
+                tmp_wg_mig=$(mktemp "${WG_CONF}.tmp.$$.XXXXXX")
+                write_server_interface_section "$tmp_wg_mig" "$srv_priv" "${l_port:-$SERVER_PORT}" "${cur_hpk:-$HEADER_KEY}"
+                [ -n "$peers_blk" ] && printf '%s\n' "$peers_blk" >> "$tmp_wg_mig"
+                chmod 600 "$tmp_wg_mig"
+                mv -f "$tmp_wg_mig" "$WG_CONF"
+            fi
+            systemctl restart awg-quick@wg0 >/dev/null 2>&1 || return 1
+            ;;
+        awg_restart)
+            [ -f "$WG_CONF" ] || return 0
+            ensure_kernel_dkms_sync >/dev/null 2>&1 || true
+            modprobe amneziawg 2>/dev/null || true
+            systemctl reset-failed awg-quick@wg0 2>/dev/null || true
+            systemctl enable --now awg-quick@wg0 >/dev/null 2>&1 || return 1
+            systemctl restart awg-quick@wg0 >/dev/null 2>&1 || return 1
+            ;;
+        singbox_restart)
+            setup_singbox_service >/dev/null 2>&1 || return 1
+            invalidate_exit_ip_cache
+            ;;
+        naive_restart)
+            [ -f "$NAIVE_CADDYFILE" ] || return 0
+            systemctl reset-failed angum-naive.service 2>/dev/null || true
+            systemctl enable --now angum-naive.service >/dev/null 2>&1 || return 1
+            systemctl restart angum-naive.service >/dev/null 2>&1 || return 1
+            ;;
+        nginx_restart)
+            if command -v nginx >/dev/null 2>&1 && ! nginx -t >/dev/null 2>&1; then
+                deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
+                rebuild_client_subscriptions >/dev/null 2>&1 || true
+            fi
+            systemctl reset-failed nginx.service 2>/dev/null || true
+            systemctl restart nginx.service >/dev/null 2>&1 || return 1
+            ;;
+        xray_restart)
+            [ -f "$XRAY_CONF" ] || return 0
+            systemctl reset-failed angum-xray.service 2>/dev/null || true
+            systemctl enable --now angum-xray.service >/dev/null 2>&1 || return 1
+            systemctl restart angum-xray.service >/dev/null 2>&1 || return 1
+            ;;
+        openflux_restart)
+            [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ] || return 0
+            local _c_of
+            while IFS= read -r _c_of; do
+                [ -z "$_c_of" ] && continue
+                _of_read_client_conf "$_c_of" || continue
+                if [ "$OF_C_PAUSED" != "1" ]; then
+                    systemctl reset-failed "angum-openflux@${_c_of}.service" 2>/dev/null || true
+                    systemctl restart "angum-openflux@${_c_of}.service" >/dev/null 2>&1 || true
+                fi
+            done < <(_of_list_clients)
+            ;;
+        tunnel_extwg1)
+            systemctl restart awg-quick@extwg1 >/dev/null 2>&1 || return 1
+            invalidate_exit_ip_cache
+            ;;
+        tunnel_extwg2)
+            systemctl restart awg-quick@extwg2 >/dev/null 2>&1 || return 1
+            invalidate_exit_ip_cache
+            ;;
+        warp_reprobe)
+            auto_reprobe_warp_endpoint "1000" >/dev/null 2>&1 || reprobe_warp_endpoint >/dev/null 2>&1 || return 1
+            invalidate_exit_ip_cache
+            ;;
+        tunnel_psiphon)
+            systemctl restart angum-psiphon.service >/dev/null 2>&1 || return 1
+            invalidate_exit_ip_cache
+            ;;
+        tunnel_opera)
+            systemctl restart angum-opera.service >/dev/null 2>&1 || return 1
+            invalidate_exit_ip_cache
+            ;;
+        f2b_restart)
+            command -v fail2ban-client >/dev/null 2>&1 && _vps_configure_fail2ban "$(_vps_detect_current_ssh_port)" >/dev/null 2>&1 || return 1
+            ;;
+        bot_restart)
+            systemctl reset-failed angum-bot.service 2>/dev/null || true
+            systemctl restart angum-bot.service >/dev/null 2>&1 || return 1
+            ;;
+        subs_rebuild)
+            ensure_server_country "0" >/dev/null 2>&1 || true
+            rebuild_client_subscriptions >/dev/null 2>&1 || return 1
+            ;;
+        timers_enable)
+            [ -f /etc/systemd/system/angum-traffic.timer ] && systemctl enable --now angum-traffic.timer >/dev/null 2>&1 || setup_traffic_accounting "1" >/dev/null 2>&1 || true
+            [ -f "$WATCHDOG_TMR" ] && systemctl enable --now angum-watchdog.timer >/dev/null 2>&1 || setup_ext_watchdog >/dev/null 2>&1 || true
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+run_targeted_autofix() {
+    local mode="${1:-targeted}"  # targeted | seamless | full
+    local out_fmt="${2:-text}"   # text | json
+    local before_json
+    before_json=$(run_health_check_py "deep" "json" 2>/dev/null || echo '{"ok":false,"score":0,"fix_plan":[]}')
+
+    if [ "$mode" = "full" ]; then
+        run_server_autofix >/dev/null 2>&1 || true
+        local after_full
+        after_full=$(run_health_check_py "deep" "json" 2>/dev/null || echo '{"ok":false,"score":0}')
+        if [ "$out_fmt" = "json" ]; then
+            python3 - "$before_json" "$after_full" << 'PY_AF_FULL'
+import json, sys
+b, a = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+print(json.dumps({"ok": True, "mode": "full", "steps": [{"id": "full", "title": "Полное восстановление всех узлов", "ok": True}], "before": b, "after": a}, ensure_ascii=False))
+PY_AF_FULL
+        else
+            echo -e " ${GREEN}[OK]${NC}    Полное восстановление всех узлов завершено."
+        fi
+        return 0
+    fi
+
+    local plan_lines
+    plan_lines=$(python3 - "$before_json" "$mode" << 'PY_AF_PLAN'
+import json, sys
+d = json.loads(sys.argv[1])
+mode = sys.argv[2]
+for step in d.get("fix_plan", []):
+    if mode == "seamless" and step.get("impact") != "seamless":
+        continue
+    print(f"{step['id']}|{step['impact_label']}|{step['title']}")
+PY_AF_PLAN
+    )
+
+    local results_log="" fid imp_lbl title rc
+    while IFS='|' read -r fid imp_lbl title; do
+        [ -z "$fid" ] && continue
+        rc=0
+        _apply_single_fix_id "$fid" >/dev/null 2>&1 || rc=$?
+        if [ "$out_fmt" != "json" ]; then
+            if [ "$rc" -eq 0 ]; then
+                echo -e "  ${GREEN}[OK]${NC}    ${title} (${imp_lbl})"
+            else
+                echo -e "  ${RED}[FAIL]${NC}  ${title} (${imp_lbl})"
+            fi
+        fi
+        results_log+="${fid}|${rc}|${imp_lbl}|${title}"$'\n'
+    done <<< "$plan_lines"
+
+    local after_json
+    after_json=$(run_health_check_py "deep" "json" 2>/dev/null || echo '{"ok":false,"score":0}')
+    if [ "$out_fmt" = "json" ]; then
+        python3 - "$mode" "$results_log" "$before_json" "$after_json" << 'PY_AF_JSON'
+import json, sys
+mode, raw_res, b_s, a_s = sys.argv[1:5]
+steps = []
+for ln in raw_res.splitlines():
+    if not ln.strip():
+        continue
+    sp = ln.split("|", 3)
+    if len(sp) == 4:
+        steps.append({"id": sp[0], "ok": sp[1] == "0", "impact_label": sp[2], "title": sp[3]})
+print(json.dumps({
+    "ok": True,
+    "mode": mode,
+    "steps": steps,
+    "before": json.loads(b_s),
+    "after": json.loads(a_s),
+}, ensure_ascii=False))
+PY_AF_JSON
+    fi
+    return 0
 }
 
 run_health_daily_check() {
@@ -1291,52 +1578,132 @@ PY_DAILY_PARSE
     return 0
 }
 
-run_health_menu() {
+run_unified_diagnostics() {
     while true; do
         clear
+        echo -e "${CYAN} Выполняется глубокая E2E-диагностика всех узлов...${NC}"
+        local raw_json
+        raw_json=$(run_health_check_py "deep" "json" 2>/dev/null || true)
+        clear
+        if [ -z "$raw_json" ] || ! echo "$raw_json" | grep -q '"layers"'; then
+            run_server_diagnostics
+            return $?
+        fi
+
+        python3 - "${ANGUM_ROOT}/py/angum/healthcheck.py" "$raw_json" << 'PY_RENDER_TUI'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("hc", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.format_text_report(json.loads(sys.argv[2]), color=True))
+PY_RENDER_TUI
+
+        local plan_summary fix_cnt=0 seamless_cnt=0 restart_cnt=0
+        plan_summary=$(python3 - "$raw_json" << 'PY_PLAN_SHOW'
+import json, sys
+d = json.loads(sys.argv[1])
+fp = d.get("fix_plan", [])
+s_c = sum(1 for x in fp if x.get("impact") == "seamless")
+r_c = sum(1 for x in fp if x.get("impact") != "seamless")
+print(f"{len(fp)}|{s_c}|{r_c}")
+for i, x in enumerate(fp, 1):
+    print(f"PLAN|{i}|{x['impact']}|{x['impact_label']}|{x['title']}")
+PY_PLAN_SHOW
+        )
+        local hdr_ln
+        hdr_ln=$(echo "$plan_summary" | head -n 1)
+        IFS='|' read -r fix_cnt seamless_cnt restart_cnt <<< "$hdr_ln"
+
         local d_st="${RED}ВЫКЛ${NC}"
         if systemctl is-active --quiet angum-health.timer 2>/dev/null || systemctl is-enabled --quiet angum-health.timer 2>/dev/null; then
             d_st="${GREEN}ВКЛ${NC}"
         fi
-        echo -e "${CYAN}=========================================================${NC}"
-        echo -e " Проверка здоровья сервера и диагностика (${YELLOW}${ANGUM_VERSION}${NC})"
-        echo -e "${CYAN}=========================================================${NC}"
-        echo " 1. ⚡ Быстрая проверка всех узлов (~2–3 сек)"
-        echo " 2. 🔬 Глубокая E2E-проверка (TLS, XHTTP, подписки, туннели)"
-        echo " 3. 🩺 Классическая диагностика + автоисправление"
-        echo -e " 4. 🔔 Тихий суточный авточек: ${d_st} (переключить)"
-        echo " 0. Назад"
-        echo -e "${CYAN}=========================================================${NC}"
-        local h_opt
-        read -r -p " Выберите действие (0-4): " h_opt
-        case "${h_opt:-0}" in
-            1)
-                clear
-                run_health_check_py "quick" "text" || true
-                echo ""
-                read -r -p " Нажмите Enter для возврата..."
-                ;;
-            2)
-                clear
-                echo -e "${YELLOW} Выполняется глубокая E2E-проверка всех узлов (10–15 сек)...${NC}"
-                run_health_check_py "deep" "text" || true
-                echo ""
-                read -r -p " Нажмите Enter для возврата..."
-                ;;
-            3)
-                run_server_diagnostics
-                ;;
-            4)
-                if systemctl is-active --quiet angum-health.timer 2>/dev/null || systemctl is-enabled --quiet angum-health.timer 2>/dev/null; then
-                    remove_health_autocheck
-                    echo -e " ${YELLOW}Тихий суточный авточек отключён.${NC}"
+        echo -e " Тихий суточный авточек: ${d_st}"
+
+        if (( ${fix_cnt:-0} > 0 )); then
+            echo ""
+            echo -e " ${YELLOW}План адресного автоисправления (${fix_cnt} шагов):${NC}"
+            local _t _idx _imp _ilbl _ttl
+            while IFS='|' read -r _t _idx _imp _ilbl _ttl; do
+                [ "$_t" = "PLAN" ] || continue
+                if [ "$_imp" = "seamless" ]; then
+                    echo -e "  ${_idx}. ${_ttl} ${GREEN}[${_ilbl}]${NC}"
                 else
-                    setup_health_autocheck
-                    echo -e " ${GREEN}Тихий суточный авточек включён (раз в сутки; пишет в Telegram только при WARN/FAIL).${NC}"
+                    echo -e "  ${_idx}. ${_ttl} ${YELLOW}[${_ilbl}]${NC}"
                 fi
-                sleep 1.5
-                ;;
-            0) return 0 ;;
-        esac
+            done <<< "$plan_summary"
+            echo ""
+            echo -e "  ${GREEN}y${NC} (Enter) — адресный автофикс (только найденные проблемы)"
+            (( ${seamless_cnt:-0} > 0 )) && echo -e "  ${CYAN}s${NC}         — только бесшовные фиксы (${seamless_cnt} шт., без разрыва)"
+            echo -e "  ${YELLOW}f${NC}         — полное аварийное восстановление всех узлов"
+            echo -e "  ${CYAN}d${NC}         — переключить тихий суточный авточек"
+            echo -e "  n         — назад в меню"
+            local ans
+            read -r -p " Выберите действие [y/s/f/d/n]: " ans
+            case "${ans:-y}" in
+                y|Y)
+                    (( ${restart_cnt:-0} > 0 )) && warn_if_ssh_over_vpn
+                    echo ""
+                    run_targeted_autofix "targeted" "text"
+                    echo ""
+                    read -r -p " Нажмите Enter для повторной проверки..."
+                    continue
+                    ;;
+                s|S)
+                    echo ""
+                    run_targeted_autofix "seamless" "text"
+                    echo ""
+                    read -r -p " Нажмите Enter для повторной проверки..."
+                    continue
+                    ;;
+                f|F)
+                    warn_if_ssh_over_vpn
+                    echo ""
+                    run_targeted_autofix "full" "text"
+                    echo ""
+                    read -r -p " Нажмите Enter для повторной проверки..."
+                    continue
+                    ;;
+                d|D)
+                    if systemctl is-active --quiet angum-health.timer 2>/dev/null || systemctl is-enabled --quiet angum-health.timer 2>/dev/null; then
+                        remove_health_autocheck
+                        echo -e " ${YELLOW}Тихий суточный авточек отключён.${NC}"
+                    else
+                        setup_health_autocheck
+                        echo -e " ${GREEN}Тихий суточный авточек включён.${NC}"
+                    fi
+                    sleep 1.2
+                    continue
+                    ;;
+                *) return 0 ;;
+            esac
+        else
+            echo ""
+            local ans2
+            read -r -p " Enter — назад | d — переключить суточный авточек | f — полное восстановление: " ans2
+            case "${ans2:-}" in
+                d|D)
+                    if systemctl is-active --quiet angum-health.timer 2>/dev/null || systemctl is-enabled --quiet angum-health.timer 2>/dev/null; then
+                        remove_health_autocheck
+                    else
+                        setup_health_autocheck
+                    fi
+                    continue
+                    ;;
+                f|F)
+                    warn_if_ssh_over_vpn
+                    echo ""
+                    run_targeted_autofix "full" "text"
+                    echo ""
+                    read -r -p " Нажмите Enter для повторной проверки..."
+                    continue
+                    ;;
+                *) return 0 ;;
+            esac
+        fi
     done
+}
+
+run_health_menu() {
+    run_unified_diagnostics
 }

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Angum Server Healthcheck Engine (v4.10.0).
+"""Angum Unified Deep Server Healthcheck Engine (v4.10.1).
 
-Structured multi-layer self-check engine supporting:
-  - quick mode (~2-3s): host resources, configs/TLS, services, DB consistency, security
-  - deep mode (~10-15s): adds live TLS/SNI probes, XHTTP path probe, tunnel RTT/IP probes,
-    UA-based subscription E2E tests, and Telegram Bot API getMe check.
+Single comprehensive E2E self-check across 6 infrastructure layers with:
+  - Structured JSON output + deduplicated, dependency-ordered `fix_plan`
+  - Classic-style colored TUI output with hanging indent aligned under the first letter
+  - Full Python 3.12+ compatibility (timezone-aware UTC, direct http.client E2E tests)
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import http.client
 import json
 import os
 import re
@@ -21,9 +22,45 @@ import socket
 import stat
 import subprocess
 import sys
+import textwrap
 import time
 import urllib.error
 import urllib.request
+
+# Dependency-ordered catalog of targeted autofix actions
+FIX_CATALOG: dict[str, tuple[int, str, str, str]] = {
+    # fix_id: (order, title, impact ["seamless"|"restart"], impact_label)
+    "dpkg_repair":          (10, "Восстановить базу пакетов dpkg/APT",                  "restart",  "ремонт dpkg"),
+    "perms":                (15, "Исправить права (600) на секретные файлы",            "seamless", "без разрыва"),
+    "sysctl":               (20, "Применить сетевой тюнинг (ip_forward + BBR + sysctl)","seamless", "без разрыва"),
+    "unit_naive":           (25, "Обновить systemd-юнит angum-naive (TimeoutStopSec)",  "seamless", "без разрыва"),
+    "unit_xray":            (26, "Обновить systemd-юнит angum-xray (StartLimit=0)",     "seamless", "без разрыва"),
+    "caddy_contract":       (30, "Пересобрать Caddyfile (grace_period 5s, TLS reload)", "seamless", "без разрыва"),
+    "xray_tff":             (35, "Включить trustedXForwardedFor в Xray + рестарт Xray", "restart",  "рестарт Xray"),
+    "watchdog_update":      (40, "Обновить Watchdog (v3: Caddy/Xray/Nginx + WARP)",     "seamless", "без разрыва"),
+    "traffic_flush_update": (45, "Обновить traffic_flush.sh (v4 + живой портал)",       "seamless", "без разрыва"),
+    "awg_sync":             (50, "Синхронизировать .conf клиентов AWG 3.1",             "seamless", "без разрыва"),
+    "geo_srs":              (55, "Докачать базы GeoIP / Geosite (.srs)",                "seamless", "без разрыва"),
+    "decoy_fouc":           (58, "Обновить заглушку Nginx (Anti-FOUC / кэш статики)",   "seamless", "без разрыва"),
+    "ipopts_fix":           (60, "Восстановить защиту IPv4 IP-Options",                 "seamless", "без разрыва"),
+    "ufw_sync":             (65, "Синхронизировать правила фаервола UFW",               "seamless", "без разрыва"),
+    "awg_ks":               (70, "Восстановить AWG Kill Switch (wg0 -> sb0)",           "restart",  "рестарт AWG"),
+    "awg_restart":          (72, "Перезапустить / восстановить AmneziaWG 3.1 (wg0)",    "restart",  "рестарт AWG"),
+    "singbox_restart":      (75, "Пересобрать и перезапустить Sing-box",                "restart",  "рестарт Sing-box"),
+    "naive_restart":        (80, "Перезапустить NaiveProxy / Caddy (:443)",             "restart",  "рестарт Caddy"),
+    "nginx_restart":        (82, "Проверить и перезапустить Nginx (:8480)",             "restart",  "рестарт Nginx"),
+    "xray_restart":         (84, "Перезапустить Xray XHTTP (:10443)",                   "restart",  "рестарт Xray"),
+    "openflux_restart":     (86, "Восстановить каналы OpenFlux",                        "restart",  "рестарт OpenFlux"),
+    "tunnel_extwg1":        (90, "Перезапустить внешний туннель WG1 (extwg1)",          "restart",  "рестарт WG1"),
+    "tunnel_extwg2":        (91, "Перезапустить внешний туннель WG2 (extwg2)",          "restart",  "рестарт WG2"),
+    "warp_reprobe":         (92, "Переподобрать быстрый Endpoint WARP (warpscout)",     "restart",  "рестарт Sing-box"),
+    "tunnel_psiphon":       (93, "Перезапустить туннель Psiphon (:1081)",               "restart",  "рестарт Psiphon"),
+    "tunnel_opera":         (94, "Перезапустить туннель Opera Proxy (:18080)",          "restart",  "рестарт Opera"),
+    "f2b_restart":          (96, "Синхронизировать и перезапустить Fail2Ban",           "restart",  "рестарт Fail2Ban"),
+    "bot_restart":          (97, "Перезапустить Telegram-бот angum-bot.service",        "restart",  "рестарт бота"),
+    "subs_rebuild":         (98, "Пересобрать подписки, rate-limit и живой портал",     "seamless", "без разрыва"),
+    "timers_enable":        (99, "Включить обязательные таймеры (traffic / watchdog)",  "seamless", "без разрыва"),
+}
 
 
 def _env(key: str, default: str) -> str:
@@ -46,22 +83,31 @@ def _which(name: str) -> bool:
     return shutil.which(name) is not None
 
 
+def _read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+def _read_json(path: str):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 def _load_settings(path: str) -> dict[str, str]:
     res: dict[str, str] = {}
     if not path or not os.path.isfile(path):
         return res
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for ln in f:
-                s = ln.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip()
-                v = v.strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
-                    v = v[1:-1]
-                res[k] = v
+        for ln in _read_text(path).splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                v = v[1:-1]
+            res[k] = v
     except Exception:
         pass
     return res
@@ -108,10 +154,10 @@ def _parse_cert_days(cert_path: str) -> tuple[bool, int, str]:
     if rc != 0 or "notAfter=" not in out:
         return False, -1, err or "cannot read cert"
     raw = out.split("notAfter=", 1)[1].strip()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
         try:
             dt = datetime.datetime.strptime(raw, fmt)
-            now = datetime.datetime.utcnow()
             days = int((dt - now).total_seconds() // 86400)
             return True, days, raw
         except ValueError:
@@ -148,13 +194,23 @@ class LayerBuilder:
         self.checks: list[dict] = []
         self.summary_parts: list[str] = []
 
-    def add(self, cid: str, name: str, status: str, detail: str = "", autofixable: bool = False) -> None:
+    def add(
+        self,
+        cid: str,
+        name: str,
+        status: str,
+        detail: str = "",
+        fix_id: str = "",
+    ) -> None:
+        meta = FIX_CATALOG.get(fix_id) if (fix_id and status in ("warn", "fail")) else None
         self.checks.append({
             "id": cid,
             "name": name,
             "status": status,
             "detail": detail,
-            "autofixable": bool(autofixable),
+            "autofixable": bool(meta),
+            "fix_id": fix_id if meta else "",
+            "fix_impact": meta[2] if meta else "manual",
         })
 
     def note_summary(self, s: str) -> None:
@@ -173,12 +229,14 @@ class LayerBuilder:
         else:
             st, icon = "ok", "🟢"
 
-        if self.summary_parts:
-            summary = ", ".join(self.summary_parts[:3])
-        elif fail_c > 0:
-            summary = f"{fail_c} крит., {warn_c} предупр." if warn_c else f"{fail_c} крит."
+        if fail_c > 0:
+            first_f = next((c["name"] for c in self.checks if c["status"] == "fail"), "")
+            summary = f"{fail_c} крит. ({first_f})" if first_f else f"{fail_c} крит."
         elif warn_c > 0:
-            summary = f"{warn_c} предупрежд."
+            base = ", ".join(self.summary_parts[:2])
+            summary = f"{base} · {warn_c} предупр." if base else f"{warn_c} предупр."
+        elif self.summary_parts:
+            summary = ", ".join(self.summary_parts[:3])
         elif ok_c > 0:
             summary = f"{ok_c} проверок OK"
         else:
@@ -199,14 +257,12 @@ class LayerBuilder:
 def _check_system(ctx: dict, deep: bool) -> dict:
     lb = LayerBuilder("system", "Система и ресурсы", "Система")
 
-    # 1. RAM & Swap
     try:
         mem: dict[str, int] = {}
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for ln in f:
-                m = re.match(r"^(\w+):\s+(\d+)", ln)
-                if m:
-                    mem[m.group(1)] = int(m.group(2))
+        for ln in _read_text("/proc/meminfo").splitlines():
+            m = re.match(r"^(\w+):\s+(\d+)", ln)
+            if m:
+                mem[m.group(1)] = int(m.group(2))
         tot_kb = mem.get("MemTotal", 0)
         avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
         if tot_kb > 0:
@@ -217,7 +273,6 @@ def _check_system(ctx: dict, deep: bool) -> dict:
     except Exception as e:
         lb.add("ram", "Память RAM", "info", f"не удалось прочитать: {e}")
 
-    # 2. Disk & Inodes
     try:
         sv = os.statvfs("/")
         tot_mb = (sv.f_blocks * sv.f_frsize) / 1048576.0
@@ -233,7 +288,6 @@ def _check_system(ctx: dict, deep: bool) -> dict:
     except Exception as e:
         lb.add("disk_root", "Диск /", "info", str(e))
 
-    # 3. CPU Load Average
     try:
         l1, l5, _ = os.getloadavg()
         cores = os.cpu_count() or 1
@@ -242,7 +296,6 @@ def _check_system(ctx: dict, deep: bool) -> dict:
     except Exception:
         pass
 
-    # 4. NTP time sync
     if _which("timedatectl"):
         rc, out, _ = _run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], timeout=3.0)
         if rc == 0 and out in ("yes", "no"):
@@ -251,9 +304,7 @@ def _check_system(ctx: dict, deep: bool) -> dict:
                 lb.note_summary("NTP OK")
             else:
                 lb.add("ntp", "Синхронизация времени (NTP)", "warn", "часы не синхронизированы — риск ошибок TLS/AWG")
-                lb.note_summary("NTP OFF")
 
-    # 5. OOM killer in last 24h
     oom_hits = 0
     if _which("journalctl"):
         rc, out, _ = _run(["journalctl", "-k", "--since", "24 hours ago", "--no-pager", "-q"], timeout=4.0)
@@ -264,7 +315,6 @@ def _check_system(ctx: dict, deep: bool) -> dict:
     else:
         lb.add("oom", "OOM-killer ядра (24 ч)", "ok", "инцидентов не было")
 
-    # 6. Journald disk usage
     if _which("journalctl"):
         rc, out, _ = _run(["journalctl", "--disk-usage"], timeout=3.0)
         if rc == 0 and out:
@@ -275,37 +325,44 @@ def _check_system(ctx: dict, deep: bool) -> dict:
                 st = "warn" if j_mb > 250 else "ok"
                 lb.add("journal_size", "Размер логов journald", st, f"{val:g}{unit}")
 
-    # 7. Systemd failed units & Angum unit hardening
     if _which("systemctl"):
         rc, out, _ = _run(["systemctl", "--failed", "--no-legend", "--plain"], timeout=3.0)
         if rc == 0:
             failed_units = [ln.split()[0] for ln in out.splitlines() if ln.strip()]
             angum_failed = [u for u in failed_units if "angum" in u or "awg-quick" in u or "nginx" in u]
             if angum_failed:
-                lb.add("systemd_failed", "Службы systemd", "fail", f"упавшие службы: {', '.join(angum_failed[:4])}", autofixable=True)
+                lb.add("systemd_failed", "Службы systemd", "fail", f"упавшие службы: {', '.join(angum_failed[:4])}")
             elif failed_units:
                 lb.add("systemd_failed", "Службы systemd", "warn", f"сторонние failed-юниты: {', '.join(failed_units[:3])}")
             else:
                 lb.add("systemd_failed", "Службы systemd", "ok", "нет упавших юнитов")
 
-    # Unit hardening check (TimeoutStopSec / StartLimitIntervalSec=0)
     nv_svc = ctx["naive_svc"]
     if os.path.isfile(nv_svc):
-        txt = open(nv_svc, "r", encoding="utf-8", errors="ignore").read()
+        txt = _read_text(nv_svc)
         if "TimeoutStopSec=" in txt and "StartLimitIntervalSec=0" in txt:
             lb.add("unit_naive", "Юнит angum-naive.service", "ok", "TimeoutStopSec и StartLimitIntervalSec=0 заданы")
         else:
-            lb.add("unit_naive", "Юнит angum-naive.service", "warn", "нет TimeoutStopSec=10 или StartLimitIntervalSec=0", autofixable=True)
+            lb.add("unit_naive", "Юнит angum-naive.service", "warn", "нет TimeoutStopSec=10 или StartLimitIntervalSec=0", fix_id="unit_naive")
 
     xr_svc = ctx["xray_svc"]
     if os.path.isfile(xr_svc):
-        txt = open(xr_svc, "r", encoding="utf-8", errors="ignore").read()
+        txt = _read_text(xr_svc)
         if "StartLimitIntervalSec=0" in txt:
             lb.add("unit_xray", "Юнит angum-xray.service", "ok", "StartLimitIntervalSec=0 задан")
         else:
-            lb.add("unit_xray", "Юнит angum-xray.service", "warn", "нет StartLimitIntervalSec=0", autofixable=True)
+            lb.add("unit_xray", "Юнит angum-xray.service", "warn", "нет StartLimitIntervalSec=0", fix_id="unit_xray")
 
-    # 8. Reboot flag & dpkg integrity
+    if os.path.isfile(ctx["wg_conf"]):
+        try:
+            krel = os.uname().release
+            if os.path.isdir(f"/lib/modules/{krel}/build"):
+                lb.add("kern_hdrs", "Заголовки ядра (AWG)", "ok", f"linux-headers-{krel} установлены")
+            else:
+                lb.add("kern_hdrs", "Заголовки ядра (AWG)", "fail", f"отсутствуют linux-headers-{krel}", fix_id="awg_restart")
+        except Exception:
+            pass
+
     if os.path.exists("/var/run/reboot-required"):
         lb.add("reboot_req", "Перезагрузка ОС", "warn", "активен флаг /var/run/reboot-required")
     else:
@@ -313,7 +370,7 @@ def _check_system(ctx: dict, deep: bool) -> dict:
 
     if deep and _which("dpkg"):
         rc, _, _ = _run(["dpkg", "--audit"], timeout=5.0)
-        lb.add("dpkg", "База пакетов dpkg", "ok" if rc == 0 else "fail", "целостна" if rc == 0 else "обнаружены битые пакеты", autofixable=(rc != 0))
+        lb.add("dpkg", "База пакетов dpkg", "ok" if rc == 0 else "fail", "целостна" if rc == 0 else "обнаружены битые пакеты", fix_id="dpkg_repair")
 
     return lb.build()
 
@@ -323,14 +380,13 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
     st_cfg = ctx["settings"]
     tcp_ss = ctx["tcp_ss"]
 
-    # 1. Caddyfile syntax, grace_period 5s & root TLS block
     caddy_f = ctx["naive_caddyfile"]
     naive_dom = st_cfg.get("NAIVE_DOMAIN", "")
     if os.path.isfile(caddy_f):
-        c_txt = open(caddy_f, "r", encoding="utf-8", errors="ignore").read()
+        c_txt = _read_text(caddy_f)
         if os.path.isfile(ctx["naive_bin"]) and os.access(ctx["naive_bin"], os.X_OK):
             rc, _, err = _run([ctx["naive_bin"], "validate", "--config", caddy_f, "--adapter", "caddyfile"], timeout=6.0)
-            lb.add("caddy_val", "Валидация Caddyfile", "ok" if rc == 0 else "fail", "Valid configuration" if rc == 0 else err[:120], autofixable=(rc != 0))
+            lb.add("caddy_val", "Валидация Caddyfile", "ok" if rc == 0 else "fail", "Valid configuration" if rc == 0 else err[:120], fix_id="caddy_contract")
         has_gp = "grace_period 5s" in c_txt
         bad_catchall = bool(naive_dom and re.search(rf"^:443,\s*{re.escape(naive_dom)}:443", c_txt, re.M))
         if has_gp and not bad_catchall:
@@ -341,13 +397,12 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
                 probs.append("нет grace_period 5s")
             if bad_catchall:
                 probs.append("catch-all :443 блокирует автопродление TLS")
-            lb.add("caddy_contract", "Контракт Caddy (TLS/Grace)", "warn", "; ".join(probs), autofixable=True)
+            lb.add("caddy_contract", "Контракт Caddy (TLS/Grace)", "warn", "; ".join(probs), fix_id="caddy_contract")
 
-    # 2. Xray config syntax & trustedXForwardedFor
     xr_conf = ctx["xray_conf"]
     if os.path.isfile(xr_conf):
         try:
-            xc = json.load(open(xr_conf, "r", encoding="utf-8"))
+            xc = _read_json(xr_conf)
             vless_inbs = [i for i in xc.get("inbounds", []) if i.get("protocol") == "vless"]
             has_tff = bool(vless_inbs) and all(
                 bool(((i.get("streamSettings") or {}).get("sockopt") or {}).get("trustedXForwardedFor"))
@@ -356,65 +411,69 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
             if has_tff:
                 lb.add("xray_tff", "Xray trustedXForwardedFor", "ok", "реальные IP клиентов включены")
             else:
-                lb.add("xray_tff", "Xray trustedXForwardedFor", "warn", "не задан — анти-шеринг не видит реальные IP Xray", autofixable=True)
+                lb.add("xray_tff", "Xray trustedXForwardedFor", "warn", "не задан — анти-шеринг не видит реальные IP Xray", fix_id="xray_tff")
         except Exception as e:
-            lb.add("xray_json", "JSON конфиг Xray", "fail", f"ошибка чтения: {e}", autofixable=True)
+            lb.add("xray_json", "JSON конфиг Xray", "fail", f"ошибка чтения: {e}", fix_id="xray_tff")
 
         if os.path.isfile(ctx["xray_bin"]) and os.access(ctx["xray_bin"], os.X_OK):
             rc, _, err = _run([ctx["xray_bin"], "run", "-test", "-c", xr_conf], timeout=6.0)
-            lb.add("xray_val", "Валидация Xray-core", "ok" if rc == 0 else "fail", "Configuration OK" if rc == 0 else err[:120], autofixable=(rc != 0))
+            lb.add("xray_val", "Валидация Xray-core", "ok" if rc == 0 else "fail", "Configuration OK" if rc == 0 else err[:120], fix_id="xray_tff")
 
         api_port = int(st_cfg.get("XRAY_API_PORT", "10085") or 10085)
         if _svc_active("angum-xray.service"):
             ok_api = _port_listening(tcp_ss, api_port, "127.0.0.1")
-            lb.add("xray_api", f"Xray gRPC API (:{api_port})", "ok" if ok_api else "warn", "доступен" if ok_api else "порт не слушается")
+            lb.add("xray_api", f"Xray gRPC API (:{api_port})", "ok" if ok_api else "warn", "доступен" if ok_api else "порт не слушается", fix_id="xray_restart")
 
-    # 3. Sing-box config check
     sb_conf = ctx["singbox_conf"]
     if os.path.isfile(sb_conf):
         if os.path.isfile(ctx["singbox_bin"]) and os.access(ctx["singbox_bin"], os.X_OK):
             rc, _, err = _run([ctx["singbox_bin"], "check", "-c", sb_conf], timeout=6.0)
-            lb.add("sb_val", "Валидация Sing-box", "ok" if rc == 0 else "fail", "конфигурация валидна" if rc == 0 else err[:120], autofixable=(rc != 0))
+            lb.add("sb_val", "Валидация Sing-box", "ok" if rc == 0 else "fail", "конфигурация валидна" if rc == 0 else err[:120], fix_id="singbox_restart")
         else:
             try:
-                json.load(open(sb_conf, "r", encoding="utf-8"))
+                _read_json(sb_conf)
                 lb.add("sb_val", "JSON Sing-box", "ok", "валидный JSON")
             except Exception as e:
-                lb.add("sb_val", "JSON Sing-box", "fail", str(e), autofixable=True)
+                lb.add("sb_val", "JSON Sing-box", "fail", str(e), fix_id="singbox_restart")
 
-    # 4. Nginx syntax & rate-limit zone
     if os.path.isfile(ctx["nginx_decoy_conf"]):
         if _which("nginx"):
             rc, _, err = _run(["nginx", "-t"], timeout=5.0)
-            lb.add("nginx_val", "Синтаксис Nginx (nginx -t)", "ok" if rc == 0 else "fail", "OK" if rc == 0 else err[:120], autofixable=(rc != 0))
+            lb.add("nginx_val", "Синтаксис Nginx (nginx -t)", "ok" if rc == 0 else "fail", "OK" if rc == 0 else err[:120], fix_id="nginx_restart")
+        if st_cfg.get("NAIVE_DECOY_MODE", "builtin") != "proxy":
+            dec_idx = os.path.join(ctx["nginx_decoy_dir"], "index.html")
+            if os.path.isfile(dec_idx):
+                idx_txt = _read_text(dec_idx)
+                if 'id="anti-fouc"' in idx_txt:
+                    lb.add("decoy_fouc", "Заглушка Nginx (Anti-FOUC)", "ok", "защита активна")
+                else:
+                    lb.add("decoy_fouc", "Заглушка Nginx (Anti-FOUC)", "warn", "устаревший шаблон без anti-fouc", fix_id="decoy_fouc")
         if os.path.isfile(ctx["nginx_subs_map"]) and os.path.isfile(ctx["nginx_subs_inc"]):
-            m_txt = open(ctx["nginx_subs_map"], "r", encoding="utf-8", errors="ignore").read()
-            i_txt = open(ctx["nginx_subs_inc"], "r", encoding="utf-8", errors="ignore").read()
+            m_txt = _read_text(ctx["nginx_subs_map"])
+            i_txt = _read_text(ctx["nginx_subs_inc"])
             if "zone=angum_subs" in m_txt and "limit_req zone=angum_subs" in i_txt:
                 lb.add("nginx_rl", "Rate-limit подписок (/s/)", "ok", "активен (15r/m, burst=20)")
             else:
-                lb.add("nginx_rl", "Rate-limit подписок (/s/)", "warn", "не применён — пересоберите подписки", autofixable=True)
+                lb.add("nginx_rl", "Rate-limit подписок (/s/)", "warn", "не применён — пересоберите подписки", fix_id="subs_rebuild")
             if "singbox.json" in i_txt:
-                lb.add("subs_stale", "Устаревшие маршруты подписок", "warn", "обнаружены ссылки на singbox.json", autofixable=True)
+                lb.add("subs_stale", "Устаревшие маршруты подписок", "warn", "обнаружены ссылки на singbox.json", fix_id="subs_rebuild")
 
-    # 5. Script freshness markers
     tf_sh = os.path.join(ctx["workdir"], "traffic_flush.sh")
     if os.path.isfile(tf_sh):
-        t_txt = open(tf_sh, "r", encoding="utf-8", errors="ignore").read()
+        t_txt = _read_text(tf_sh)
         if "sharing_guard_v4" in t_txt:
             lb.add("tf_ver", "Скрипт traffic_flush.sh", "ok", "актуален (v4)")
         else:
-            lb.add("tf_ver", "Скрипт traffic_flush.sh", "warn", "устаревшая версия (нужен автофикс)", autofixable=True)
+            lb.add("tf_ver", "Скрипт traffic_flush.sh", "warn", "устаревшая версия (нужно обновление)", fix_id="traffic_flush_update")
 
     wd_sh = ctx["watchdog_script"]
     if os.path.isfile(wd_sh):
-        w_txt = open(wd_sh, "r", encoding="utf-8", errors="ignore").read()
-        if "watchdog_v2_entrypoints" in w_txt:
-            lb.add("wd_ver", "Скрипт watchdog.sh", "ok", "актуален (v2, входные службы)")
+        w_txt = _read_text(wd_sh)
+        if "watchdog_v3_warp_reprobe" in w_txt:
+            lb.add("wd_ver", "Скрипт watchdog.sh", "ok", "актуален (v3: входные службы + WARP)")
         else:
-            lb.add("wd_ver", "Скрипт watchdog.sh", "warn", "устаревшая версия без контроля Caddy/Xray", autofixable=True)
+            lb.add("wd_ver", "Скрипт watchdog.sh", "warn", "устаревшая версия без контроля Caddy/Xray или WARP", fix_id="watchdog_update")
 
-    # 6. Secret file permissions (no world-readable bits)
     bad_perms = []
     for p_chk in (ctx["wg_conf"], ctx["naive_users"], ctx["bot_conf"], ctx["client_meta"], ctx["xray_conf"]):
         if os.path.isfile(p_chk):
@@ -422,11 +481,10 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
             if mode >= 0 and (mode & 0o077):
                 bad_perms.append(f"{os.path.basename(p_chk)}({oct(mode)[2:]})")
     if bad_perms:
-        lb.add("perms", "Права на секретные файлы", "warn", f"слишком открытые права: {', '.join(bad_perms)}", autofixable=True)
+        lb.add("perms", "Права на секретные файлы", "warn", f"слишком открытые права: {', '.join(bad_perms)}", fix_id="perms")
     else:
         lb.add("perms", "Права на секретные файлы", "ok", "защищены (600)")
 
-    # 7. TLS certificates across all domains
     domains_to_check = []
     if naive_dom:
         domains_to_check.append((naive_dom, True))
@@ -472,7 +530,6 @@ def _check_protocols(ctx: dict, deep: bool) -> dict:
     tcp_ss, udp_ss = ctx["tcp_ss"], ctx["udp_ss"]
     active_protos = []
 
-    # 1. AmneziaWG 3.1
     if os.path.isfile(ctx["wg_conf"]):
         rc_m, mods, _ = _run(["lsmod"], timeout=3.0)
         mod_ok = (rc_m == 0 and any(ln.startswith("amneziawg") for ln in mods.splitlines()))
@@ -486,26 +543,31 @@ def _check_protocols(ctx: dict, deep: bool) -> dict:
                 det.append("модуль ядра не загружен")
             if not svc_ok:
                 det.append("awg-quick@wg0 остановлен")
-            lb.add("awg_svc", "AmneziaWG 3.1 (wg0)", "fail", "; ".join(det), autofixable=True)
+            lb.add("awg_svc", "AmneziaWG 3.1 (wg0)", "fail", "; ".join(det), fix_id="awg_restart")
+
+        if _which("dkms"):
+            krel = os.uname().release
+            rc_d, d_out, _ = _run(["dkms", "status"], timeout=4.0)
+            dkms_ok = (rc_d == 0 and bool(re.search(rf"amneziawg.*{re.escape(krel)}.*installed", d_out)))
+            lb.add("awg_dkms", "DKMS-модуль AmneziaWG", "ok" if dkms_ok else "fail", f"собран для {krel}" if dkms_ok else f"не собран для ядра {krel}", fix_id="awg_restart")
 
         rc_n, nft_out, _ = _run(["nft", "list", "table", "ip", "angum-wg-wg0"], timeout=3.0)
         ks_ok = (rc_n == 0 and 'oifname "sb0" accept' in nft_out and "maxseg" in nft_out and "masquerade" not in nft_out)
-        lb.add("awg_ks", "AWG Kill Switch (wg0 -> sb0)", "ok" if ks_ok else "fail", "активен" if ks_ok else "отсутствует или устарел", autofixable=(not ks_ok))
+        lb.add("awg_ks", "AWG Kill Switch (wg0 -> sb0)", "ok" if ks_ok else "fail", "активен" if ks_ok else "отсутствует или устарел", fix_id="awg_ks")
 
-    # 2. NaiveProxy / Caddy
     naive_port = int(st_cfg.get("NAIVE_PORT", "443") or 443)
     naive_dom = st_cfg.get("NAIVE_DOMAIN", "")
     if os.path.isfile(ctx["naive_caddyfile"]):
         nv_up = _svc_active("angum-naive.service") and _port_listening(tcp_ss, naive_port)
-        lb.add("naive_svc", f"NaiveProxy / Caddy (:{naive_port})", "ok" if nv_up else "fail", "активен и слушает TCP" if nv_up else "служба остановлена или порт не слушается", autofixable=(not nv_up))
+        lb.add("naive_svc", f"NaiveProxy / Caddy (:{naive_port})", "ok" if nv_up else "fail", "активен и слушает TCP" if nv_up else "служба остановлена или порт не слушается", fix_id="naive_restart")
         if nv_up:
             active_protos.append("NaiveProxy")
 
         quic_open = bool(re.search(rf"angum-naive.*:{naive_port}(?:\s|$)", udp_ss))
-        lb.add("naive_udp", "NaiveProxy TCP-only (без QUIC)", "fail" if quic_open else "ok", "обнаружен UDP-сокет!" if quic_open else "UDP/QUIC отключён", autofixable=quic_open)
+        lb.add("naive_udp", "NaiveProxy TCP-only (без QUIC)", "fail" if quic_open else "ok", "обнаружен UDP-сокет!" if quic_open else "UDP/QUIC отключён", fix_id="caddy_contract")
 
         up_ok = _port_listening(tcp_ss, 10881, "127.0.0.1")
-        lb.add("naive_up", "Связка NaiveProxy -> Sing-box (:10881)", "ok" if up_ok else "fail", "порт 10881 доступен" if up_ok else "127.0.0.1:10881 не отвечает", autofixable=(not up_ok))
+        lb.add("naive_up", "Связка NaiveProxy -> Sing-box (:10881)", "ok" if up_ok else "fail", "порт 10881 доступен" if up_ok else "127.0.0.1:10881 не отвечает", fix_id="singbox_restart")
 
         if deep and nv_up and naive_dom and _which("curl"):
             rc, out, err = _run([
@@ -517,19 +579,20 @@ def _check_protocols(ctx: dict, deep: bool) -> dict:
             ], timeout=6.0)
             parts = out.split()
             code = parts[0] if parts else "000"
-            hver = parts[1] if len(parts) > 1 else "?"
+            hver_raw = parts[1] if len(parts) > 1 else "?"
+            hver_map = {"2": "HTTP/2", "1.1": "HTTP/1.1", "3": "HTTP/3"}
+            hver = hver_map.get(hver_raw, f"HTTP/{hver_raw}")
             if rc == 0 and code in ("200", "301", "302", "307", "308"):
-                lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "ok", f"HTTP {code}, протокол {hver}, заглушка отдаётся")
+                lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "ok", f"HTTP {code}, {hver}, заглушка отдаётся")
             elif code == "407":
-                lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "fail", "вернул 407 Proxy Auth вместо заглушки (probe_resistance сломан!)")
+                lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "fail", "вернул 407 Proxy Auth вместо заглушки (probe_resistance сломан!)", fix_id="caddy_contract")
             else:
-                lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "fail", f"HTTP {code} ({err[:80]})")
+                lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "fail", f"HTTP {code} ({err[:80]})", fix_id="nginx_restart")
 
-    # 3. Xray VLESS XHTTP
     if os.path.isfile(ctx["xray_conf"]):
         d_port = int(st_cfg.get("XRAY_DIRECT_PORT", "10443") or 10443)
         xr_up = _svc_active("angum-xray.service") and _port_listening(tcp_ss, d_port, "127.0.0.1")
-        lb.add("xray_svc", f"Xray VLESS XHTTP (:{d_port})", "ok" if xr_up else "fail", "активен" if xr_up else "служба не активна или не слушает порт", autofixable=(not xr_up))
+        lb.add("xray_svc", f"Xray VLESS XHTTP (:{d_port})", "ok" if xr_up else "fail", "активен" if xr_up else "служба не активна или не слушает порт", fix_id="xray_restart")
         if xr_up:
             active_protos.append("Xray XHTTP")
 
@@ -546,40 +609,54 @@ def _check_protocols(ctx: dict, deep: bool) -> dict:
                     f"https://{xr_dom}:{naive_port}{xp}",
                 ], timeout=6.0)
                 if rc == 0 and code not in ("000", "502", "503", "504"):
-                    lb.add("e2e_xray_path", f"E2E XHTTP ({xr_dom})", "ok", f"Caddy -> Xray h2c отвечает (HTTP {code})")
+                    lb.add("e2e_xray_path", f"E2E XHTTP ({xr_dom})", "ok", "Caddy -> Xray h2c отвечает (путь активен)")
                 else:
-                    lb.add("e2e_xray_path", f"E2E XHTTP ({xr_dom})", "fail", f"Caddy -> Xray сбой (HTTP {code} {err[:60]})")
+                    lb.add("e2e_xray_path", f"E2E XHTTP ({xr_dom})", "fail", f"Caddy -> Xray сбой (HTTP {code} {err[:60]})", fix_id="xray_restart")
 
-            # Check real client IP logging in Xray access log
             xlog = ctx["xray_access_log"]
             if os.path.isfile(xlog):
                 try:
-                    lines = open(xlog, "r", encoding="utf-8", errors="ignore").read().splitlines()[-100:]
+                    lines = _read_text(xlog).splitlines()[-100:]
                     cli_lines = [ln for ln in lines if "email:" in ln and "[api -> api]" not in ln]
                     if cli_lines:
                         loopback_cnt = sum(1 for ln in cli_lines if "from tcp:127.0.0.1:" in ln or "from 127.0.0.1:" in ln)
                         if loopback_cnt == len(cli_lines):
-                            lb.add("xray_real_ip", "Логирование реальных IP Xray", "warn", "в access-логе только 127.0.0.1 — перезапустите Xray после обновления trustedXForwardedFor")
+                            lb.add("xray_real_ip", "Логирование реальных IP Xray", "warn", "в access-логе только 127.0.0.1 — обновите trustedXForwardedFor и перезапустите Xray", fix_id="xray_tff")
                         else:
                             lb.add("xray_real_ip", "Логирование реальных IP Xray", "ok", "фиксируются внешние IP клиентов")
                 except Exception:
                     pass
 
-    # 4. OpenFlux (ONLY if installed!)
     if os.path.isfile(ctx["openflux_conf"]):
         of_en = st_cfg.get("OPENFLUX_ENABLED", "off") == "on"
         if not of_en:
             lb.add("openflux_svc", "OpenFlux", "info", "остановлен вручную")
         else:
-            lb.add("openflux_svc", "OpenFlux", "ok", "включён")
-            active_protos.append("OpenFlux")
+            of_dir = ctx["openflux_clients_dir"]
+            of_tot, of_down = 0, 0
+            if os.path.isdir(of_dir):
+                for cname in os.listdir(of_dir):
+                    cf = os.path.join(of_dir, cname, "client.conf")
+                    if not os.path.isfile(cf):
+                        continue
+                    c_txt = _read_text(cf)
+                    if re.search(r"OPENFLUX_PAUSED=.*1", c_txt):
+                        continue
+                    of_tot += 1
+                    if not _svc_active(f"angum-openflux@{cname}.service"):
+                        of_down += 1
+            if of_down > 0:
+                lb.add("openflux_svc", "Каналы OpenFlux", "fail", f"не запущены {of_down} из {of_tot}", fix_id="openflux_restart")
+            else:
+                lb.add("openflux_svc", "Каналы OpenFlux", "ok", f"активны ({of_tot} шт.)")
+                active_protos.append("OpenFlux")
 
     if active_protos:
         lb.note_summary(", ".join(active_protos))
     return lb.build()
 
 
-def _probe_channel(title: str, curl_args: list[str]) -> tuple[str, bool, str]:
+def _probe_channel(title: str, curl_args: list[str]) -> tuple[str, bool, int, str]:
     rc, out, _ = _run(
         ["curl", "-fsS"] + curl_args + [
             "--connect-timeout", "4", "--max-time", "7",
@@ -597,8 +674,8 @@ def _probe_channel(title: str, curl_args: list[str]) -> tuple[str, bool, str]:
             timeout=6.0,
         )
         ip_txt = f" · IP {ip_s}" if (rc_ip == 0 and re.match(r"^\d+\.\d+\.\d+\.\d+$", ip_s)) else ""
-        return title, True, f"{ms} мс{ip_txt}"
-    return title, False, "таймаут / нет ответа"
+        return title, True, ms, f"{ms} мс{ip_txt}"
+    return title, False, -1, "таймаут / нет ответа"
 
 
 def _check_tunnels(ctx: dict, deep: bool) -> dict:
@@ -612,9 +689,8 @@ def _check_tunnels(ctx: dict, deep: bool) -> dict:
     if sb_active and rc_sb0 == 0 and sb_ports:
         lb.add("singbox_svc", "Маршрутизатор Sing-box", "ok", "sb0, :10880 и :10881 активны")
     else:
-        lb.add("singbox_svc", "Маршрутизатор Sing-box", "fail", "служба, sb0 или порты 10880/10881 не активны", autofixable=True)
+        lb.add("singbox_svc", "Маршрутизатор Sing-box", "fail", "служба, sb0 или порты 10880/10881 не активны", fix_id="singbox_restart")
 
-    # Clash API
     clash_ok = False
     try:
         with urllib.request.urlopen("http://127.0.0.1:9090/version", timeout=1.5) as r:
@@ -622,60 +698,56 @@ def _check_tunnels(ctx: dict, deep: bool) -> dict:
                 clash_ok = True
     except Exception:
         pass
-    lb.add("clash_api", "Sing-box Clash API (:9090)", "ok" if clash_ok else "warn", "отвечает" if clash_ok else "недоступен")
+    lb.add("clash_api", "Sing-box Clash API (:9090)", "ok" if clash_ok else "warn", "отвечает" if clash_ok else "недоступен", fix_id="singbox_restart")
 
-    # nftables & ip rule 111
     rc_nft, _, _ = _run(["nft", "list", "table", "ip", "angum_singbox"], timeout=2.0)
     rc_ipr, ipr_out, _ = _run(["ip", "rule", "show"], timeout=2.0)
     if rc_nft == 0 and rc_ipr == 0 and "lookup 111" in ipr_out:
         lb.add("sb_routing", "Правила перехвата (nft / Table 111)", "ok", "активны")
     else:
-        lb.add("sb_routing", "Правила перехвата (nft / Table 111)", "fail", "отсутствует angum_singbox или lookup 111", autofixable=True)
+        lb.add("sb_routing", "Правила перехвата (nft / Table 111)", "fail", "отсутствует angum_singbox или lookup 111", fix_id="singbox_restart")
 
-    # GeoIP / Geosite .srs count
     srs_dir = ctx["sb_rulesets_dir"]
     srs_cnt = 0
     if os.path.isdir(srs_dir):
         srs_cnt = sum(1 for fn in os.listdir(srs_dir) if fn.endswith(".srs") and os.path.getsize(os.path.join(srs_dir, fn)) > 64)
-    lb.add("geo_srs", "Базы GeoIP / Geosite (.srs)", "ok" if srs_cnt >= 7 else "warn", f"загружено {srs_cnt} шт.", autofixable=(srs_cnt < 7))
+    lb.add("geo_srs", "Базы GeoIP / Geosite (.srs)", "ok" if srs_cnt >= 7 else "warn", f"загружено {srs_cnt} шт.", fix_id="geo_srs")
 
-    # Configured tunnels
-    probe_jobs: list[tuple[str, str, list[str]]] = []
+    probe_jobs: list[tuple[str, str, str, list[str], str]] = []
     if sb_ports:
-        probe_jobs.append(("probe_sb", "Выход Sing-box (:10881)", ["--socks5-hostname", "127.0.0.1:10881"]))
+        probe_jobs.append(("probe_sb", "Выход Sing-box (:10881)", "Sing-box", ["--socks5-hostname", "127.0.0.1:10881"], "singbox_restart"))
 
     for idx in (1, 2):
         iface = f"extwg{idx}"
         if os.path.isfile(os.path.join(ctx["conf_dir"], f"{iface}.conf")):
             rc_i, _, _ = _run(["ip", "link", "show", iface], timeout=2.0)
             up = (rc_i == 0 and _svc_active(f"awg-quick@{iface}"))
-            lb.add(f"tun_{iface}", f"Туннель WG{idx} ({iface})", "ok" if up else "fail", "активен" if up else "остановлен", autofixable=(not up))
+            lb.add(f"tun_{iface}", f"Туннель WG{idx} ({iface})", "ok" if up else "fail", "активен" if up else "остановлен", fix_id=f"tunnel_{iface}")
             if up:
-                probe_jobs.append((f"probe_{iface}", f"WG{idx} ({iface})", ["--interface", iface]))
+                probe_jobs.append((f"probe_{iface}", f"WG{idx} ({iface})", f"WG{idx}", ["--interface", iface], f"tunnel_{iface}"))
 
     if st_cfg.get("WARP_ENABLED", "off") == "on":
         warp_up = os.path.isfile(os.path.join(ctx["workdir"], "warp.json")) and _port_listening(tcp_ss, 10882, "127.0.0.1")
-        lb.add("tun_warp", "Cloudflare WARP (:10882)", "ok" if warp_up else "fail", "активен" if warp_up else "не запущен", autofixable=(not warp_up))
+        lb.add("tun_warp", "Cloudflare WARP (:10882)", "ok" if warp_up else "fail", "активен" if warp_up else "не запущен", fix_id="warp_reprobe")
         if warp_up:
-            probe_jobs.append(("probe_warp", "WARP", ["--socks5-hostname", "127.0.0.1:10882"]))
+            probe_jobs.append(("probe_warp", "WARP", "WARP", ["--socks5-hostname", "127.0.0.1:10882"], "warp_reprobe"))
 
     if os.path.isfile(os.path.join(ctx["workdir"], "psiphon", "psiphon.config")):
         psi_up = _svc_active("angum-psiphon.service") and _port_listening(tcp_ss, 1081, "127.0.0.1")
-        lb.add("tun_psiphon", "Psiphon (:1081)", "ok" if psi_up else "fail", "активен" if psi_up else "остановлен", autofixable=(not psi_up))
+        lb.add("tun_psiphon", "Psiphon (:1081)", "ok" if psi_up else "fail", "активен" if psi_up else "остановлен", fix_id="tunnel_psiphon")
         if psi_up:
-            probe_jobs.append(("probe_psiphon", "Psiphon", ["--socks5-hostname", "127.0.0.1:1081"]))
+            probe_jobs.append(("probe_psiphon", "Psiphon", "Psiphon", ["--socks5-hostname", "127.0.0.1:1081"], "tunnel_psiphon"))
 
     op_conf = os.path.join(ctx["workdir"], "opera", "opera.conf")
     if os.path.isfile(op_conf):
         op_up = _svc_active("angum-opera.service") and _port_listening(tcp_ss, 18080, "127.0.0.1")
-        lb.add("tun_opera", "Opera Proxy (:18080)", "ok" if op_up else "fail", "активен" if op_up else "остановлен", autofixable=(not op_up))
+        lb.add("tun_opera", "Opera Proxy (:18080)", "ok" if op_up else "fail", "активен" if op_up else "остановлен", fix_id="tunnel_opera")
         if op_up:
             op_cfg = _load_settings(op_conf)
             op_args = ["--socks5-hostname", "127.0.0.1:18080"] if op_cfg.get("OPERA_MODE") == "socks5" else ["-x", "http://127.0.0.1:18080"]
-            probe_jobs.append(("probe_opera", "Opera", op_args))
+            probe_jobs.append(("probe_opera", "Opera", "Opera", op_args, "tunnel_opera"))
 
     if deep and _which("curl"):
-        # DNS check
         try:
             socket.getaddrinfo("cloudflare.com", 443, socket.AF_INET)
             lb.add("dns_resolve", "DNS-резолв сервера", "ok", "cloudflare.com резолвится")
@@ -684,12 +756,18 @@ def _check_tunnels(ctx: dict, deep: bool) -> dict:
 
         if probe_jobs:
             with ThreadPoolExecutor(max_workers=min(6, len(probe_jobs))) as ex:
-                futs = [(cid, title, ex.submit(_probe_channel, title, args)) for cid, title, args in probe_jobs]
-                for cid, title, fut in futs:
-                    _, ok_p, det = fut.result()
-                    lb.add(cid, f"E2E {title}", "ok" if ok_p else "warn", det)
-                    if ok_p:
-                        lb.note_summary(f"{title.split()[0]} {det.split(' ·')[0]}")
+                futs = [(cid, title, short_n, fix_id, ex.submit(_probe_channel, title, args)) for cid, title, short_n, args, fix_id in probe_jobs]
+                for cid, title, short_n, fix_id, fut in futs:
+                    _, ok_p, ms, det = fut.result()
+                    if not ok_p:
+                        lb.add(cid, f"E2E {title}", "warn", det, fix_id=fix_id)
+                    elif ms > 1000:
+                        hint = " — высокий пинг (>1000 мс, рекомендуется переподбор через warpscout)" if cid == "probe_warp" else " — высокий пинг (>1000 мс)"
+                        lb.add(cid, f"E2E {title}", "warn", f"{det}{hint}", fix_id=fix_id if cid == "probe_warp" else "")
+                        lb.note_summary(f"{short_n} {ms} мс!")
+                    else:
+                        lb.add(cid, f"E2E {title}", "ok", det)
+                        lb.note_summary(f"{short_n} {ms} мс")
 
     return lb.build()
 
@@ -698,7 +776,6 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
     lb = LayerBuilder("subs", "Подписки и клиенты", "Подписки")
     st_cfg = ctx["settings"]
 
-    # 1. JSON files integrity
     meta_clients: dict = {}
     for j_id, j_lbl, j_path in (
         ("json_meta", "client_meta.json", ctx["client_meta"]),
@@ -707,14 +784,13 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
     ):
         if os.path.isfile(j_path):
             try:
-                data = json.load(open(j_path, "r", encoding="utf-8"))
+                data = _read_json(j_path)
                 if j_id == "json_meta":
                     meta_clients = data.get("clients") or {}
                 lb.add(j_id, f"База {j_lbl}", "ok", "валидный JSON")
             except Exception as e:
                 lb.add(j_id, f"База {j_lbl}", "fail", f"повреждён JSON: {e}")
 
-    # 2. Duplicate TG IDs (1-to-1 invariant)
     tg_map: dict[str, list[str]] = {}
     for cname, m in meta_clients.items():
         tid = str((m or {}).get("tg_id", "") or "").strip()
@@ -727,15 +803,18 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
     else:
         lb.add("tg_1to1", "Привязка Telegram 1-к-1", "ok", f"нарушений нет (привязано: {len(tg_map)})")
 
-    # 3. WG duplicate IPs & client list consistency
     wg_clients: set[str] = set()
+    paused_clients: set[str] = set()
     dup_ips: list[str] = []
     if os.path.isfile(ctx["wg_conf"]):
         seen_ips: set[str] = set()
-        for ln in open(ctx["wg_conf"], "r", encoding="utf-8", errors="ignore"):
-            mc = re.match(r"^# Client:\s*([^\s\[]+)", ln)
+        for ln in _read_text(ctx["wg_conf"]).splitlines():
+            mc = re.match(r"^# Client:\s*([^\s\[]+)(.*)", ln)
             if mc:
-                wg_clients.add(mc.group(1))
+                cn = mc.group(1)
+                wg_clients.add(cn)
+                if "[PAUSED]" in mc.group(2):
+                    paused_clients.add(cn)
             mi = re.search(r"AllowedIPs\s*=\s*([0-9.]+)/32", ln)
             if mi:
                 ip = mi.group(1)
@@ -749,13 +828,15 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
 
     nv_clients: set[str] = set()
     if os.path.isfile(ctx["naive_users"]):
-        for ln in open(ctx["naive_users"], "r", encoding="utf-8", errors="ignore"):
+        for ln in _read_text(ctx["naive_users"]).splitlines():
             s = ln.strip()
             if not s or ":" not in s:
                 continue
             u = s.split(":", 1)[0]
             if u.startswith("#PAUSED#"):
                 u = u[len("#PAUSED#"):]
+                if u:
+                    paused_clients.add(u)
             elif u.startswith("#"):
                 continue
             if u:
@@ -764,12 +845,11 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
     all_clients = wg_clients | nv_clients
     missing_meta = sorted(c for c in all_clients if c not in meta_clients)
     if missing_meta:
-        lb.add("cli_orphans", "Синхронизация метаданных клиентов", "warn", f"нет в client_meta.json: {', '.join(missing_meta[:4])}", autofixable=True)
+        lb.add("cli_orphans", "Синхронизация метаданных клиентов", "warn", f"нет в client_meta.json: {', '.join(missing_meta[:4])}", fix_id="subs_rebuild")
     else:
         lb.add("cli_orphans", "Синхронизация метаданных клиентов", "ok", f"{len(all_clients)}/{len(all_clients)} синхронизированы")
         lb.note_summary(f"{len(all_clients)}/{len(all_clients)} клиенты OK")
 
-    # 4. AWG client obfuscation sync
     if os.path.isfile(ctx["wg_conf"]) and os.path.isdir(ctx["clients_dir"]):
         unsynced = 0
         req_map = {
@@ -784,7 +864,7 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
                 if not fn.endswith(".conf"):
                     continue
                 c_vals: dict[str, str] = {}
-                for ln in open(os.path.join(ctx["clients_dir"], fn), "r", encoding="utf-8", errors="ignore"):
+                for ln in _read_text(os.path.join(ctx["clients_dir"], fn)).splitlines():
                     if "=" in ln:
                         k, v = ln.split("=", 1)
                         k = k.strip()
@@ -793,63 +873,73 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
                 if any(req_map[k] and c_vals.get(k, "") != req_map[k] for k in req_map):
                     unsynced += 1
             if unsynced > 0:
-                lb.add("awg_sync", "Синхронизация обфускации AWG", "warn", f"рассинхрон у {unsynced} клиентов", autofixable=True)
+                lb.add("awg_sync", "Синхронизация обфускации AWG", "warn", f"рассинхрон у {unsynced} клиентов", fix_id="awg_sync")
             else:
                 lb.add("awg_sync", "Синхронизация обфускации AWG", "ok", "все .conf актуальны")
 
-    # 5. Deep mode: E2E subscription HTTP tests by User-Agent
+    # Deep E2E subscription HTTP tests via direct http.client (fast, exact headers & bytes)
     naive_dom = st_cfg.get("NAIVE_DOMAIN", "")
-    if deep and naive_dom and os.path.isfile(ctx["nginx_subs_inc"]) and _which("curl"):
+    if deep and naive_dom and os.path.isfile(ctx["nginx_subs_inc"]):
         sample_tok = ""
         for cname, m in meta_clients.items():
+            if cname in paused_clients:
+                continue
             tok = str((m or {}).get("sub_token", "") or "").strip()
-            if tok and os.path.isdir(os.path.join(ctx["subs_dir"], tok)):
+            if tok and os.path.isfile(os.path.join(ctx["subs_dir"], tok, "sub.txt")):
                 sample_tok = tok
                 break
         if sample_tok:
             sub_port = ctx["subs_http_port"]
             ua_tests = [
-                ("Throne/1.0", f"/s/{sample_tok}", True, "routing"),
-                ("Karing/1.0", f"/s/{sample_tok}", True, ""),
-                ("Incy/1.0", f"/s/{sample_tok}", True, ""),
-                ("Mozilla/5.0", f"/s/{sample_tok}", False, ""),
-                ("Mozilla/5.0", f"/s/{sample_tok}/open/throne", False, ""),
-                ("Mozilla/5.0", f"/s/{sample_tok}/open/karing", False, ""),
-                ("Mozilla/5.0", f"/s/{sample_tok}/open/incy", False, ""),
+                ("Throne/1.0",  f"/s/{sample_tok}",             "b64",  "routing"),
+                ("Karing/1.0",  f"/s/{sample_tok}",             "b64",  ""),
+                ("Incy/1.0",    f"/s/{sample_tok}",             "b64",  ""),
+                ("Mozilla/5.0", f"/s/{sample_tok}",             "html", ""),
+                ("Mozilla/5.0", f"/s/{sample_tok}/status.json", "json", ""),
+                ("Mozilla/5.0", f"/s/{sample_tok}/open/throne", "html", ""),
+                ("Mozilla/5.0", f"/s/{sample_tok}/open/karing", "html", ""),
+                ("Mozilla/5.0", f"/s/{sample_tok}/open/incy",   "html", ""),
             ]
             bad_ua = []
-            for ua, path, expect_b64, must_hdr in ua_tests:
-                rc, out, _ = _run([
-                    "curl", "-sS", "-i",
-                    "-H", f"Host: {naive_dom}",
-                    "-A", ua,
-                    "--connect-timeout", "2", "--max-time", "4",
-                    f"http://127.0.0.1:{sub_port}{path}",
-                ], timeout=5.0)
-                if rc != 0 or "\r\n\r\n" not in out:
-                    bad_ua.append(f"{ua}:{path}(err)")
-                    continue
-                hdrs, body = out.split("\r\n\r\n", 1)
-                first_ln = hdrs.splitlines()[0] if hdrs else ""
-                if " 200 " not in first_ln:
-                    bad_ua.append(f"{ua}:{path}({first_ln[-15:]})")
-                    continue
-                if expect_b64:
-                    try:
-                        raw = base64.b64decode(body.strip(), validate=True)
-                        if not raw:
-                            bad_ua.append(f"{ua}(empty)")
-                    except Exception:
-                        bad_ua.append(f"{ua}(bad_b64)")
-                if must_hdr and f"{must_hdr}:" not in hdrs.lower():
-                    bad_ua.append(f"{ua}(no_{must_hdr})")
+            for ua, path, expect_kind, must_hdr in ua_tests:
+                conn = None
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", sub_port, timeout=4.0)
+                    conn.request("GET", path, headers={"Host": naive_dom, "User-Agent": ua})
+                    resp = conn.getresponse()
+                    body_bytes = resp.read()
+                    if resp.status != 200:
+                        bad_ua.append(f"{ua}:{path}(HTTP {resp.status})")
+                        continue
+                    if expect_kind == "b64":
+                        try:
+                            raw = base64.b64decode(body_bytes.strip(), validate=True)
+                            if not raw:
+                                bad_ua.append(f"{ua}(empty)")
+                        except Exception:
+                            bad_ua.append(f"{ua}(bad_b64)")
+                    elif expect_kind == "json":
+                        try:
+                            json.loads(body_bytes.decode("utf-8"))
+                        except Exception:
+                            bad_ua.append("status.json(bad_json)")
+                    if must_hdr and not resp.getheader(must_hdr):
+                        bad_ua.append(f"{ua}(no_{must_hdr})")
+                except Exception as exc:
+                    bad_ua.append(f"{ua}:{path}({type(exc).__name__})")
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
             if bad_ua:
-                lb.add("e2e_subs", "E2E выдача подписок (UA/Open)", "fail", f"ошибки: {', '.join(bad_ua[:3])}", autofixable=True)
+                lb.add("e2e_subs", "E2E выдача подписок (UA/Open)", "fail", f"ошибки: {', '.join(bad_ua[:3])}", fix_id="subs_rebuild")
             else:
-                lb.add("e2e_subs", "E2E выдача подписок (UA/Open)", "ok", "Throne/Karing/Incy/Portal/Open — все 200 OK")
+                lb.add("e2e_subs", "E2E выдача подписок (UA/Open)", "ok", "Throne/Karing/Incy/Portal/Status/Open — все 200 OK")
                 lb.note_summary("UA-тесты OK")
         else:
-            lb.add("e2e_subs", "E2E выдача подписок (UA/Open)", "info", "нет клиентов с активной подпиской")
+            lb.add("e2e_subs", "E2E выдача подписок (UA/Open)", "info", "нет активных клиентов с подпиской")
 
     return lb.build()
 
@@ -858,10 +948,9 @@ def _check_control(ctx: dict, deep: bool) -> dict:
     lb = LayerBuilder("control", "Бот, таймеры и защита", "Бот/Защита")
     st_cfg = ctx["settings"]
 
-    # 1. Telegram Bot service & logs & getMe
     if os.path.isfile(ctx["bot_conf"]):
         bot_up = _svc_active("angum-bot.service")
-        lb.add("bot_svc", "Служба angum-bot.service", "ok" if bot_up else "fail", "работает" if bot_up else "остановлена")
+        lb.add("bot_svc", "Служба angum-bot.service", "ok" if bot_up else "fail", "работает" if bot_up else "остановлена", fix_id="bot_restart")
         if _which("journalctl"):
             rc, out, _ = _run(["journalctl", "-u", "angum-bot.service", "--since", "1 hour ago", "--no-pager", "-q"], timeout=3.0)
             if rc == 0:
@@ -869,7 +958,7 @@ def _check_control(ctx: dict, deep: bool) -> dict:
                 lb.add("bot_logs", "Ошибки бота за 1 ч", "warn" if errs > 0 else "ok", f"найдено {errs} ошибок" if errs > 0 else "чисто")
         if deep and bot_up:
             try:
-                tok = str(json.load(open(ctx["bot_conf"], "r", encoding="utf-8")).get("token", "") or "")
+                tok = str(_read_json(ctx["bot_conf"]).get("token", "") or "")
                 if tok and ":" in tok and not tok.startswith("12345:TEST"):
                     with urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/getMe", timeout=5.0) as r:
                         res = json.loads(r.read().decode("utf-8"))
@@ -881,7 +970,6 @@ def _check_control(ctx: dict, deep: bool) -> dict:
             except Exception as e:
                 lb.add("bot_api", "Telegram API (getMe)", "warn", f"не удалось проверить: {str(e)[:60]}")
 
-    # 2. Systemd timers
     for t_id, t_unit, t_lbl, required in (
         ("tmr_traffic", "angum-traffic.timer", "Таймер трафика/квот", True),
         ("tmr_wd", "angum-watchdog.timer", "Таймер Watchdog", True),
@@ -893,56 +981,86 @@ def _check_control(ctx: dict, deep: bool) -> dict:
         if up:
             lb.add(t_id, t_lbl, "ok", "активен")
         elif required:
-            lb.add(t_id, t_lbl, "fail", "не активен", autofixable=True)
+            lb.add(t_id, t_lbl, "fail", "не активен", fix_id="timers_enable")
         else:
             lb.add(t_id, t_lbl, "info", "выключен")
 
-    # 3. VPS security (UFW, SSH, Fail2Ban, sysctl)
+    ssh_port = "22"
+    if _which("sshd"):
+        rc, s_out, _ = _run(["sshd", "-T"], timeout=3.0)
+        if rc == 0:
+            mp = re.search(r"^port\s+(\d+)", s_out, re.M)
+            if mp:
+                ssh_port = mp.group(1)
+            m = re.search(r"^passwordauthentication\s+(\S+)", s_out, re.M)
+            if m:
+                if m.group(1) == "no":
+                    lb.add("ssh_auth", "SSH аутентификация", "ok", f"только по ключам (порт {ssh_port}/tcp)")
+                else:
+                    lb.add("ssh_auth", "SSH аутентификация", "warn", f"вход по паролю включён (порт {ssh_port}/tcp)")
+
     if _which("ufw"):
         rc, u_out, _ = _run(["ufw", "status"], timeout=3.0)
         if rc == 0 and re.search(r"\b(active|активен)\b", u_out, re.I):
             lb.add("ufw", "Фаервол UFW", "ok", "активен")
+            if re.search(rf"(?:^|\s){re.escape(ssh_port)}/tcp\s+LIMIT(?:\s|$)", u_out, re.M):
+                lb.add("ufw_ssh", f"UFW rate-limit SSH ({ssh_port}/tcp)", "ok", "LIMIT активен")
+            elif re.search(rf"(?:^|\s){re.escape(ssh_port)}/tcp\s+ALLOW(?:\s|$)", u_out, re.M):
+                lb.add("ufw_ssh", f"UFW rate-limit SSH ({ssh_port}/tcp)", "warn", "открыт ALLOW без LIMIT")
             if os.path.isfile(ctx["naive_caddyfile"]):
                 np = st_cfg.get("NAIVE_PORT", "443") or "443"
                 if f"{np}/tcp" not in u_out:
-                    lb.add("ufw_naive", f"Порт {np}/tcp в UFW", "fail", "закрыт в UFW", autofixable=True)
+                    lb.add("ufw_naive", f"Порт {np}/tcp в UFW", "fail", "закрыт в UFW", fix_id="ufw_sync")
             if os.path.isfile(ctx["wg_conf"]):
                 sp = st_cfg.get("SERVER_PORT", "")
                 if sp and f"{sp}/udp" not in u_out:
-                    lb.add("ufw_awg", f"Порт {sp}/udp в UFW", "fail", "закрыт в UFW", autofixable=True)
+                    lb.add("ufw_awg", f"Порт {sp}/udp в UFW", "fail", "закрыт в UFW", fix_id="ufw_sync")
         else:
             lb.add("ufw", "Фаервол UFW", "warn", "отключён или нет прав")
 
-    if _which("sshd"):
-        rc, s_out, _ = _run(["sshd", "-T"], timeout=3.0)
-        if rc == 0:
-            m = re.search(r"^passwordauthentication\s+(\S+)", s_out, re.M)
-            if m:
-                if m.group(1) == "no":
-                    lb.add("ssh_auth", "SSH аутентификация", "ok", "только по ключам")
-                else:
-                    lb.add("ssh_auth", "SSH аутентификация", "warn", "вход по паролю включён")
-
     if _which("fail2ban-client") and os.path.isfile("/etc/fail2ban/jail.d/angum-sshd.local"):
         f2b_up = _svc_active("fail2ban")
-        lb.add("f2b", "Fail2Ban", "ok" if f2b_up else "fail", "активен" if f2b_up else "остановлен", autofixable=(not f2b_up))
+        lb.add("f2b", "Fail2Ban", "ok" if f2b_up else "fail", "активен" if f2b_up else "остановлен", fix_id="f2b_restart")
+
+    if os.path.isfile(ctx["ipopts_guard"]) and os.access(ctx["ipopts_guard"], os.X_OK):
+        rc_io, io_out, _ = _run([ctx["ipopts_guard"], "status"], timeout=3.0)
+        lb.add("ipopts", "Защита IPv4 IP-Options", "ok" if rc_io == 0 else "fail", io_out or ("активна" if rc_io == 0 else "правило не активно"), fix_id="ipopts_fix")
 
     try:
-        ip_fwd = open("/proc/sys/net/ipv4/ip_forward").read().strip()
-        bbr = open("/proc/sys/net/ipv4/tcp_congestion_control").read().strip()
+        ip_fwd = _read_text("/proc/sys/net/ipv4/ip_forward").strip()
+        bbr = _read_text("/proc/sys/net/ipv4/tcp_congestion_control").strip()
         if ip_fwd == "1" and bbr == "bbr":
             lb.add("sysctl", "Сетевой тюнинг (IPv4 + BBR)", "ok", "ip_forward=1, bbr")
         else:
-            lb.add("sysctl", "Сетевой тюнинг (IPv4 + BBR)", "warn", f"ip_forward={ip_fwd}, cc={bbr}", autofixable=True)
+            lb.add("sysctl", "Сетевой тюнинг (IPv4 + BBR)", "warn", f"ip_forward={ip_fwd}, cc={bbr}", fix_id="sysctl")
     except Exception:
         pass
 
     return lb.build()
 
 
-def run_healthcheck(mode: str = "quick", version: str = "v4.10.0") -> dict:
+def _build_fix_plan(layers: list[dict]) -> list[dict]:
+    found_ids: set[str] = set()
+    for l in layers:
+        for c in l.get("checks", []):
+            fid = c.get("fix_id", "")
+            if fid and fid in FIX_CATALOG and c.get("status") in ("warn", "fail"):
+                found_ids.add(fid)
+    ordered = sorted(found_ids, key=lambda k: FIX_CATALOG[k][0])
+    return [
+        {
+            "id": fid,
+            "title": FIX_CATALOG[fid][1],
+            "impact": FIX_CATALOG[fid][2],
+            "impact_label": FIX_CATALOG[fid][3],
+        }
+        for fid in ordered
+    ]
+
+
+def run_healthcheck(mode: str = "deep", version: str = "v4.10.1") -> dict:
     t0 = time.monotonic()
-    deep = (mode == "deep")
+    deep = (mode != "quick")
     workdir = _env("ANGUM_WORKDIR", "/opt/angum")
     conf_dir = _env("ANGUM_CONF_DIR", "/etc/amnezia/amneziawg")
     settings_p = _env("ANGUM_SETTINGS", os.path.join(workdir, "settings.conf"))
@@ -970,12 +1088,15 @@ def run_healthcheck(mode: str = "quick", version: str = "v4.10.0") -> dict:
         "singbox_conf": _env("ANGUM_SINGBOX_CONF", os.path.join(workdir, "singbox.json")),
         "sb_rulesets_dir": _env("ANGUM_SB_RULESETS_DIR", os.path.join(workdir, "singbox-rulesets")),
         "nginx_decoy_conf": _env("ANGUM_NGINX_DECOY_CONF", "/etc/nginx/sites-available/angum-decoy.conf"),
+        "nginx_decoy_dir": _env("ANGUM_NGINX_DECOY_DIR", "/var/www/angum-decoy"),
         "nginx_subs_inc": _env("ANGUM_NGINX_SUBS_INC", "/etc/nginx/angum-subs.inc"),
         "nginx_subs_map": _env("ANGUM_NGINX_SUBS_MAP", "/etc/nginx/conf.d/angum-subs-map.conf"),
         "subs_dir": _env("ANGUM_SUBS_DIR", "/var/lib/angum-subs"),
         "subs_http_port": int(_env("ANGUM_SUBS_HTTP_PORT", "8480")),
         "watchdog_script": _env("ANGUM_WATCHDOG_SCRIPT", os.path.join(workdir, "ext_watchdog.sh")),
         "openflux_conf": _env("ANGUM_OPENFLUX_CONF", os.path.join(workdir, "openflux", "openflux.conf")),
+        "openflux_clients_dir": _env("ANGUM_OPENFLUX_CLIENTS_DIR", os.path.join(workdir, "openflux", "clients")),
+        "ipopts_guard": _env("ANGUM_IPOPTS_GUARD", "/usr/local/sbin/angum-ipopts-guard"),
         "tcp_ss": tcp_ss,
         "udp_ss": udp_ss,
     }
@@ -996,7 +1117,7 @@ def run_healthcheck(mode: str = "quick", version: str = "v4.10.0") -> dict:
 
     score = max(0, min(100, 100 - fail_tot * 15 - warn_tot * 5))
     overall = "fail" if fail_tot > 0 else ("warn" if warn_tot > 0 else "ok")
-    autofixable = any(c.get("autofixable") and c.get("status") in ("warn", "fail") for l in layers for c in l["checks"])
+    fix_plan = _build_fix_plan(layers)
     daily_en = _svc_active("angum-health.timer") or _svc_enabled("angum-health.timer")
 
     return {
@@ -1008,49 +1129,102 @@ def run_healthcheck(mode: str = "quick", version: str = "v4.10.0") -> dict:
         "score": score,
         "status": overall,
         "counts": {"ok": ok_tot, "warn": warn_tot, "fail": fail_tot, "info": info_tot},
-        "autofixable": autofixable,
+        "autofixable": bool(fix_plan),
+        "fix_plan": fix_plan,
         "daily_enabled": daily_en,
         "layers": layers,
     }
 
 
-def format_text_report(res: dict, layer_id: str = "") -> str:
-    mode_lbl = "Глубокая E2E" if res.get("mode") == "deep" else "Быстрая"
+def _wrap_notification(tag_raw: str, tag_colored: str, body: str, width: int, body_color: str = "", reset: str = "") -> list[str]:
+    """Wrap body so every continuation line begins directly under the first uppercase letter of body."""
+    indent_len = len(tag_raw)  # Always 10 visible columns ("  [OK]    ", "  [WARN]  ", etc.)
+    avail = max(32, width - indent_len)
+    wrapped = textwrap.wrap(body, width=avail, break_long_words=False, break_on_hyphens=False) or [""]
+    out_lines = []
+    for idx, seg in enumerate(wrapped):
+        prefix = tag_colored if idx == 0 else (" " * indent_len)
+        if body_color:
+            out_lines.append(f"{prefix}{body_color}{seg}{reset}")
+        else:
+            out_lines.append(f"{prefix}{seg}")
+    return out_lines
+
+
+def format_text_report(res: dict, layer_id: str = "", color: bool = False, width: int = 0) -> str:
+    if width <= 0:
+        try:
+            cols = shutil.get_terminal_size(fallback=(76, 24)).columns
+            width = max(57, min(78, cols))
+        except Exception:
+            width = 76
+
+    C_CYN = "\033[0;36m" if color else ""
+    C_YEL = "\033[1;33m" if color else ""
+    C_GRN = "\033[0;32m" if color else ""
+    C_RED = "\033[0;31m" if color else ""
+    C_NC  = "\033[0m"    if color else ""
+
+    bar = f"{C_CYN}{'=' * 57}{C_NC}"
     dur_s = (res.get("duration_ms", 0) or 0) / 1000.0
     cnt = res.get("counts", {})
+    score = int(res.get("score", 0) or 0)
+    sc_col = C_GRN if score >= 90 else (C_YEL if score >= 70 else C_RED)
+
     lines = [
-        "=========================================================",
-        f" Здоровье сервера Angum ({res.get('version', '')}) — {res.get('score', 0)}/100",
-        f" Режим: {mode_lbl} ({dur_s:.1f}с) | OK: {cnt.get('ok', 0)} | WARN: {cnt.get('warn', 0)} | FAIL: {cnt.get('fail', 0)}",
-        "=========================================================",
+        bar,
+        f" Диагностика сервера Angum ({C_YEL}{res.get('version', '')}{C_NC}) — {sc_col}{score}/100{C_NC} ({dur_s:.1f}с)",
+        f" OK: {C_GRN}{cnt.get('ok', 0)}{C_NC} | WARN: {C_YEL}{cnt.get('warn', 0)}{C_NC} | FAIL: {C_RED}{cnt.get('fail', 0)}{C_NC}",
+        bar,
     ]
-    st_tag = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]", "info": "[INFO]"}
-    for l in res.get("layers", []):
-        if layer_id and l["id"] != layer_id:
+
+    tag_map = {
+        "ok":   ("  [OK]    ", f"  {C_GRN}[OK]{C_NC}    ", ""),
+        "warn": ("  [WARN]  ", f"  {C_YEL}[WARN]{C_NC}  ", C_YEL),
+        "fail": ("  [FAIL]  ", f"  {C_RED}[FAIL]{C_NC}  ", C_RED),
+        "info": ("  [INFO]  ", f"  {C_YEL}[INFO]{C_NC}  ", ""),
+    }
+
+    layers = [l for l in res.get("layers", []) if not layer_id or l["id"] == layer_id]
+    tot_l = len(layers)
+    for idx, l in enumerate(layers, 1):
+        lines.append("")
+        lines.append(f" {C_YEL}[{idx}/{tot_l}] {l['title']}:{C_NC}")
+        if not l["checks"]:
+            lines.extend(_wrap_notification("  [INFO]  ", f"  {C_YEL}[INFO]{C_NC}  ", "Нет активных компонентов в этом узле", width))
             continue
-        lines.append(f"\n{l['icon']} {l['title']} — {l['summary']}")
         for c in l["checks"]:
+            raw_t, col_t, body_c = tag_map.get(c["status"], tag_map["info"])
             det = f": {c['detail']}" if c.get("detail") else ""
-            lines.append(f"  {st_tag.get(c['status'], '[INFO]')} {c['name']}{det}")
+            body = f"{c['name']}{det}"
+            lines.extend(_wrap_notification(raw_t, col_t, body, width, body_color=body_c, reset=C_NC if body_c else ""))
+
+    lines.append("")
+    lines.append(bar)
+    fail_n = int(cnt.get("fail", 0) or 0)
+    warn_n = int(cnt.get("warn", 0) or 0)
+    if fail_n == 0 and warn_n == 0:
+        lines.append(f" {C_GRN}Итог диагностики: Проблем не обнаружено ({score}/100).{C_NC}")
+    else:
+        lines.append(f" {C_YEL}Итог диагностики: Крит. ошибок: {fail_n}, предупреждений: {warn_n} ({score}/100).{C_NC}")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Angum Server Healthcheck Engine")
-    ap.add_argument("--mode", choices=("quick", "deep"), default="quick")
+    ap = argparse.ArgumentParser(description="Angum Unified Deep Server Healthcheck Engine")
+    ap.add_argument("--mode", choices=("quick", "deep"), default="deep")
     ap.add_argument("--format", choices=("json", "text"), default="json")
     ap.add_argument("--layer", default="")
-    ap.add_argument("--version", default="v4.10.0")
+    ap.add_argument("--version", default="v4.10.1")
+    ap.add_argument("--color", action="store_true")
+    ap.add_argument("--width", type=int, default=0)
     args = ap.parse_args(argv)
 
     res = run_healthcheck(mode=args.mode, version=args.version)
     if args.format == "text":
-        print(format_text_report(res, layer_id=args.layer))
-    else:
-        print(json.dumps(res, ensure_ascii=False))
-    # Return exit code = fail_count (capped at 255) for CLI scripting when format=text
-    if args.format == "text":
+        print(format_text_report(res, layer_id=args.layer, color=args.color, width=args.width))
         return min(255, int(res["counts"]["fail"]))
+    print(json.dumps(res, ensure_ascii=False))
     return 0
 
 

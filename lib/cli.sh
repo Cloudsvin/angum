@@ -429,20 +429,16 @@ handle_cli_args() {
             echo -e "${CYAN}=========================================================${NC}"
             exit 0
             ;;
-        --diag)
-            run_server_diagnostics "noninteractive"
-            exit $?
-            ;;
-        --health)
-            run_health_check_py "quick" "text"
-            exit $?
-            ;;
-        --health-deep)
-            run_health_check_py "deep" "text"
+        --diag|--health|--health-deep)
+            run_health_check_py "deep" "text" "" "1"
             exit $?
             ;;
         --health-json)
-            run_health_check_py "${2:-quick}" "json"
+            run_health_check_py "${2:-deep}" "json"
+            exit $?
+            ;;
+        --autofix)
+            run_targeted_autofix "${2:-targeted}" "text"
             exit $?
             ;;
         --health-daily)
@@ -451,6 +447,10 @@ handle_cli_args() {
             ;;
         --offsite-backup)
             run_offsite_backup_to_telegram
+            exit $?
+            ;;
+        --reprobe-warp-auto)
+            auto_reprobe_warp_endpoint "${2:-0}"
             exit $?
             ;;
         --backup)
@@ -490,13 +490,13 @@ handle_cli_args() {
         --post-update)
             load_settings 2>/dev/null || true
             if [ -f /etc/systemd/system/angum-traffic.timer ]; then
-                setup_traffic_accounting >/dev/null 2>&1 || true
+                setup_traffic_accounting >/dev/null 2>&1 && echo "[OK] traffic_flush.sh обновлён" || true
             fi
-            if [ -f "$WATCHDOG_TMR" ] && ! grep -q "watchdog_v2_entrypoints" "$WATCHDOG_SCRIPT" 2>/dev/null; then
-                setup_ext_watchdog >/dev/null 2>&1 || true
+            if [ -f "$WATCHDOG_TMR" ] && ! grep -q "watchdog_v3_warp_reprobe" "$WATCHDOG_SCRIPT" 2>/dev/null; then
+                setup_ext_watchdog >/dev/null 2>&1 && echo "[OK] watchdog.sh обновлён (v3)" || true
             fi
             if [ ! -f "$HEALTH_TMR" ]; then
-                setup_health_autocheck >/dev/null 2>&1 || true
+                setup_health_autocheck >/dev/null 2>&1 && echo "[OK] суточный авточек включён" || true
             fi
             if [ -f "$NAIVE_SVC" ]; then
                 local _nv_u_chg=0
@@ -508,25 +508,47 @@ handle_cli_args() {
                     sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$NAIVE_SVC" 2>/dev/null || true
                     _nv_u_chg=1
                 fi
-                [ "$_nv_u_chg" -eq 1 ] && systemctl daemon-reload >/dev/null 2>&1 || true
+                if [ "$_nv_u_chg" -eq 1 ]; then
+                    systemctl daemon-reload >/dev/null 2>&1 || true
+                    echo "[OK] юнит angum-naive.service обновлён"
+                fi
             fi
             if [ -f "$XRAY_SVC" ] && ! grep -q "^StartLimitIntervalSec=" "$XRAY_SVC" 2>/dev/null; then
                 sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$XRAY_SVC" 2>/dev/null || true
                 systemctl daemon-reload >/dev/null 2>&1 || true
+                echo "[OK] юнит angum-xray.service обновлён"
             fi
-            if [ -f "$NAIVE_CADDYFILE" ] && ! grep -q "grace_period 5s" "$NAIVE_CADDYFILE" 2>/dev/null; then
+            if [ -f "$NAIVE_CADDYFILE" ] && { ! grep -q "grace_period 5s" "$NAIVE_CADDYFILE" 2>/dev/null || grep -qE "^:443,[[:space:]]*${NAIVE_DOMAIN:-__none__}:443" "$NAIVE_CADDYFILE" 2>/dev/null; }; then
+                local _pu_cbak="${SESSION_TMP:-/tmp}/Caddyfile.pu.$$"
+                cp -f "$NAIVE_CADDYFILE" "$_pu_cbak" 2>/dev/null || true
                 rebuild_naive_caddyfile >/dev/null 2>&1 || true
-                reload_or_restart_naive >/dev/null 2>&1 || true
+                if [ -x "$NAIVE_BIN" ] && "$NAIVE_BIN" validate --config "$NAIVE_CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+                    reload_or_restart_naive >/dev/null 2>&1 || true
+                    echo "[OK] Caddyfile обновлён (grace_period 5s, TLS)"
+                elif [ -f "$_pu_cbak" ]; then
+                    cp -f "$_pu_cbak" "$NAIVE_CADDYFILE" 2>/dev/null || true
+                    echo "[WARN] Caddyfile не прошёл валидацию — откат"
+                fi
+                rm -f "$_pu_cbak"
             fi
             if [ -f "$XRAY_CONF" ] && ! grep -q "trustedXForwardedFor" "$XRAY_CONF" 2>/dev/null; then
+                local _pu_xbak="${SESSION_TMP:-/tmp}/xray.pu.$$"
+                cp -f "$XRAY_CONF" "$_pu_xbak" 2>/dev/null || true
                 rebuild_xray_config >/dev/null 2>&1 || true
-                if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
-                    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+                if [ -x "$XRAY_BIN" ] && "$XRAY_BIN" run -test -c "$XRAY_CONF" >/dev/null 2>&1; then
+                    if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
+                        systemctl restart angum-xray.service >/dev/null 2>&1 || true
+                    fi
+                    echo "[OK] Xray trustedXForwardedFor включён"
+                elif [ -f "$_pu_xbak" ]; then
+                    cp -f "$_pu_xbak" "$XRAY_CONF" 2>/dev/null || true
+                    echo "[WARN] Xray config не прошёл тест — откат"
                 fi
+                rm -f "$_pu_xbak"
             fi
             ensure_server_country "0" >/dev/null 2>&1 || true
             if [ -f "$NAIVE_CADDYFILE" ]; then
-                rebuild_client_subscriptions >/dev/null 2>&1 || true
+                rebuild_client_subscriptions >/dev/null 2>&1 && echo "[OK] подписки и rate-limit обновлены" || true
             fi
             exit 0
             ;;

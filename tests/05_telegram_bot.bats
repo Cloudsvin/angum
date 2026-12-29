@@ -1153,7 +1153,7 @@ edited.clear()
 bot.handle_callback({"id": "c_d", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "m:diag"})
 txt_sum = edited[-1][2]
 cbs_sum = [b["callback_data"] for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
-assert "95/100" in txt_sum and "Быстрая" in txt_sum
+assert "95/100" in txt_sum and "E2E" in txt_sum
 for must_cb in ("hl:cat:system", "hl:cat:configs", "hl:cat:protocols", "hl:cat:tunnels", "hl:cat:subs", "hl:cat:control", "hl:run:deep", "m:diagfix", "hl:daily:on"):
     assert must_cb in cbs_sum, f"Missing {must_cb} in {cbs_sum}"
 
@@ -1172,7 +1172,7 @@ assert "hl:daily:off" in cbs_after
 
 # 5. Deep mode run
 bot.handle_callback({"id": "c_deep", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "hl:run:deep"})
-assert "Глубокая E2E" in edited[-1][2]
+assert "E2E" in edited[-1][2]
 
 # 6. run_notify handles health_alert -> Owner-only with score & action buttons
 notifs = []
@@ -1183,7 +1183,7 @@ try:
     assert len(notifs) == 1 and notifs[0][0] == 111
     assert "80/100" in notifs[0][1] and "TLS main" in notifs[0][1]
     n_cbs = [b["callback_data"] for r in notifs[0][2]["inline_keyboard"] for b in r]
-    for want_cb in ("m:diag", "hl:run:deep", "m:diagfix", "ep:del"):
+    for want_cb in ("m:diag", "hl:fix:seamless", "m:diagfix", "ep:del"):
         assert want_cb in n_cbs, f"Missing {want_cb} in health_alert kb: {n_cbs}"
 finally:
     mod.TelegramAPI.send_message = orig_sm
@@ -1305,4 +1305,76 @@ bot.handle_callback({"id": "c_aud", "from": {"id": 111}, "message": {"chat": {"i
 aud_txt = edited[-1][2]
 assert "Журнал аудита" in aud_txt and "bob" in aud_txt and "HelperAdmin" in aud_txt
 PY_TEST_V410
+}
+
+@test "v4.10.1 bot: targeted & seamless autofix UI with before/after score, warp_reprobed, angum_update_rollback & enriched angum_updated notifications" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V4101'
+import importlib.util, json, sys
+
+bot_py, bot_conf = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V4101_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}},
+    notifications=True, invites={},
+)
+mod.save_bot_config(bot_conf, cfg)
+bot = mod.AngumBot(bot_conf)
+
+edited = []
+bot.tg.edit_message = lambda cid, mid, txt, **kw: (edited.append((cid, mid, txt, kw)), {"ok": True})[1]
+bot.tg.answer_callback = lambda *a, **kw: {"ok": True}
+
+hc_before = dict(
+    ok=True, mode="deep", version="v4.10.1", duration_ms=1900, score=75, status="warn",
+    counts=dict(ok=20, warn=3, fail=0, info=0), autofixable=True, daily_enabled=True,
+    fix_plan=[
+        dict(id="caddy_contract", title="Пересобрать Caddyfile", impact="seamless", impact_label="без разрыва"),
+        dict(id="xray_tff", title="Включить trustedXForwardedFor", impact="restart", impact_label="рестарт Xray"),
+    ],
+    layers=[dict(id="configs", title="Конфиги и TLS", short_title="Конфиги/TLS", icon="🟡", status="warn", summary="2 предупр.", counts=dict(ok=4, warn=2, fail=0, info=0), checks=[])],
+)
+hc_after = dict(
+    ok=True, mode="deep", version="v4.10.1", duration_ms=1800, score=100, status="ok",
+    counts=dict(ok=23, warn=0, fail=0, info=0), autofixable=False, daily_enabled=True,
+    fix_plan=[],
+    layers=[dict(id="configs", title="Конфиги и TLS", short_title="Конфиги/TLS", icon="🟢", status="ok", summary="OK", counts=dict(ok=6, warn=0, fail=0, info=0), checks=[])],
+)
+
+af_calls = []
+def fake_api(*args, **kw):
+    if args[0] == "healthcheck":
+        return hc_before
+    if args[0] == "autofix":
+        af_calls.append(args[1])
+        return dict(ok=True, mode=args[1], steps=[dict(id="caddy_contract", title="Пересобрать Caddyfile", ok=True)], before=hc_before, after=hc_after)
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+bot.handle_callback({"id": "c1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "m:diag"})
+cbs = [b["callback_data"] for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
+assert "hl:fix:targeted" in cbs and "hl:fix:seamless" in cbs
+
+bot.handle_callback({"id": "c2", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "hl:fix:seamless"})
+assert af_calls == ["seamless"]
+assert "75/100 → <b>100/100</b>" in edited[-1][2] and "✅ Пересобрать Caddyfile" in edited[-1][2]
+
+notifs = []
+orig_sm = mod.TelegramAPI.send_message
+mod.TelegramAPI.send_message = lambda self, cid, txt, reply_markup=None, parse_mode="HTML": (notifs.append((cid, txt, reply_markup)), {"ok": True, "result": {"message_id": 600 + len(notifs)}})[1]
+try:
+    mod.run_notify(bot_conf, json.dumps({"event": "warp_reprobed", "target": "162.159.193.5:2408", "detail": "188.114.97.1:2408|1520|24"}))
+    mod.run_notify(bot_conf, json.dumps({"event": "angum_update_rollback", "target": "v4.10.2", "detail": "failed:angum-naive(:443)"}))
+    mod.run_notify(bot_conf, json.dumps({"event": "angum_updated", "target": "v4.10.1", "detail": "from:v4.10.0|score:50->100|mig:[OK] Caddyfile обновлён"}))
+    assert len(notifs) == 3 and all(n[0] == 111 for n in notifs)
+    assert "1520 мс → 24 мс" in notifs[0][1] and "162.159.193.5:2408" in notifs[0][1]
+    assert "автооткат" in notifs[1][1] and "angum-naive(:443)" in notifs[1][1]
+    assert "v4.10.0" in notifs[2][1] and "50 → 100" in notifs[2][1] and "Caddyfile обновлён" in notifs[2][1]
+finally:
+    mod.TelegramAPI.send_message = orig_sm
+PY_TEST_V4101
 }

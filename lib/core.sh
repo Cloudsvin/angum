@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.10.0"
+        ANGUM_VERSION="v4.10.1"
     fi
 fi
 
@@ -1095,20 +1095,53 @@ self_update_angum() {
         return 1
     fi
 
-    # Smoke-тест нового релиза перед переключением симлинка
-    local f_sh
+    # Префлайт нового релиза перед переключением (Bash + Python + модульная загрузка)
+    local f_sh f_py
     for f_sh in "$rel_src/angum.sh" "$rel_src"/lib/*.sh; do
+        [ -f "$f_sh" ] || continue
         if ! bash -n "$f_sh" 2>/dev/null; then
-            echo -e " ${RED}Ошибка синтаксиса в новом релизе: $(basename "$f_sh") — обновление отменено!${NC}"
+            echo -e " ${RED}Ошибка синтаксиса Bash в новом релизе: $(basename "$f_sh") — обновление отменено!${NC}"
             rm -rf "$tmp_upd_dir"
             return 1
         fi
     done
+    for f_py in "$rel_src"/py/*.py "$rel_src"/py/angum/*.py; do
+        [ -f "$f_py" ] || continue
+        if ! python3 -m py_compile "$f_py" 2>/dev/null; then
+            echo -e " ${RED}Ошибка синтаксиса Python в новом релизе: $(basename "$f_py") — обновление отменено!${NC}"
+            rm -rf "$tmp_upd_dir"
+            return 1
+        fi
+    done
+    find "$rel_src" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 
     if ! bash -c 'ANGUM_TESTING=1 source "$1"' _ "$rel_src/angum.sh" >/dev/null 2>&1; then
         echo -e " ${RED}Smoke-тест загрузки нового релиза не пройден — обновление отменено!${NC}"
         rm -rf "$tmp_upd_dir"
         return 1
+    fi
+
+    # 1. Baseline & Snapshot ДО переключения (для Health Gate и автоотката)
+    local prev_rel_dir="" pre_score="" snap_dir=""
+    prev_rel_dir=$(readlink -f "$ANGUM_CURRENT_LINK" 2>/dev/null || true)
+    local active_svcs_before=() _svc_chk
+    if [ "${ANGUM_TESTING:-0}" != "1" ]; then
+        snap_dir="/run/angum-preupd-snap.$$"
+        mkdir -p "$snap_dir" && chmod 700 "$snap_dir"
+        for _svc_chk in awg-quick@wg0 angum-naive.service angum-xray.service angum-singbox.service nginx.service angum-bot.service; do
+            if systemctl is-active --quiet "$_svc_chk" 2>/dev/null; then
+                active_svcs_before+=("$_svc_chk")
+            fi
+        done
+        [ -f "$NAIVE_CADDYFILE" ] && cp -f "$NAIVE_CADDYFILE" "$snap_dir/Caddyfile" 2>/dev/null || true
+        [ -f "$XRAY_CONF" ]       && cp -f "$XRAY_CONF" "$snap_dir/xray.json" 2>/dev/null || true
+        [ -f "$SINGBOX_CONF" ]    && cp -f "$SINGBOX_CONF" "$snap_dir/singbox.json" 2>/dev/null || true
+        [ -f "$SETTINGS_CONF" ]   && cp -f "$SETTINGS_CONF" "$snap_dir/settings.conf" 2>/dev/null || true
+        [ -f "$NAIVE_SVC" ]       && cp -f "$NAIVE_SVC" "$snap_dir/angum-naive.service" 2>/dev/null || true
+        [ -f "$XRAY_SVC" ]        && cp -f "$XRAY_SVC" "$snap_dir/angum-xray.service" 2>/dev/null || true
+        if [ -f "${ANGUM_ROOT}/py/angum/healthcheck.py" ]; then
+            pre_score=$(run_health_check_py "deep" "json" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("score",""))' 2>/dev/null || true)
+        fi
     fi
 
     mkdir -p "$ANGUM_RELEASES_DIR" && chmod 755 "$ANGUM_INSTALL_BASE" "$ANGUM_RELEASES_DIR"
@@ -1119,19 +1152,67 @@ self_update_angum() {
     [ -d "$final_rel_dir/py" ] && chmod 700 "$final_rel_dir"/py/*.py 2>/dev/null || true
     [ -d "$final_rel_dir/py/angum" ] && chmod 755 "$final_rel_dir/py/angum" && chmod 644 "$final_rel_dir"/py/angum/*.py 2>/dev/null || true
 
-    # Атомарное переключение симлинков current и /usr/local/bin/angum
+    # 2. Атомарное переключение симлинков current и /usr/local/bin/angum
     ln -sfn "$final_rel_dir" "${ANGUM_CURRENT_LINK}.tmp.$$"
     mv -Tf "${ANGUM_CURRENT_LINK}.tmp.$$" "$ANGUM_CURRENT_LINK"
     ln -sfn "${ANGUM_CURRENT_LINK}/angum.sh" "$SHORTCUT_BIN"
 
-    # Синхронизируем Python-хелперы в /opt/angum
     if [ -d "$WORKDIR" ]; then
         [ -f "${final_rel_dir}/py/vpn_gen.py" ] && cp -f "${final_rel_dir}/py/vpn_gen.py" "$WORKDIR/vpn_gen.py" && chmod 700 "$WORKDIR/vpn_gen.py"
         [ -f "${final_rel_dir}/py/decoy_personalize.py" ] && cp -f "${final_rel_dir}/py/decoy_personalize.py" "$WORKDIR/decoy_personalize.py" && chmod 700 "$WORKDIR/decoy_personalize.py"
     fi
 
+    # 3. Контролируемые миграции --post-update (ANGUM_LOCK_HELD=1 устраняет deadlock блокировки!)
+    local mig_summary="" post_score="" failed_after=()
+    if [ "${ANGUM_TESTING:-0}" != "1" ] && [ -x "$SHORTCUT_BIN" ]; then
+        echo -e " ${CYAN}Применение миграций конфигурации и служб (--post-update)...${NC}"
+        mig_summary=$(ANGUM_LOCK_HELD=1 "$SHORTCUT_BIN" --post-update 2>&1 || true)
+        if [ -n "$mig_summary" ]; then
+            echo "$mig_summary" | sed 's/^/   /'
+        fi
+
+        # 4. Health Gate: проверяем, что все ранее активные службы живы после миграций
+        sleep 1
+        for _svc_chk in "${active_svcs_before[@]}"; do
+            if ! systemctl is-active --quiet "$_svc_chk" 2>/dev/null; then
+                failed_after+=("$_svc_chk")
+            elif [ "$_svc_chk" = "angum-naive.service" ] && ! ss -tln 2>/dev/null | grep -qE ":${NAIVE_PORT:-443}([[:space:]]|$)"; then
+                failed_after+=("angum-naive(:${NAIVE_PORT:-443})")
+            elif [ "$_svc_chk" = "angum-singbox.service" ] && ! ss -tln 2>/dev/null | grep -qE ":10880([[:space:]]|$)"; then
+                failed_after+=("angum-singbox(:10880)")
+            fi
+        done
+
+        if [ ${#failed_after[@]} -gt 0 ] && [ -n "$prev_rel_dir" ] && [ -f "$prev_rel_dir/angum.sh" ]; then
+            local fail_str
+            fail_str=$(IFS=', '; echo "${failed_after[*]}")
+            echo -e " ${RED}[HEALTH GATE] После обновления упали службы: ${fail_str}! Выполняется автооткат...${NC}"
+            ln -sfn "$prev_rel_dir" "${ANGUM_CURRENT_LINK}.tmp.$$"
+            mv -Tf "${ANGUM_CURRENT_LINK}.tmp.$$" "$ANGUM_CURRENT_LINK"
+            ln -sfn "${ANGUM_CURRENT_LINK}/angum.sh" "$SHORTCUT_BIN"
+            if [ -d "$snap_dir" ]; then
+                [ -f "$snap_dir/Caddyfile" ]           && cp -f "$snap_dir/Caddyfile" "$NAIVE_CADDYFILE" 2>/dev/null || true
+                [ -f "$snap_dir/xray.json" ]           && cp -f "$snap_dir/xray.json" "$XRAY_CONF" 2>/dev/null || true
+                [ -f "$snap_dir/singbox.json" ]        && cp -f "$snap_dir/singbox.json" "$SINGBOX_CONF" 2>/dev/null || true
+                [ -f "$snap_dir/settings.conf" ]       && cp -f "$snap_dir/settings.conf" "$SETTINGS_CONF" 2>/dev/null || true
+                [ -f "$snap_dir/angum-naive.service" ] && cp -f "$snap_dir/angum-naive.service" "$NAIVE_SVC" 2>/dev/null || true
+                [ -f "$snap_dir/angum-xray.service" ]  && cp -f "$snap_dir/angum-xray.service" "$XRAY_SVC" 2>/dev/null || true
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            for _svc_chk in "${active_svcs_before[@]}"; do
+                systemctl restart "$_svc_chk" >/dev/null 2>&1 || true
+            done
+            rm -rf "$tmp_upd_dir" "$snap_dir"
+            _angum_emit_event "angum_update_rollback" "$target_tag" "failed:${fail_str}"
+            echo -e " ${YELLOW}Автооткат завершён: восстановлена версия $(basename "$prev_rel_dir").${NC}"
+            return 1
+        fi
+
+        post_score=$(ANGUM_LOCK_HELD=1 "$SHORTCUT_BIN" --health-json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("score",""))' 2>/dev/null || true)
+    fi
+
     # Храним 2 последних релиза (текущий + предыдущий для мгновенного отката)
-    local cur_real prev_real d_rel d_real kept=0
+    local cur_real d_rel d_real kept=0
     cur_real=$(readlink -f "$ANGUM_CURRENT_LINK" 2>/dev/null || true)
     while IFS= read -r d_rel; do
         [ -z "$d_rel" ] && continue
@@ -1145,13 +1226,24 @@ self_update_angum() {
         fi
     done < <(find "$ANGUM_RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' 2>/dev/null | sort -rn | awk '{print $2}')
 
-    rm -rf "$tmp_upd_dir"
-    if [ "${ANGUM_TESTING:-0}" != "1" ] && [ -x "$SHORTCUT_BIN" ]; then
-        "$SHORTCUT_BIN" --post-update >/dev/null 2>&1 || true
+    rm -rf "$tmp_upd_dir" ${snap_dir:+"$snap_dir"}
+
+    local ev_det="from:${ANGUM_VERSION}"
+    if [ -n "$pre_score" ] && [ -n "$post_score" ]; then
+        ev_det+="|score:${pre_score}->${post_score}"
+    elif [ -n "$post_score" ]; then
+        ev_det+="|score:${post_score}"
     fi
-    _angum_emit_event "angum_updated" "$target_tag" "from:${ANGUM_VERSION}"
+    local mig_one=""
+    [ -n "$mig_summary" ] && mig_one=$(echo "$mig_summary" | grep -oE '\[OK\][^|]+' | tr '\n' ',' | sed 's/,$//' | cut -c1-140)
+    [ -n "$mig_one" ] && ev_det+="|mig:${mig_one}"
+
+    _angum_emit_event "angum_updated" "$target_tag" "$ev_det"
     _restart_bot_after_update
     echo -e " ${GREEN}Angum успешно обновлён: ${YELLOW}${ANGUM_VERSION}${GREEN} -> ${YELLOW}${target_tag}${NC}"
+    if [ -n "$pre_score" ] && [ -n "$post_score" ]; then
+        echo -e " ${CYAN}Здоровье сервера: ${YELLOW}${pre_score}/100${CYAN} -> ${GREEN}${post_score}/100${NC}"
+    fi
     if [ "${NAIVE_DECOY_MODE:-builtin}" = "builtin" ] && [ -f "$NAIVE_CADDYFILE" ]; then
         echo -e " ${CYAN}Подсказка: встроенная заглушка в релизе обновлена.${NC}"
         echo -e " ${CYAN}Для применения новой заглушки откройте NaiveProxy -> Настройка сайта-заглушки -> п. 1.${NC}"

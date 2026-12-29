@@ -35,9 +35,11 @@ CLI_MODE=0
 [ $# -gt 0 ] && CLI_MODE=1
 
 _angum_skip_lock=0
-if [ "${1:-}" = "api" ]; then
+if [ "${ANGUM_LOCK_HELD:-0}" = "1" ]; then
+    _angum_skip_lock=1
+elif [ "${1:-}" = "api" ]; then
     case "${2:-}" in
-        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check|node-info|xray-info|sharing-info)
+        status|clients|client-info|routing-status|awg-info|naive-info|sites-info|tunnels-info|openflux-info|openflux-logs|sb-eng-info|backups-list|logs|vps-info|updates-check|node-info|xray-info|sharing-info|healthcheck|audit-log|offsite-backup-info)
             _angum_skip_lock=1
             ;;
     esac

@@ -13,7 +13,7 @@ setup_ext_watchdog() {
     ensure_wg_render_helper
     cat << 'EOF' > "$WATCHDOG_SCRIPT"
 #!/bin/bash
-# watchdog_v2_entrypoints
+# watchdog_v2_entrypoints watchdog_v3_warp_reprobe
 LOCK_FILE="/run/angum-installer.lock"
 CONF_DIR="/etc/amnezia/amneziawg"
 EXTWG_DIR="/opt/angum/extwg_configs"
@@ -106,15 +106,26 @@ check_proxy_alive() {
     return 1
 }
 
-check_warp_alive() {
-    local attempt
+check_warp_rtt_ms() {
+    local attempt out code ms
     for attempt in 1 2; do
-        if curl -fsS --socks5 127.0.0.1:10882 --connect-timeout 6 --max-time 9 "http://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
+        out=$(LC_ALL=C curl -s --socks5 127.0.0.1:10882 --connect-timeout 6 --max-time 9 -o /dev/null -w "%{http_code} %{time_starttransfer}" "http://1.1.1.1/cdn-cgi/trace" 2>/dev/null || true)
+        code=$(echo "$out" | awk '{print $1}')
+        if [[ "$code" =~ ^[0-9]+$ ]] && (( code >= 200 && code < 400 )); then
+            ms=$(echo "$out" | LC_ALL=C awk '{printf "%.0f", $2 * 1000}')
+            echo "${ms:-0}"
             return 0
         fi
         [ "$attempt" -eq 1 ] && sleep 4
     done
+    echo "FAIL"
     return 1
+}
+
+check_warp_alive() {
+    local _r
+    _r=$(check_warp_rtt_ms) || return 1
+    [[ "$_r" =~ ^[0-9]+$ ]]
 }
 
 pool_has_other_alive() {
@@ -369,39 +380,69 @@ if systemctl is-enabled --quiet angum-opera.service 2>/dev/null && [ -f "$OPERA_
     fi
 fi
 
-# 5. Проверка встроенного Cloudflare WARP: 3 цикла подряд; рестарт sing-box только если WARP — единственный живой выход в пуле
+# 5. Проверка встроенного Cloudflare WARP (обрыв или деградация RTT > 1000 мс 3 цикла подряд -> warpscout автопереподбор с кулдауном 4 ч)
 warp_en=$(grep "^WARP_ENABLED=" "$SETTINGS_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d '"')
 sb_mpool=$(grep "^SB_MAIN_POOL=" "$SETTINGS_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d '"')
 sb_spool=$(grep "^SB_SITES_POOL=" "$SETTINGS_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d '"')
 if [ "$warp_en" = "on" ] && [ -s "$WARP_CONF" ] && ss -tln 2>/dev/null | grep -q "127.0.0.1:10882"; then
     if [[ ",${sb_mpool},${sb_spool}," == *",warp,"* ]]; then
-        if check_warp_alive; then
+        warp_rtt=$(check_warp_rtt_ms || echo "FAIL")
+        warp_degraded=0
+        warp_dead=0
+        if [ "$warp_rtt" = "FAIL" ] || [[ ! "$warp_rtt" =~ ^[0-9]+$ ]]; then
+            warp_dead=1
+            warp_degraded=1
+        elif (( warp_rtt > 1000 )); then
+            warp_degraded=1
+        fi
+
+        if [ "$warp_degraded" -eq 0 ]; then
             fail_reset "warp"
         else
             w_fails=$(fail_inc "warp")
             if (( w_fails < 3 )); then
-                logger -t angum-watchdog "Cloudflare WARP (127.0.0.1:10882) unresponsive (${w_fails}/3), waiting for next cycle..."
+                logger -t angum-watchdog "Cloudflare WARP (127.0.0.1:10882) degraded/unresponsive (rtt=${warp_rtt}ms, ${w_fails}/3), waiting for next cycle..."
             else
-                warp_critical=0
-                if [[ ",${sb_mpool}," == *",warp,"* ]] && ! pool_has_other_alive "$sb_mpool"; then
-                    warp_critical=1
-                fi
-                if [ -n "$sb_spool" ] && [[ ",${sb_spool}," == *",warp,"* ]] && ! pool_has_other_alive "$sb_spool"; then
-                    warp_critical=1
+                reprobe_stamp="/run/angum-warp-reprobe.stamp"
+                now_ep=$(date +%s)
+                last_rp=0
+                [ -f "$reprobe_stamp" ] && last_rp=$(cat "$reprobe_stamp" 2>/dev/null || echo 0)
+                [[ ! "$last_rp" =~ ^[0-9]+$ ]] && last_rp=0
+
+                reprobed=0
+                if (( now_ep - last_rp >= 14400 )) && [ -x /usr/local/bin/angum ]; then
+                    printf '%s\n' "$now_ep" > "$reprobe_stamp"
+                    logger -t angum-watchdog "Cloudflare WARP degraded (rtt=${warp_rtt}ms for 3 cycles), triggering warpscout auto-reprobe..."
+                    if ANGUM_LOCK_HELD=1 /usr/local/bin/angum --reprobe-warp-auto "$warp_rtt" >/dev/null 2>&1; then
+                        reprobed=1
+                        fail_reset "warp"
+                        warm_singbox_urltest
+                        clear_caches
+                    fi
                 fi
 
-                if [ "$warp_critical" -eq 1 ]; then
-                    fail_reset "warp"
-                    logger -t angum-watchdog "Cloudflare WARP is sole active tunnel in pool and unresponsive, restarting angum-singbox.service..."
-                    systemctl restart angum-singbox.service 2>/dev/null
-                    sleep 2
-                    warm_singbox_urltest
-                    clear_caches
-                else
-                    if (( w_fails == 3 || w_fails % 5 == 0 )); then
-                        logger -t angum-watchdog "Cloudflare WARP unresponsive (${w_fails} cycles), skipping sing-box restart (other tunnels active in pool)"
+                if [ "$reprobed" -eq 0 ] && [ "$warp_dead" -eq 1 ]; then
+                    warp_critical=0
+                    if [[ ",${sb_mpool}," == *",warp,"* ]] && ! pool_has_other_alive "$sb_mpool"; then
+                        warp_critical=1
                     fi
-                    warm_singbox_urltest
+                    if [ -n "$sb_spool" ] && [[ ",${sb_spool}," == *",warp,"* ]] && ! pool_has_other_alive "$sb_spool"; then
+                        warp_critical=1
+                    fi
+
+                    if [ "$warp_critical" -eq 1 ]; then
+                        fail_reset "warp"
+                        logger -t angum-watchdog "Cloudflare WARP is sole active tunnel in pool and unresponsive, restarting angum-singbox.service..."
+                        systemctl restart angum-singbox.service 2>/dev/null
+                        sleep 2
+                        warm_singbox_urltest
+                        clear_caches
+                    else
+                        if (( w_fails == 3 || w_fails % 5 == 0 )); then
+                            logger -t angum-watchdog "Cloudflare WARP unresponsive (${w_fails} cycles), skipping sing-box restart (other tunnels active in pool)"
+                        fi
+                        warm_singbox_urltest
+                    fi
                 fi
             fi
         fi

@@ -693,7 +693,7 @@ PY_HC_API
 
     # 3. Verify text report output format
     run run_health_check_py quick text
-    [[ "$output" == *"Здоровье сервера Angum"* ]]
+    [[ "$output" == *"Диагностика сервера Angum"* ]]
     [[ "$output" == *"Конфиги и TLS"* ]]
 
     # 4. Verify health-daily-set API creates & removes systemd timer cleanly
@@ -760,4 +760,120 @@ SET
     run angum_api_dispatch audit-log 10
     [ "$status" -eq 0 ]
     python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and len(d["entries"])==1 and d["entries"][0]["action"]=="client_delete" and d["entries"][0]["target"]=="bob"' "$output"
+}
+
+@test "v4.10.1: unified deep healthcheck (no warnings, http.client E2E subs, hanging indent), targeted autofix API, lock-held post-update & watchdog v3 WARP reprobe" {
+    # 1. Verify lock deadlock fix in angum.sh & transactional update markers in core.sh
+    grep -q 'ANGUM_LOCK_HELD:-0' "$ANGUM_ROOT/angum.sh"
+    grep -q 'ANGUM_LOCK_HELD=1' "$ANGUM_ROOT/lib/core.sh"
+    grep -q 'angum_update_rollback' "$ANGUM_ROOT/lib/core.sh"
+    grep -q 'watchdog_v3_warp_reprobe' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'check_warp_rtt_ms' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'reprobe-warp-auto' "$ANGUM_ROOT/lib/watchdog.sh"
+
+    # 2. Verify live E2E subscription HTTP test succeeds against local mock HTTP server with ZERO warnings (-W error)!
+    python3 - "$ANGUM_ROOT/py/angum/healthcheck.py" "$BATS_TEST_TMPDIR" << 'PY_HC_V4101'
+import base64, http.server, importlib.util, json, os, subprocess, sys, threading
+
+hc_py, tmpd = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("hc", hc_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+tok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+sub_b64 = base64.b64encode(b"naive+https://a:p@main.example.org:443#Naive%20-%20Finland\n").decode()
+
+class MockNginx(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        ua = self.headers.get("User-Agent", "")
+        if self.path == f"/s/{tok}/status.json":
+            body = json.dumps({"status": "active", "paused": False}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path.startswith(f"/s/{tok}/open/") or ("Mozilla" in ua and self.path == f"/s/{tok}"):
+            body = b"<html>OK</html>"
+            self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path == f"/s/{tok}":
+            body = sub_b64.encode()
+            self.send_response(200); self.send_header("routing", "happ://routing/onadd/abc"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockNginx)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+try:
+    sdir = os.path.join(tmpd, "subs_hc")
+    os.makedirs(os.path.join(sdir, tok), exist_ok=True)
+    with open(os.path.join(sdir, tok, "sub.txt"), "w") as f: f.write(sub_b64)
+    inc_p = os.path.join(tmpd, "subs.inc")
+    with open(inc_p, "w") as f: f.write("limit_req zone=angum_subs burst=20 nodelay;\n")
+    meta_p = os.path.join(tmpd, "meta.json")
+    with open(meta_p, "w") as f:
+        json.dump({"clients": {"alice": {"sub_token": tok}, "paused_cli": {"sub_token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}, f)
+    set_p = os.path.join(tmpd, "set.conf")
+    with open(set_p, "w") as f: f.write('NAIVE_DOMAIN="main.example.org"\nNAIVE_PORT="443"\n')
+    nv_u = os.path.join(tmpd, "nv_u.conf")
+    with open(nv_u, "w") as f: f.write("alice:Pass123\n#PAUSED#paused_cli:Pass456\n")
+
+    env = dict(os.environ)
+    env.update({
+        "ANGUM_WORKDIR": tmpd,
+        "ANGUM_SETTINGS": set_p,
+        "ANGUM_CLIENT_META": meta_p,
+        "ANGUM_NAIVE_USERS": nv_u,
+        "ANGUM_SUBS_DIR": sdir,
+        "ANGUM_NGINX_SUBS_INC": inc_p,
+        "ANGUM_SUBS_HTTP_PORT": str(port),
+    })
+    p = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "deep", "--format", "json"], env=env, capture_output=True, text=True)
+    assert p.returncode == 0, f"stderr={p.stderr}"
+    assert "DeprecationWarning" not in p.stderr
+    d = json.loads(p.stdout)
+    subs_l = next(l for l in d["layers"] if l["id"] == "subs")
+    e2e_c = next(c for c in subs_l["checks"] if c["id"] == "e2e_subs")
+    assert e2e_c["status"] == "ok", f"E2E subs failed: {e2e_c}"
+    assert isinstance(d.get("fix_plan"), list)
+
+    # Verify hanging-indent text alignment: continuation line starts at exact column 10!
+    txt = mod.format_text_report(d, color=False, width=58)
+    for ln in txt.splitlines():
+        if ln.startswith("  [OK]    ") or ln.startswith("  [WARN]  ") or ln.startswith("  [FAIL]  ") or ln.startswith("  [INFO]  "):
+            assert len(ln[:10]) == 10 and ln[10] != " ", f"Bad tag width: {ln!r}"
+        elif ln.startswith("          "):
+            assert ln[10] != " ", f"Bad hanging indent: {ln!r}"
+finally:
+    srv.shutdown()
+PY_HC_V4101
+
+    # 3. Verify `angum api autofix seamless` returns clean JSON and applies seamless fixes
+    systemctl() { return 0; }
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+SET
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+    chmod 644 "$NAIVE_USERS"
+    printf ":443, main.example.org:443 {\n}\n" > "$NAIVE_CADDYFILE"
+    printf "[Unit]\nDescription=Naive\n[Service]\nRestart=always\n" > "$NAIVE_SVC"
+    reload_or_restart_naive() { return 0; }
+    setup_ext_watchdog() { return 0; }
+    setup_traffic_accounting() { return 0; }
+    rebuild_client_subscriptions() { return 0; }
+
+    run angum_api_dispatch autofix seamless
+    [ "$status" -eq 0 ]
+    python3 - "$output" "$NAIVE_CADDYFILE" "$NAIVE_SVC" "$NAIVE_USERS" << 'PY_AF_CHK'
+import json, os, stat, sys
+d = json.loads(sys.argv[1])
+caddy_txt = open(sys.argv[2]).read()
+svc_txt = open(sys.argv[3]).read()
+nu_mode = stat.S_IMODE(os.stat(sys.argv[4]).st_mode)
+assert d["ok"] is True and d["mode"] == "seamless"
+assert isinstance(d.get("steps"), list) and isinstance(d.get("before"), dict) and isinstance(d.get("after"), dict)
+step_ids = [s["id"] for s in d["steps"]]
+assert "caddy_contract" in step_ids and "unit_naive" in step_ids and "perms" in step_ids
+assert "grace_period 5s" in caddy_txt and "TimeoutStopSec=10" in svc_txt and "StartLimitIntervalSec=0" in svc_txt
+assert nu_mode == 0o600, oct(nu_mode)
+PY_AF_CHK
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.10.0)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.10.1)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -732,13 +732,50 @@ def run_notify(config_path: str, raw_payload: str) -> int:
         admin_kb = {
             "inline_keyboard": [
                 [{"text": "🩺 Открыть отчёт", "callback_data": "m:diag"},
-                 {"text": "🔬 Глубокая E2E", "callback_data": "hl:run:deep"}],
+                 {"text": "⚡ Бесшовный фикс", "callback_data": "hl:fix:seamless"}],
                 [{"text": "🔧 Автофикс", "callback_data": "m:diagfix"},
                  {"text": "🗑 Удалить", "callback_data": "ep:del"}],
             ]
         }
+    elif ev_type == "warp_reprobed":
+        sp = detail.split("|")
+        old_ep = sp[0] if len(sp) > 0 else "?"
+        old_rtt = sp[1] if len(sp) > 1 else "?"
+        new_rtt = sp[2] if len(sp) > 2 else "?"
+        admin_msg = (
+            f"🔄 <b>Watchdog: переподобран Endpoint WARP</b>\n"
+            f"Узел: <code>{html.escape(old_ep)}</code> → <code>{html.escape(target)}</code>\n"
+            f"Задержка (RTT): <b>{html.escape(old_rtt)} мс → {html.escape(new_rtt)} мс</b>"
+        )
+    elif ev_type == "angum_update_rollback":
+        reason_s = detail.replace("failed:", "").strip() or detail
+        admin_msg = (
+            f"🚨 <b>Angum: автооткат обновления до <code>{html.escape(target)}</code>!</b>\n"
+            f"Health Gate выявил падение служб: <code>{html.escape(reason_s)}</code>\n"
+            f"Восстановлена предыдущая рабочая версия и снимок конфигов."
+        )
+        admin_kb = {
+            "inline_keyboard": [
+                [{"text": "🩺 Проверить здоровье", "callback_data": "m:diag"},
+                 {"text": "🗑 Удалить", "callback_data": "ep:del"}],
+            ]
+        }
     elif ev_type == "angum_updated":
-        admin_msg = f"🚀 <b>Angum обновлён</b>\nНовая версия: <code>{html.escape(target)}</code> ({html.escape(detail)})"
+        parts_d = {}
+        for seg in detail.split("|"):
+            if ":" in seg:
+                k_d, v_d = seg.split(":", 1)
+                parts_d[k_d.strip()] = v_d.strip()
+        from_v = parts_d.get("from", "")
+        sc_s = parts_d.get("score", "")
+        mig_s = parts_d.get("mig", "")
+        ver_ln = f"<code>{html.escape(from_v)}</code> → <code>{html.escape(target)}</code>" if from_v else f"<code>{html.escape(target)}</code>"
+        extra_lns = []
+        if sc_s:
+            extra_lns.append(f"Здоровье: <b>{html.escape(sc_s.replace('->', ' → '))}</b>")
+        if mig_s:
+            extra_lns.append(f"Миграции: {html.escape(mig_s)}")
+        admin_msg = f"🚀 <b>Angum обновлён</b>\nВерсия: {ver_ln}" + ("\n" + "\n".join(extra_lns) if extra_lns else "")
     else:
         admin_msg = f"ℹ️ <b>Событие Angum</b>: <code>{html.escape(ev_type)}</code> ({html.escape(target)} {html.escape(detail)})"
 
@@ -955,7 +992,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.10.0"))
+        ver = html.escape(str(d.get("version") or "v4.10.1"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -1854,29 +1891,32 @@ class AngumBot:
             err = html.escape(str((data or {}).get("error", "ошибка запуска проверки")))
             return f"❌ Ошибка проверки здоровья: <code>{err}</code>", {
                 "inline_keyboard": [
-                    [{"text": "🔄 Повторить", "callback_data": "hl:run:quick"},
+                    [{"text": "🔄 Повторить", "callback_data": "hl:run:deep"},
                      {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]
                 ]
             }
 
-        mode = data.get("mode", "quick")
-        mode_lbl = "🔬 Глубокая E2E" if mode == "deep" else "⚡ Быстрая"
         dur_s = (int(data.get("duration_ms", 0) or 0)) / 1000.0
         score = int(data.get("score", 0) or 0)
         cnt = data.get("counts", {})
         ok_c = int(cnt.get("ok", 0) or 0)
         warn_c = int(cnt.get("warn", 0) or 0)
         fail_c = int(cnt.get("fail", 0) or 0)
+        fix_plan = data.get("fix_plan") or []
+        seamless_n = sum(1 for x in fix_plan if x.get("impact") == "seamless")
+        restart_n = sum(1 for x in fix_plan if x.get("impact") != "seamless")
 
         badge = "🟢" if fail_c == 0 and warn_c == 0 else ("🔴" if fail_c > 0 else "🟡")
         lines = [
-            f"{badge} <b>Здоровье сервера: {score}/100</b> ({mode_lbl} · {dur_s:.1f}с)",
+            f"{badge} <b>Здоровье сервера: {score}/100</b> (E2E · {dur_s:.1f}с)",
             f"🔴 Крит.: <b>{fail_c}</b> · 🟡 Предупр.: <b>{warn_c}</b> · 🟢 Норма: <b>{ok_c}</b>\n",
         ]
         layers = data.get("layers", [])
         for l in layers:
             lines.append(f"{l.get('icon', '⚪')} <b>{html.escape(l.get('title', ''))}</b> · {html.escape(l.get('summary', ''))}")
-        lines.append("\n<i>Нажмите на любой узел ниже, чтобы увидеть подробные проверки:</i>")
+        if fix_plan:
+            lines.append(f"\n🔧 Доступно автоисправлений: <b>{len(fix_plan)}</b> (без разрыва: {seamless_n}, с рестартом: {restart_n})")
+        lines.append("\n<i>Нажмите на узел ниже для подробного списка проверок:</i>")
 
         kb_rows = []
         row = []
@@ -1891,26 +1931,21 @@ class AngumBot:
         if row:
             kb_rows.append(row)
 
-        if mode == "deep":
-            kb_rows.append([
-                {"text": "⚡ Быстрая", "callback_data": "hl:run:quick"},
-                {"text": "🔄 Повторить E2E", "callback_data": "hl:run:deep"},
-            ])
-        else:
-            kb_rows.append([
-                {"text": "🔬 Глубокая E2E", "callback_data": "hl:run:deep"},
-                {"text": "🔄 Обновить", "callback_data": "hl:run:quick"},
-            ])
-
-        if (fail_c + warn_c) > 0:
-            kb_rows.append([{"text": "🔧 Выполнить автоисправление", "callback_data": "m:diagfix"}])
+        if fix_plan:
+            fix_row = [{"text": f"🔧 Исправить ({len(fix_plan)})", "callback_data": "hl:fix:targeted"}]
+            if seamless_n > 0 and restart_n > 0:
+                fix_row.append({"text": f"⚡ Без разрыва ({seamless_n})", "callback_data": "hl:fix:seamless"})
+            kb_rows.append(fix_row)
+        elif (fail_c + warn_c) > 0:
+            kb_rows.append([{"text": "🔧 Полный автофикс", "callback_data": "m:diagfix"}])
 
         daily_on = bool(data.get("daily_enabled"))
         daily_lbl = "🔔 Суточный авточек: ВКЛ" if daily_on else "🔕 Суточный авточек: ВЫКЛ"
         kb_rows.append([
+            {"text": "🔄 Обновить", "callback_data": "hl:run:deep"},
             {"text": daily_lbl, "callback_data": f"hl:daily:{'off' if daily_on else 'on'}"},
-            {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"},
         ])
+        kb_rows.append([{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}])
         return "\n".join(lines), {"inline_keyboard": kb_rows}
 
     def render_health_layer(self, data: dict, layer_id: str):
@@ -1933,10 +1968,10 @@ class AngumBot:
         cnt = target.get("counts", {})
         kb_rows = []
         if (int(cnt.get("fail", 0) or 0) + int(cnt.get("warn", 0) or 0)) > 0:
-            kb_rows.append([{"text": "🔧 Выполнить автоисправление", "callback_data": "m:diagfix"}])
+            kb_rows.append([{"text": "🔧 Исправить найденное", "callback_data": "hl:fix:targeted"}])
         kb_rows.append([
             {"text": "⬅️ К сводке", "callback_data": "hl:back"},
-            {"text": "🔄 Обновить", "callback_data": f"hl:run:{data.get('mode', 'quick')}"},
+            {"text": "🔄 Обновить", "callback_data": "hl:run:deep"},
         ])
         return "\n".join(lines)[:4000], {"inline_keyboard": kb_rows}
 
@@ -3055,44 +3090,26 @@ class AngumBot:
             txt, kb = self.render_main_panel(uid)
             self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
         elif data == "m:diag" or data.startswith("hl:run:"):
-            mode = "deep" if data == "hl:run:deep" else "quick"
-            wait_msg = (
-                "🔬 <i>Выполняется глубокая E2E-проверка всех узлов (10–15 сек)...</i>"
-                if mode == "deep"
-                else "🩺 <i>Выполняется быстрая проверка здоровья сервера...</i>"
-            )
-            self.tg.edit_message(chat_id, msg_id, wait_msg)
-            d = self.angum.api("healthcheck", mode, timeout=90 if mode == "deep" else 30)
+            self.tg.edit_message(chat_id, msg_id, "🩺 <i>Выполняется глубокая E2E-проверка всех узлов...</i>")
+            d = self.angum.api("healthcheck", "deep", timeout=60)
             if d.get("ok") and "layers" in d:
                 with self._lock:
                     self.health_cache[uid] = d
                 text, kb = self.render_health_summary(d)
                 self.tg.edit_message(chat_id, msg_id, text, reply_markup=kb)
             else:
-                # Graceful fallback to classic diag
-                d_cl = self.angum.api("diag", timeout=120)
-                if d_cl.get("ok"):
-                    iss = int(d_cl.get("issues", 0) or 0)
-                    rep = html.escape(strip_ansi(str(d_cl.get("report", ""))))[:3500]
-                    text = f"🩺 <b>Диагностика завершена</b> — проблем: <b>{iss}</b>\n\n<pre>{rep}</pre>"
-                    kb_rows = []
-                    if iss > 0:
-                        kb_rows.append([{"text": "🔧 Выполнить автоисправление", "callback_data": "m:diagfix"}])
-                    kb_rows.append([{"text": "🔄 Повторить", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}])
-                    self.tg.edit_message(chat_id, msg_id, text, reply_markup={"inline_keyboard": kb_rows})
-                else:
-                    self.tg.edit_message(
-                        chat_id, msg_id,
-                        f"❌ Ошибка проверки: <code>{html.escape(str(d.get('error', d_cl.get('error', ''))))}</code>",
-                        reply_markup={"inline_keyboard": [[{"text": "🔄 Повторить", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]},
-                    )
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    f"❌ Ошибка проверки: <code>{html.escape(str(d.get('error', 'unknown')))}</code>",
+                    reply_markup={"inline_keyboard": [[{"text": "🔄 Повторить", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]},
+                )
         elif data.startswith("hl:cat:"):
             layer_id = data.split(":", 2)[2]
             with self._lock:
                 cached = self.health_cache.get(uid)
             if not cached:
                 self.tg.edit_message(chat_id, msg_id, "🩺 <i>Обновление отчёта...</i>")
-                cached = self.angum.api("healthcheck", "quick", timeout=30)
+                cached = self.angum.api("healthcheck", "deep", timeout=60)
                 if cached.get("ok"):
                     with self._lock:
                         self.health_cache[uid] = cached
@@ -3102,7 +3119,7 @@ class AngumBot:
             with self._lock:
                 cached = self.health_cache.get(uid)
             if not cached:
-                cached = self.angum.api("healthcheck", "quick", timeout=30)
+                cached = self.angum.api("healthcheck", "deep", timeout=60)
                 if cached.get("ok"):
                     with self._lock:
                         self.health_cache[uid] = cached
@@ -3118,32 +3135,43 @@ class AngumBot:
                     cached["daily_enabled"] = bool(res_d.get("daily_enabled", st_val == "on"))
                     self.health_cache[uid] = cached
             if not cached:
-                cached = self.angum.api("healthcheck", "quick", timeout=30)
+                cached = self.angum.api("healthcheck", "deep", timeout=60)
                 if cached.get("ok"):
                     with self._lock:
                         self.health_cache[uid] = cached
             text, kb = self.render_health_summary(cached)
             note = "🔔 <b>Тихий суточный авточек включён</b> (пишет в Telegram только при WARN/FAIL).\n\n" if st_val == "on" else "🔕 <b>Тихий суточный авточек отключён.</b>\n\n"
             self.tg.edit_message(chat_id, msg_id, note + text, reply_markup=kb)
-        elif data == "m:diagfix":
-            self.tg.edit_message(chat_id, msg_id, "🔧 <i>Выполняется полное автоисправление и повторная проверка здоровья...</i>")
-            d_fix = self.angum.api("diag-fix", timeout=240)
-            d_hl = self.angum.api("healthcheck", "quick", timeout=30)
-            if d_hl.get("ok") and "layers" in d_hl:
+        elif data == "m:diagfix" or data.startswith("hl:fix:"):
+            fx_mode = data.split(":", 2)[2] if data.startswith("hl:fix:") else "targeted"
+            fx_lbl = "бесшовное автоисправление (без разрыва)" if fx_mode == "seamless" else "адресное автоисправление"
+            self.tg.edit_message(chat_id, msg_id, f"🔧 <i>Выполняется {fx_lbl} и повторная проверка здоровья...</i>")
+            d_af = self.angum.api("autofix", fx_mode, timeout=240)
+            if d_af.get("ok") and isinstance(d_af.get("after"), dict) and "layers" in d_af["after"]:
+                after_hc = d_af["after"]
+                before_sc = int((d_af.get("before") or {}).get("score", 0) or 0)
+                after_sc = int(after_hc.get("score", 0) or 0)
+                steps = d_af.get("steps") or []
+                step_lns = [f"{'✅' if s.get('ok') else '❌'} {html.escape(str(s.get('title', '')))}" for s in steps[:6]]
+                hdr = f"🔧 <b>Автоисправление завершено</b> ({before_sc}/100 → <b>{after_sc}/100</b>)\n"
+                if step_lns:
+                    hdr += "\n".join(step_lns) + "\n"
                 with self._lock:
-                    self.health_cache[uid] = d_hl
-                text, kb = self.render_health_summary(d_hl)
-                self.tg.edit_message(chat_id, msg_id, "🔧 <b>Автоисправление завершено!</b>\n\n" + text, reply_markup=kb)
-            elif d_fix.get("ok"):
-                iss = int(d_fix.get("issues", 0) or 0)
-                rep = html.escape(strip_ansi(str(d_fix.get("report", ""))))[:3400]
-                text = f"🔧 <b>Автоисправление завершено!</b> Осталось проблем: <b>{iss}</b>\n\n<pre>{rep}</pre>"
-                kb = {"inline_keyboard": [[{"text": "🔄 Повторить диагностику", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]}
-                self.tg.edit_message(chat_id, msg_id, text, reply_markup=kb)
+                    self.health_cache[uid] = after_hc
+                text, kb = self.render_health_summary(after_hc)
+                self.tg.edit_message(chat_id, msg_id, f"{hdr}\n{text}"[:4000], reply_markup=kb)
             else:
-                text = f"❌ Ошибка автоисправления: <code>{html.escape(str(d_fix.get('error', '')))}</code>"
-                kb = {"inline_keyboard": [[{"text": "🔄 Повторить диагностику", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]}
-                self.tg.edit_message(chat_id, msg_id, text, reply_markup=kb)
+                d_fix = self.angum.api("diag-fix", timeout=240)
+                d_hl = self.angum.api("healthcheck", "deep", timeout=60)
+                if d_hl.get("ok") and "layers" in d_hl:
+                    with self._lock:
+                        self.health_cache[uid] = d_hl
+                    text, kb = self.render_health_summary(d_hl)
+                    self.tg.edit_message(chat_id, msg_id, "🔧 <b>Автоисправление завершено!</b>\n\n" + text, reply_markup=kb)
+                else:
+                    text = f"❌ Ошибка автоисправления: <code>{html.escape(str(d_af.get('error', d_fix.get('error', ''))))}</code>"
+                    kb = {"inline_keyboard": [[{"text": "🔄 Повторить диагностику", "callback_data": "m:diag"}, {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]}
+                    self.tg.edit_message(chat_id, msg_id, text, reply_markup=kb)
 
         # Speedtest (Admin & Owner)
         elif data.startswith("spd:"):
