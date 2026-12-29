@@ -1172,7 +1172,7 @@ PY_EOF
         _xray_restart_and_verify >/dev/null 2>&1 || true
     fi
 
-    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v2" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
         setup_traffic_accounting "1" >/dev/null 2>&1 || true
     fi
 
@@ -2260,4 +2260,86 @@ backup_menu() {
             *) echo -e " ${RED}Неверный выбор!${NC}"; sleep 1 ;;
         esac
     done
+}
+
+ensure_offsite_backup_key() {
+    local force_rotate="${1:-0}"
+    mkdir -p "$WORKDIR" && chmod 700 "$WORKDIR"
+    local key_f="${OFFSITE_BKP_KEY:-$WORKDIR/offsite_backup.key}"
+    if [ "$force_rotate" = "1" ] || [ ! -s "$key_f" ]; then
+        local new_k
+        new_k=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 28)
+        printf '%s\n' "$new_k" | write_atomic "$key_f" 600
+    fi
+    tr -d ' \t\r\n' < "$key_f"
+}
+
+setup_offsite_backup_timer() {
+    ensure_offsite_backup_key "0" >/dev/null
+    cat << EOF > "${OFFSITE_BKP_SVC:-/etc/systemd/system/angum-offsite-backup.service}"
+[Unit]
+Description=Angum Weekly Encrypted Offsite Backup to Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SHORTCUT_BIN --offsite-backup
+EOF
+
+    cat << 'EOF' > "${OFFSITE_BKP_TMR:-/etc/systemd/system/angum-offsite-backup.timer}"
+[Unit]
+Description=Send Encrypted Angum Offsite Backup to Telegram Owner weekly
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=2h
+Persistent=true
+Unit=angum-offsite-backup.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable --now angum-offsite-backup.timer >/dev/null 2>&1 || true
+}
+
+remove_offsite_backup_timer() {
+    systemctl disable --now angum-offsite-backup.timer >/dev/null 2>&1 || true
+    systemctl stop angum-offsite-backup.service >/dev/null 2>&1 || true
+    rm -f "${OFFSITE_BKP_TMR:-/etc/systemd/system/angum-offsite-backup.timer}" "${OFFSITE_BKP_SVC:-/etc/systemd/system/angum-offsite-backup.service}"
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+run_offsite_backup_to_telegram() {
+    load_settings 2>/dev/null || true
+    [ -f "${BOT_CONF:-$WORKDIR/bot.json}" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    local key_pass
+    key_pass=$(ensure_offsite_backup_key "0")
+    [ -n "$key_pass" ] || return 1
+
+    create_backup >/dev/null 2>&1 || return 1
+    local latest_f="" enc_f="" orig_name=""
+    shopt -s nullglob
+    latest_f=$(_list_backups_sorted "$BACKUP_DIR"/angum-backup-*.tar.gz | head -n 1)
+    shopt -u nullglob
+    [ -f "$latest_f" ] || return 1
+
+    orig_name="$(basename "$latest_f").enc"
+    enc_f="/tmp/${orig_name}.$$"
+    if ! ANGUM_OFFSITE_PASS="$key_pass" openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -in "$latest_f" -out "$enc_f" -pass env:ANGUM_OFFSITE_PASS >/dev/null 2>&1; then
+        rm -f "$enc_f"
+        return 1
+    fi
+    chmod 600 "$enc_f"
+    local send_rc=0
+    python3 "${ANGUM_ROOT}/py/tg_bot.py" --config "${BOT_CONF:-$WORKDIR/bot.json}" --send-offsite-backup "$enc_f" --orig-name "$orig_name" >/dev/null 2>&1 || send_rc=$?
+    rm -f "$enc_f"
+    if [ "$send_rc" -eq 0 ]; then
+        date +%s | write_atomic "${OFFSITE_BKP_STAMP:-$WORKDIR/offsite_backup.last}" 600
+        python3 "${ANGUM_ROOT}/py/angum/audit.py" --log "${AUDIT_LOG:-$WORKDIR/audit.jsonl}" --append             --actor-id "0" --actor-role "system" --actor-name "Timer"             --action "offsite_backup_send" --target "$orig_name" --detail "weekly_encrypted_tg" >/dev/null 2>&1 || true
+    fi
+    return "$send_rc"
 }

@@ -422,3 +422,99 @@ assert "throne://addsub/" in open(os.path.join(td, "open-throne.html"), encoding
 assert "incy://import/https://main.example.org/s/" in open(os.path.join(td, "open-incy.html"), encoding="utf-8").read()
 PY_CHK_V495_SUBS
 }
+
+@test "v4.9.8: Nginx subscription rate-limit (limit_req_zone angum_subs 15r/m, burst=20) generated in map & subs.inc" {
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+SET
+    touch "$NGINX_DECOY_CONF"
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+
+    run rebuild_client_subscriptions
+    [ "$status" -eq 0 ]
+    grep -q 'limit_req_zone \$binary_remote_addr zone=angum_subs:10m rate=15r/m;' "$NGINX_SUBS_MAP"
+    grep -q 'limit_req zone=angum_subs burst=20 nodelay;' "$NGINX_SUBS_INC"
+}
+
+@test "v4.10.0: Cloudflare country detection -> 'Proto - Country' tags (Naive/XHTTP/AWG - Finland), live status.json & paused web portal" {
+    # 1. Mock local Cloudflare /cdn-cgi/trace HTTP endpoint returning loc=FI and verify detect_server_country
+    python3 - "$ANGUM_ROOT/py/angum/country.py" << 'PY_CF_MOCK'
+import http.server, importlib.util, sys, threading
+spec = importlib.util.spec_from_file_location("country", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+class MockCF(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = b"fl=123f4\nh=1.1.1.1\nip=1.2.3.4\nloc=FI\ntls=TLSv1.3\n"
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockCF)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+try:
+    cc, cname = mod.detect_server_country(trace_urls=[f"http://127.0.0.1:{srv.server_address[1]}/cdn-cgi/trace"])
+    assert cc == "FI" and cname == "Finland", f"Got {(cc, cname)}"
+    assert mod.iso_to_country_name("DE") == "Germany"
+    assert mod.iso_to_country_name("NL") == "Netherlands"
+finally:
+    srv.shutdown()
+PY_CF_MOCK
+
+    # 2. Rebuild subscriptions with SERVER_COUNTRY="Finland", bot username, 1 active client + 1 paused client
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+SERVER_COUNTRY="Finland"
+SERVER_COUNTRY_CODE="FI"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="api.example.org"
+XRAY_CDN_DOMAIN="cdn.example.org"
+XRAY_PATH="/api/v2/sync-111"
+XRAY_CDN_PATH="/cdn/v2/sync-222"
+SET
+    touch "$NGINX_DECOY_CONF"
+    printf '{"bot_username":"angum_test_bot"}\n' > "$BOT_CONF"
+    printf "alice:Pass123456\n#PAUSED#bob:Pass654321\n" > "$NAIVE_USERS"
+    printf "# Client: alice\n[Peer]\nPublicKey = AAA\nAllowedIPs = 10.90.0.2/32\n# Client: bob [PAUSED]\n#PAUSED# [Peer]\n" > "$WG_CONF"
+    printf "[Interface]\nPrivateKey = AAAA\nAddress = 10.90.0.2/32\n[Peer]\nPublicKey = BBBB\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n" > "$CLIENTS_DIR/alice.conf"
+    printf '{"schema":1,"clients":{"alice":{"sub_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","xray_uuid":"11111111-1111-1111-1111-111111111111","limit_gb":100,"expire_date":"2027-06-01"},"bob":{"sub_token":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","auto_paused_reason":"quota","limit_gb":50}}}\n' > "$CLIENT_META"
+    touch "$XRAY_CONF"
+    rebuild_xray_config
+
+    run rebuild_client_subscriptions
+    [ "$status" -eq 0 ]
+
+    python3 - "$SUBS_DIR" "$NGINX_SUBS_INC" << 'PY_SUB_V410'
+import base64, json, os, sys, urllib.parse
+subs_d, inc_p = sys.argv[1:3]
+
+a_dir = os.path.join(subs_d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+sub_lines = base64.b64decode(open(os.path.join(a_dir, "sub.txt")).read().strip()).decode().splitlines()
+frags = [urllib.parse.unquote(u.split("#", 1)[1]) for u in sub_lines if "#" in u]
+assert "Naive - Finland" in frags, f"Missing Naive - Finland in {frags}"
+assert "XHTTP - Finland" in frags, f"Missing XHTTP - Finland in {frags}"
+assert "XHTTP CDN - Finland" in frags, f"Missing XHTTP CDN - Finland in {frags}"
+
+incy_lines = base64.b64decode(open(os.path.join(a_dir, "incy.txt")).read().strip()).decode().splitlines()
+incy_frags = [urllib.parse.unquote(u.split("#", 1)[1]) for u in incy_lines if "#" in u]
+assert "AWG - Finland" in incy_frags, f"Missing AWG - Finland in {incy_frags}"
+
+st_a = json.load(open(os.path.join(a_dir, "status.json")))
+assert st_a["client"] == "alice" and st_a["paused"] is False and st_a["server_country"] == "Finland" and st_a["limit_gb"] == 100
+
+portal_a = open(os.path.join(a_dir, "portal.html"), encoding="utf-8").read()
+assert "/s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/status.json" in portal_a
+assert "qbar-fill" in portal_a and "https://t.me/angum_test_bot" in portal_a
+
+b_dir = os.path.join(subs_d, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+st_b = json.load(open(os.path.join(b_dir, "status.json")))
+assert st_b["paused"] is True and "квота" in st_b["pause_reason"]
+assert not os.path.exists(os.path.join(b_dir, "sub.txt"))
+inc_txt = open(inc_p, encoding="utf-8").read()
+assert "location = /s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/portal" in inc_txt
+assert "location = /s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/status.json" in inc_txt
+assert "location = /s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb {" not in inc_txt
+PY_SUB_V410
+}

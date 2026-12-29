@@ -597,12 +597,14 @@ install_naive_server() {
 Description=NaiveProxy Server (TCP-only Caddy with Nginx Camouflage)
 After=network-online.target nginx.service angum-singbox.service
 Wants=network-online.target nginx.service angum-singbox.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=root
 ExecStart=$NAIVE_BIN run --config $NAIVE_CADDYFILE --adapter caddyfile
 ExecStopPost=-/bin/bash -c '[ -x /opt/angum/traffic_flush.sh ] && /opt/angum/traffic_flush.sh >/dev/null 2>&1 || true'
+TimeoutStopSec=10
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -1170,7 +1172,7 @@ rebuild_naive_caddyfile() {
     load_settings
     [ -z "$NAIVE_DOMAIN" ] && return 1
 
-    local cert_store="/var/lib/angum-certs"
+    local cert_store="${NAIVE_CERT_STORE:-/var/lib/angum-certs}"
     mkdir -p "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$cert_store"
     chmod 700 "$NAIVE_CADDY_DIR" "$NAIVE_DIR" "$cert_store"
     touch "$NAIVE_USERS" && chmod 600 "$NAIVE_USERS"
@@ -1219,21 +1221,49 @@ rebuild_naive_caddyfile() {
 {
     admin unix//run/angum-naive.sock
     persist_config off
+    grace_period 5s
     storage file_system $cert_store
     servers :443 {
         protocols h1 h2
     }
 }
 
-:443, ${NAIVE_DOMAIN}:443 {
+${NAIVE_DOMAIN}:443 {
     tls {
         protocols tls1.2 tls1.3
     }
+    route {
+${stats_directive}        forward_proxy {
+${auth_lines}            hide_ip
+            hide_via
+            probe_resistance ${NAIVE_PROBE_HOST}
+            upstream http://127.0.0.1:10881
+        }
+        header {
+            -Via
+            defer
+        }
+        reverse_proxy 127.0.0.1:8480 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up -Via
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Proto
+            header_up -X-Forwarded-Host
+            header_down -Via
+        }
+    }
+}
 EOF
         if [ "$has_cdn_blk" -eq 1 ]; then
-            # Handle CDN requests arriving at Origin (:443) with Host: XRAY_CDN_DOMAIN
-            # without creating a separate auto-HTTPS site block that would spam ACME errors behind CDN.
+            # Separate catch-all :443 block ONLY for CDN Host: ${XRAY_CDN_DOMAIN} requests arriving at Origin
+            # so ${NAIVE_DOMAIN}:443 stays under automatic TLS renewal without ACME spam for the CDN domain.
             cat <<EOF
+
+:443 {
+    tls {
+        protocols tls1.2 tls1.3
+    }
     @xray_cdn_host {
         host ${XRAY_CDN_DOMAIN}
         path ${_c_path} ${_c_path}/*
@@ -1253,43 +1283,6 @@ ${_okey_line}    }
         }
     }
     handle {
-        route {
-${stats_directive}            forward_proxy {
-${auth_lines}                hide_ip
-                hide_via
-                probe_resistance ${NAIVE_PROBE_HOST}
-                upstream http://127.0.0.1:10881
-            }
-            header {
-                -Via
-                defer
-            }
-            reverse_proxy 127.0.0.1:8480 {
-                header_up Host {host}
-                header_up X-Real-IP {remote_host}
-                header_up -Via
-                header_up -X-Forwarded-For
-                header_up -X-Forwarded-Proto
-                header_up -X-Forwarded-Host
-                header_down -Via
-            }
-        }
-    }
-}
-EOF
-        else
-            cat <<EOF
-    route {
-${stats_directive}        forward_proxy {
-${auth_lines}            hide_ip
-            hide_via
-            probe_resistance ${NAIVE_PROBE_HOST}
-            upstream http://127.0.0.1:10881
-        }
-        header {
-            -Via
-            defer
-        }
         reverse_proxy 127.0.0.1:8480 {
             header_up Host {host}
             header_up X-Real-IP {remote_host}
@@ -1430,7 +1423,7 @@ uninstall_naive_server() {
 
 get_naive_cert_status() {
     local domain="${1:-$NAIVE_DOMAIN}"
-    local cert_store="/var/lib/angum-certs"
+    local cert_store="${NAIVE_CERT_STORE:-/var/lib/angum-certs}"
     if [ -z "$domain" ] || [ ! -d "$cert_store" ]; then
         echo "MISSING|Ожидает выпуска"
         return 0

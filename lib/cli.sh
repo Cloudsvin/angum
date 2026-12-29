@@ -108,7 +108,7 @@ maintenance_menu() {
         local m_opt
         read -r -p " Выберите действие (0-10): " m_opt
         case "${m_opt:-0}" in
-            1) run_server_diagnostics ;;
+            1) run_health_menu ;;
             2) backup_menu ;;
             3) external_resources_menu ;;
             4) view_logs ;;
@@ -433,6 +433,26 @@ handle_cli_args() {
             run_server_diagnostics "noninteractive"
             exit $?
             ;;
+        --health)
+            run_health_check_py "quick" "text"
+            exit $?
+            ;;
+        --health-deep)
+            run_health_check_py "deep" "text"
+            exit $?
+            ;;
+        --health-json)
+            run_health_check_py "${2:-quick}" "json"
+            exit $?
+            ;;
+        --health-daily)
+            run_health_daily_check
+            exit $?
+            ;;
+        --offsite-backup)
+            run_offsite_backup_to_telegram
+            exit $?
+            ;;
         --backup)
             create_backup
             exit $?
@@ -461,11 +481,50 @@ handle_cli_args() {
             rebuild_client_subscriptions
             exit $?
             ;;
+        --notify-event)
+            local _ev="${2:-}" _tgt="${3:-}" _det="${4:-}"
+            [ -n "$_ev" ] || exit 1
+            _angum_emit_event "$_ev" "$_tgt" "$_det"
+            exit 0
+            ;;
         --post-update)
             load_settings 2>/dev/null || true
             if [ -f /etc/systemd/system/angum-traffic.timer ]; then
                 setup_traffic_accounting >/dev/null 2>&1 || true
             fi
+            if [ -f "$WATCHDOG_TMR" ] && ! grep -q "watchdog_v2_entrypoints" "$WATCHDOG_SCRIPT" 2>/dev/null; then
+                setup_ext_watchdog >/dev/null 2>&1 || true
+            fi
+            if [ ! -f "$HEALTH_TMR" ]; then
+                setup_health_autocheck >/dev/null 2>&1 || true
+            fi
+            if [ -f "$NAIVE_SVC" ]; then
+                local _nv_u_chg=0
+                if ! grep -q "^TimeoutStopSec=" "$NAIVE_SVC" 2>/dev/null; then
+                    sed -i '/^Restart=always/i TimeoutStopSec=10' "$NAIVE_SVC" 2>/dev/null || true
+                    _nv_u_chg=1
+                fi
+                if ! grep -q "^StartLimitIntervalSec=" "$NAIVE_SVC" 2>/dev/null; then
+                    sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$NAIVE_SVC" 2>/dev/null || true
+                    _nv_u_chg=1
+                fi
+                [ "$_nv_u_chg" -eq 1 ] && systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            if [ -f "$XRAY_SVC" ] && ! grep -q "^StartLimitIntervalSec=" "$XRAY_SVC" 2>/dev/null; then
+                sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$XRAY_SVC" 2>/dev/null || true
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            if [ -f "$NAIVE_CADDYFILE" ] && ! grep -q "grace_period 5s" "$NAIVE_CADDYFILE" 2>/dev/null; then
+                rebuild_naive_caddyfile >/dev/null 2>&1 || true
+                reload_or_restart_naive >/dev/null 2>&1 || true
+            fi
+            if [ -f "$XRAY_CONF" ] && ! grep -q "trustedXForwardedFor" "$XRAY_CONF" 2>/dev/null; then
+                rebuild_xray_config >/dev/null 2>&1 || true
+                if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
+                    systemctl restart angum-xray.service >/dev/null 2>&1 || true
+                fi
+            fi
+            ensure_server_country "0" >/dev/null 2>&1 || true
             if [ -f "$NAIVE_CADDYFILE" ]; then
                 rebuild_client_subscriptions >/dev/null 2>&1 || true
             fi
@@ -518,6 +577,11 @@ handle_cli_args() {
             echo "  (без аргументов)      Запуск интерактивного меню"
             echo "  --status              Краткий статус сервера, туннелей и трафика"
             echo "  --diag                Неинтерактивная диагностика (код возврата = числу ошибок)"
+            echo "  --health              Быстрая проверка здоровья всех узлов (~2–3 сек)"
+            echo "  --health-deep         Глубокая E2E-проверка (TLS, XHTTP, подписки, туннели)"
+            echo "  --health-json [mode]  Отчёт о здоровье в формате JSON (quick|deep)"
+            echo "  --health-daily        Тихий суточный самоконтроль (алерт только при WARN/FAIL)"
+            echo "  --offsite-backup      Создать и отправить зашифрованный оффсайт-бэкап Owner в TG"
             echo "  --check-update        Проверить наличие новой версии Angum на GitHub"
             echo "  --self-update [vX.Y]  Обновить Angum до последнего (или указанного) релиза"
             echo "  --rollback            Откатить Angum на предыдущую установленную версию"

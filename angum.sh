@@ -191,12 +191,7 @@ PY_EOF
     EXIT_IP_HEADER=$(get_real_exit_ip "0")
     SEC_EXIT_IP_HEADER=$(get_secondary_exit_ip "0")
 
-    TITLE_PARTS=()
-    [ "$HAS_AWG" -eq 1 ]      && TITLE_PARTS+=("AWG 3.1")
-    [ "$HAS_NAIVE" -eq 1 ]    && TITLE_PARTS+=("NaiveProxy")
-    [ "$HAS_XRAY" -eq 1 ]     && TITLE_PARTS+=("Xray XHTTP")
-    [ "$HAS_OPENFLUX" -eq 1 ] && TITLE_PARTS+=("OpenFlux")
-    HEADER_TITLE="Angum - $(IFS='/'; echo "${TITLE_PARTS[*]}" | sed 's|/| / |g')"
+    HEADER_TITLE="Angum"
 
     echo -e "${CYAN}=========================================================${NC}"
     printf " %-40s Версия: ${YELLOW}%s${NC}\n" "$HEADER_TITLE" "$ANGUM_VERSION"

@@ -13,6 +13,7 @@ setup_ext_watchdog() {
     ensure_wg_render_helper
     cat << 'EOF' > "$WATCHDOG_SCRIPT"
 #!/bin/bash
+# watchdog_v2_entrypoints
 LOCK_FILE="/run/angum-installer.lock"
 CONF_DIR="/etc/amnezia/amneziawg"
 EXTWG_DIR="/opt/angum/extwg_configs"
@@ -227,6 +228,56 @@ check_and_heal_wg_slot() {
     clear_caches
 }
 
+notify_service_restart() {
+    local svc="$1" reason="$2"
+    if [ -x /usr/local/bin/angum ]; then
+        /usr/local/bin/angum --notify-event "service_restarted" "$svc" "$reason" >/dev/null 2>&1 || true
+    fi
+}
+
+# 0. Проверка входных служб (angum-naive/Caddy :443, nginx, angum-xray)
+if systemctl is-enabled --quiet angum-naive.service 2>/dev/null && [ -f /etc/angum-naive/Caddyfile ]; then
+    if ! systemctl is-active --quiet angum-naive.service || ! ss -tln 2>/dev/null | grep -qE ":443([[:space:]]|$)"; then
+        logger -t angum-watchdog "Entry-point angum-naive.service (Caddy :443) is down, restarting..."
+        systemctl reset-failed angum-naive.service 2>/dev/null || true
+        systemctl restart angum-naive.service 2>/dev/null || true
+        sleep 2
+        if systemctl is-active --quiet angum-naive.service && ss -tln 2>/dev/null | grep -qE ":443([[:space:]]|$)"; then
+            notify_service_restart "angum-naive" "restarted_ok"
+        else
+            notify_service_restart "angum-naive" "restart_failed"
+        fi
+    fi
+fi
+
+if systemctl is-enabled --quiet nginx.service 2>/dev/null && [ -f /etc/nginx/sites-available/angum-decoy.conf ]; then
+    if ! systemctl is-active --quiet nginx.service; then
+        logger -t angum-watchdog "Decoy/subs nginx.service is down, restarting..."
+        systemctl reset-failed nginx.service 2>/dev/null || true
+        systemctl restart nginx.service 2>/dev/null || true
+        sleep 1
+        if systemctl is-active --quiet nginx.service; then
+            notify_service_restart "nginx" "restarted_ok"
+        else
+            notify_service_restart "nginx" "restart_failed"
+        fi
+    fi
+fi
+
+if systemctl is-enabled --quiet angum-xray.service 2>/dev/null && [ -f /opt/angum/xray/config.json ]; then
+    if ! systemctl is-active --quiet angum-xray.service; then
+        logger -t angum-watchdog "Entry-point angum-xray.service is down, restarting..."
+        systemctl reset-failed angum-xray.service 2>/dev/null || true
+        systemctl restart angum-xray.service 2>/dev/null || true
+        sleep 1
+        if systemctl is-active --quiet angum-xray.service; then
+            notify_service_restart "angum-xray" "restarted_ok"
+        else
+            notify_service_restart "angum-xray" "restart_failed"
+        fi
+    fi
+fi
+
 # 1. Проверка центрального маршрутизатора sing-box (структурная — рестарт сразу при падении)
 if systemctl is-enabled --quiet angum-singbox.service 2>/dev/null; then
     if ! systemctl is-active --quiet angum-singbox.service || \
@@ -235,10 +286,16 @@ if systemctl is-enabled --quiet angum-singbox.service 2>/dev/null; then
        ! nft list table ip angum_singbox >/dev/null 2>&1 || \
        ! ip rule show 2>/dev/null | grep -q "lookup 111"; then
         logger -t angum-watchdog "Central sing-box router or routing rules are down, restarting angum-singbox.service..."
+        systemctl reset-failed angum-singbox.service 2>/dev/null || true
         systemctl restart angum-singbox.service 2>/dev/null
         sleep 2
         warm_singbox_urltest
         clear_caches
+        if systemctl is-active --quiet angum-singbox.service; then
+            notify_service_restart "angum-singbox" "restarted_ok"
+        else
+            notify_service_restart "angum-singbox" "restart_failed"
+        fi
     fi
 fi
 
@@ -414,5 +471,42 @@ remove_geo_autoupdate() {
     systemctl disable --now angum-geo-update.timer >/dev/null 2>&1 || true
     systemctl stop angum-geo-update.service >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/angum-geo-update.timer /etc/systemd/system/angum-geo-update.service
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+setup_health_autocheck() {
+    cat << EOF > "${HEALTH_SVC:-/etc/systemd/system/angum-health.service}"
+[Unit]
+Description=Angum Quiet Daily Self-Healthcheck
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SHORTCUT_BIN --health-daily
+EOF
+
+    cat << 'EOF' > "${HEALTH_TMR:-/etc/systemd/system/angum-health.timer}"
+[Unit]
+Description=Run Angum Quiet Daily Self-Healthcheck once per day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=angum-health.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable --now angum-health.timer >/dev/null 2>&1 || true
+}
+
+remove_health_autocheck() {
+    systemctl disable --now angum-health.timer >/dev/null 2>&1 || true
+    systemctl stop angum-health.service >/dev/null 2>&1 || true
+    rm -f "${HEALTH_TMR:-/etc/systemd/system/angum-health.timer}" "${HEALTH_SVC:-/etc/systemd/system/angum-health.service}"
     systemctl daemon-reload 2>/dev/null || true
 }

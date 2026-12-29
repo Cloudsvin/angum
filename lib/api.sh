@@ -258,6 +258,7 @@ res = {
     "node_role": node_role or "standalone",
     "node_id": node_id or "local",
     "node_label": node_label or host,
+    "server_country": os.environ.get("SERVER_COUNTRY", ""),
     "uptime_sec": int(up_s or 0),
     "reboot_required": (reb == "1"),
     "disk_free_mb": int(disk_mb or 0),
@@ -331,7 +332,7 @@ _api_cmd_clients_json() {
     python3 - "$WORKDIR" "$WG_CONF" "$CLIENTS_DIR" "$NAIVE_USERS" "$OPENFLUX_CLIENTS_DIR" \
         "$CLIENT_META" "$WORKDIR/client_traffic.json" "${NAIVE_DOMAIN:-}" "${NAIVE_PORT:-443}" \
         "$single_target" "${ANGUM_ROOT}/py" "${XRAY_CONF:-}" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" \
-        "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "${NODE_LABEL:-}" << 'PY_API_CLIENTS'
+        "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "${NODE_LABEL:-${SERVER_COUNTRY:-}}" << 'PY_API_CLIENTS'
 import sys, os, json, time
 
 (workdir, wg_conf, clients_dir, naive_users, of_dir,
@@ -474,10 +475,16 @@ for c in target_names:
     sub_url = f"https://{domain}/s/{tok}" if (domain and tok) else ""
     portal_url = f"https://{domain}/s/{tok}/portal" if (domain and tok) else ""
 
+    active_ips_cnt = sum(
+        1 for ip_ts in (tr.get("recent_ips") or {}).values()
+        if (now_ts - int(ip_ts or 0)) <= 120
+    )
     rec = {
         "name": c,
         "paused": is_paused,
         "auto_paused_reason": str(m.get("auto_paused_reason", "") or ""),
+        "auto_resume_at": int(m.get("auto_resume_at", 0) or 0),
+        "active_ips_count": active_ips_cnt,
         "online": online,
         "last_seen": last_seen,
         "protocols": {
@@ -522,7 +529,7 @@ for c in target_names:
         rec["awg_vpn_uri"] = awg_uri
         np = naive_pass.get(c, "")
         import urllib.parse as _up
-        _nv_frag = _up.quote(f"Naive - {domain}", safe="-_.") if domain else ""
+        _nv_frag = _up.quote(f"Naive - {node_lbl or domain}", safe="-_.") if domain else ""
         rec["naive_uri"] = f"naive+https://{c}:{np}@{domain}:{nport}?padding=true#{_nv_frag}" if (np and domain) else ""
         rec["open_karing_url"] = f"https://{domain}/s/{tok}/open/karing" if (domain and tok) else ""
         rec["open_throne_url"] = f"https://{domain}/s/{tok}/open/throne" if (domain and tok) else ""
@@ -538,12 +545,14 @@ for c in target_names:
             if (has_xray_srv and x_uid and xr_cdn and xr_cdn_path and make_xray_vless_uri) else ""
         )
         rec["openflux_uri"] = of_links.get(c, "")
-        print(json.dumps({"ok": True, "client": rec}, ensure_ascii=False))
+        of_inst = os.path.isfile(os.path.join(os.path.dirname(of_dir.rstrip("/")), "openflux.conf")) or bool(of_set)
+        print(json.dumps({"ok": True, "client": rec, "openflux_installed": of_inst}, ensure_ascii=False))
         sys.exit(0)
 
     items.append(rec)
 
-print(json.dumps({"ok": True, "count": len(items), "clients": items}, ensure_ascii=False))
+of_inst = os.path.isfile(os.path.join(os.path.dirname(of_dir.rstrip("/")), "openflux.conf")) or bool(of_set)
+print(json.dumps({"ok": True, "count": len(items), "clients": items, "openflux_installed": of_inst}, ensure_ascii=False))
 PY_API_CLIENTS
 }
 
@@ -718,6 +727,13 @@ _api_cmd_client_rotate_sub() {
     _api_validate_client_name "$c_name" || { _api_json_err "invalid client name"; return 1; }
     ensure_client_meta_record "$c_name" "1" >/dev/null
     rebuild_client_subscriptions >/dev/null 2>&1 || true
+    _api_cmd_clients_json "$c_name"
+}
+
+_api_cmd_client_reissue_keys() {
+    local c_name="${1:-}"
+    _api_validate_client_name "$c_name" || { _api_json_err "invalid client name"; return 1; }
+    reissue_client_keys "$c_name" >/dev/null 2>&1 || { _api_json_err "failed to reissue keys for '${c_name}'"; return 1; }
     _api_cmd_clients_json "$c_name"
 }
 
@@ -2087,6 +2103,98 @@ _api_cmd_diag_fix() {
     _api_cmd_diag
 }
 
+_api_cmd_healthcheck() {
+    local mode="${1:-quick}"
+    [[ "$mode" = "deep" ]] || mode="quick"
+    run_health_check_py "$mode" "json"
+}
+
+_api_cmd_health_daily_set() {
+    local state="${1:-on}"
+    if [ "$state" = "off" ]; then
+        remove_health_autocheck >/dev/null 2>&1 || true
+        printf '{"ok":true,"daily_enabled":false}
+'
+    else
+        setup_health_autocheck >/dev/null 2>&1 || true
+        printf '{"ok":true,"daily_enabled":true}
+'
+    fi
+}
+
+_api_cmd_offsite_backup_info() {
+    local key_f="${OFFSITE_BKP_KEY:-$WORKDIR/offsite_backup.key}"
+    local st_f="${OFFSITE_BKP_STAMP:-$WORKDIR/offsite_backup.last}"
+    local t_en=0 has_k=0 last_ts=0
+    if systemctl is-active --quiet angum-offsite-backup.timer 2>/dev/null || \
+       systemctl is-enabled --quiet angum-offsite-backup.timer 2>/dev/null || \
+       [ -f "${OFFSITE_BKP_TMR:-/etc/systemd/system/angum-offsite-backup.timer}" ]; then
+        t_en=1
+    fi
+    [ -s "$key_f" ] && has_k=1
+    if [ -f "$st_f" ]; then
+        last_ts=$(tr -d ' \t\r\n' < "$st_f" 2>/dev/null || echo 0)
+        [[ "$last_ts" =~ ^[0-9]+$ ]] || last_ts=0
+    fi
+    python3 - "$t_en" "$has_k" "$last_ts" << 'PY_OFF_INFO'
+import json, sys
+print(json.dumps({
+    "ok": True,
+    "enabled": sys.argv[1] == "1",
+    "has_key": sys.argv[2] == "1",
+    "last_sent_ts": int(sys.argv[3] or 0),
+}, ensure_ascii=False))
+PY_OFF_INFO
+}
+
+_api_cmd_offsite_backup_set() {
+    local state="${1:-on}"
+    if [ "$state" = "off" ]; then
+        remove_offsite_backup_timer >/dev/null 2>&1 || true
+        printf '{"ok":true,"enabled":false}\n'
+    else
+        setup_offsite_backup_timer >/dev/null 2>&1 || true
+        printf '{"ok":true,"enabled":true}\n'
+    fi
+}
+
+_api_cmd_offsite_backup_key() {
+    local mode="${1:-show}"
+    local rot="0"
+    [ "$mode" = "rotate" ] && rot="1"
+    local k
+    k=$(ensure_offsite_backup_key "$rot")
+    python3 - "$k" "$rot" << 'PY_OFF_KEY'
+import json, sys
+print(json.dumps({"ok": bool(sys.argv[1]), "key": sys.argv[1], "rotated": sys.argv[2] == "1"}, ensure_ascii=False))
+PY_OFF_KEY
+}
+
+_api_cmd_offsite_backup_run() {
+    local key_pass
+    key_pass=$(ensure_offsite_backup_key "0")
+    [ -n "$key_pass" ] || { _api_json_err "failed to get offsite backup key"; return 1; }
+    ANGUM_BACKUP_PASS="$key_pass" _api_cmd_backup "full"
+}
+
+_api_cmd_audit_log() {
+    local lim="${1:-20}"
+    [[ "$lim" =~ ^[0-9]+$ ]] || lim=20
+    python3 "${ANGUM_ROOT}/py/angum/audit.py" --log "${AUDIT_LOG:-$WORKDIR/audit.jsonl}" --limit "$lim"
+}
+
+_api_cmd_detect_country() {
+    ensure_server_country "1" >/dev/null 2>&1 || true
+    load_settings 2>/dev/null || true
+    if [ -n "${SERVER_COUNTRY:-}" ] && [ -f "$NAIVE_CADDYFILE" ]; then
+        rebuild_client_subscriptions >/dev/null 2>&1 || true
+    fi
+    python3 - "${SERVER_COUNTRY_CODE:-}" "${SERVER_COUNTRY:-}" << 'PY_CTRY_RES'
+import json, sys
+print(json.dumps({"ok": bool(sys.argv[2]), "code": sys.argv[1], "country": sys.argv[2]}, ensure_ascii=False))
+PY_CTRY_RES
+}
+
 _api_cmd_updates_check() {
     local tmp_upd
     tmp_upd=$(mktemp -d "$SESSION_TMP/api-upd.XXXXXX")
@@ -2740,6 +2848,7 @@ angum_api_dispatch() {
         client-expire)          _api_cmd_client_expire "$@" ;;
         client-set-meta)        _api_cmd_client_set_meta "$@" ;;
         client-rotate-sub)      _api_cmd_client_rotate_sub "$@" ;;
+        client-reissue-keys)    _api_cmd_client_reissue_keys "$@" ;;
         awg-info)               _api_cmd_awg_info ;;
         awg-obf-random)         _api_cmd_awg_obf_random ;;
         awg-obf-preset)         _api_cmd_awg_obf_preset "$@" ;;
@@ -2813,6 +2922,14 @@ angum_api_dispatch() {
         restart)                _api_cmd_restart "$@" ;;
         diag)                   _api_cmd_diag ;;
         diag-fix)               _api_cmd_diag_fix ;;
+        healthcheck)            _api_cmd_healthcheck "$@" ;;
+        health-daily-set)       _api_cmd_health_daily_set "$@" ;;
+        offsite-backup-info)    _api_cmd_offsite_backup_info ;;
+        offsite-backup-set)     _api_cmd_offsite_backup_set "$@" ;;
+        offsite-backup-key)     _api_cmd_offsite_backup_key "$@" ;;
+        offsite-backup-run)     _api_cmd_offsite_backup_run ;;
+        audit-log)              _api_cmd_audit_log "$@" ;;
+        detect-country)         _api_cmd_detect_country ;;
         updates-check)          _api_cmd_updates_check ;;
         updates-run)            _api_cmd_updates_run "$@" ;;
         angum-rollback)         _api_cmd_angum_rollback ;;

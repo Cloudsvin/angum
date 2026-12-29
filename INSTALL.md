@@ -95,7 +95,7 @@ curl -fsSL https://raw.githubusercontent.com/Cloudsvin/angum/main/install.sh | s
 
 ```text
 =========================================================
- Angum - AWG 3.1 / NaiveProxy / OpenFlux   Версия: v4.9.7
+ Angum - AWG 3.1 / NaiveProxy / OpenFlux   Версия: v4.10.0
 =========================================================
  Статус сервера: НЕ УСТАНОВЛЕН
  Базовая защита: НЕ НАСТРОЕНА (SSH:22)
@@ -206,7 +206,7 @@ curl -fsSL https://raw.githubusercontent.com/Cloudsvin/angum/main/install.sh | s
 
 ```text
 =========================================================
- Angum - AWG 3.1 / NaiveProxy            Версия: v4.9.7
+ Angum - AWG 3.1 / NaiveProxy            Версия: v4.10.0
 =========================================================
  AmneziaWG 3.1: РАБОТАЕТ (203.0.113.10:22223)
  NaiveProxy:    РАБОТАЕТ (cloud.example.org:443)

@@ -76,7 +76,7 @@ setup_traffic_accounting() {
     mkdir -p "$WORKDIR" "$NAIVE_DIR"
 
     if [ "$force" != "1" ] && [ -x "$WORKDIR/traffic_flush.sh" ] && \
-       grep -q "sharing_guard_v2" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
+       grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
        [ -f /etc/systemd/system/angum-traffic.timer ]; then
         return 0
     fi
@@ -162,7 +162,7 @@ if os.path.exists(db_path):
 
 clients = db["clients"]
 
-# sharing_guard_v2
+# sharing_guard_v4
 import ipaddress
 
 def ensure_client(c):
@@ -584,6 +584,24 @@ if local_quota_enforce and os.path.exists(meta_path):
                     meta_changed = True
                     ip_sample = ",".join(active_ips[:5])
                     actions.append(("pause", c_name, f"sharing:{len(active_ips)}:{sharing_pause_min}:{ip_sample}"))
+            else:
+                # Proactive soft warnings to bound client (once per month / per expiry date)
+                if limit_gb > 0 and not is_over_quota:
+                    lim_bytes = int(limit_gb * 1073741824)
+                    if lim_bytes > 0 and c_tot >= int(lim_bytes * 0.8) and str(m_rec.get("warned_quota_ym", "")) != cur_ym:
+                        pct = min(99, int((c_tot * 100) // lim_bytes))
+                        m_rec["warned_quota_ym"] = cur_ym
+                        meta_changed = True
+                        actions.append(("warn_quota", c_name, f"{pct}:{limit_gb:g}"))
+                if exp_date and re.match(r"^\d{4}-\d{2}-\d{2}$", exp_date) and not is_expired:
+                    try:
+                        d_left = (datetime.date.fromisoformat(exp_date) - datetime.date.today()).days
+                        if 1 <= d_left <= 3 and str(m_rec.get("warned_expire_date", "")) != exp_date:
+                            m_rec["warned_expire_date"] = exp_date
+                            meta_changed = True
+                            actions.append(("warn_expire", c_name, f"{d_left}:{exp_date}"))
+                    except Exception:
+                        pass
 
         if meta_changed:
             tmp_m = f"{meta_path}.tmp.{os.getpid()}"
@@ -608,6 +626,60 @@ if actions:
         os.chmod(actions_path, 0o600)
     except Exception:
         pass
+
+# Live web-portal status.json update (atomic, no Nginx reload needed)
+if os.path.isdir("/var/lib/angum-subs") and isinstance(meta_clients, dict):
+    def _live_pause_ru(rsn, resume_at):
+        r = str(rsn or "").strip()
+        if r == "sharing" or r.startswith("sharing:"):
+            rem = int(resume_at or 0) - now_ts
+            if rem > 60:
+                return f"лимит устройств (авто-снятие через ~{max(1, (rem + 59) // 60)} мин)"
+            return "лимит устройств"
+        if r == "quota":
+            return "исчерпана месячная квота"
+        if r == "expired":
+            return "истёк срок действия"
+        return r
+
+    for c_name, m_rec in meta_clients.items():
+        tok = str((m_rec or {}).get("sub_token", "") or "").strip()
+        if not tok:
+            continue
+        c_sub_dir = os.path.join("/var/lib/angum-subs", tok)
+        if not os.path.isdir(c_sub_dir):
+            continue
+        c_tr = clients.get(c_name, {})
+        c_dl = int(c_tr.get("awg_month_dl", 0) or 0) + int(c_tr.get("naive_month_dl", 0) or 0) + int(c_tr.get("xray_month_dl", 0) or 0) + int(c_tr.get("of_month_dl", 0) or 0)
+        c_ul = int(c_tr.get("awg_month_ul", 0) or 0) + int(c_tr.get("naive_month_ul", 0) or 0) + int(c_tr.get("xray_month_ul", 0) or 0) + int(c_tr.get("of_month_ul", 0) or 0)
+        c_ls = int(c_tr.get("last_seen", 0) or 0)
+        c_paused = c_name in paused_clients
+        c_online = (not c_paused) and c_ls > 0 and (now_ts - c_ls) <= 180
+        c_ar = str((m_rec or {}).get("auto_paused_reason", "") or "")
+        c_ara = int((m_rec or {}).get("auto_resume_at", 0) or 0)
+        st_obj = {
+            "client": c_name,
+            "status": "paused" if c_paused else ("online" if c_online else "active"),
+            "paused": c_paused,
+            "pause_reason": _live_pause_ru(c_ar, c_ara) if c_paused else "",
+            "auto_resume_at": c_ara if c_paused else 0,
+            "online": c_online,
+            "last_seen": c_ls,
+            "dl_bytes": c_dl,
+            "ul_bytes": c_ul,
+            "total_bytes": c_dl + c_ul,
+            "limit_gb": float((m_rec or {}).get("limit_gb", 0) or 0),
+            "expire_date": str((m_rec or {}).get("expire_date", "") or ""),
+            "updated_at": now_ts,
+        }
+        try:
+            tmp_st_f = os.path.join(c_sub_dir, f".status.json.tmp.{os.getpid()}")
+            with open(tmp_st_f, "w", encoding="utf-8") as sf:
+                json.dump(st_obj, sf, ensure_ascii=False, separators=(",", ":"))
+            os.chmod(tmp_st_f, 0o644)
+            os.replace(tmp_st_f, os.path.join(c_sub_dir, "status.json"))
+        except Exception:
+            pass
 
 # Throttled subscription userinfo sync (at most every 10 min when >= 5 MiB changed)
 sub_sync_stamp = "/run/angum-subs-sync.stamp"
@@ -643,6 +715,10 @@ if [ -s /run/angum-limit-actions.tmp ] && [ -x /usr/local/bin/angum ]; then
             /usr/local/bin/angum --pause-auto "$_cn" "$_rsn" >/dev/null 2>&1 || true
         elif [ "$_act" = "unpause" ]; then
             /usr/local/bin/angum --unpause-auto "$_cn" "$_rsn" >/dev/null 2>&1 || true
+        elif [ "$_act" = "warn_quota" ]; then
+            /usr/local/bin/angum --notify-event "client_quota_warn" "$_cn" "$_rsn" >/dev/null 2>&1 || true
+        elif [ "$_act" = "warn_expire" ]; then
+            /usr/local/bin/angum --notify-event "client_expire_warn" "$_cn" "$_rsn" >/dev/null 2>&1 || true
         fi
     done < /run/angum-limit-actions.tmp
     rm -f /run/angum-limit-actions.tmp 2>/dev/null || true
@@ -924,6 +1000,107 @@ regenerate_client_sub_token() {
     sleep 2
 }
 
+reissue_client_keys() {
+    local target="$1"
+    [ -n "$target" ] || return 1
+    load_settings 2>/dev/null || true
+    ensure_vpn_gen
+
+    local proto_b state_b has_a has_n has_o has_x
+    IFS='|' read -r proto_b state_b has_a has_n has_o has_x <<< "$(get_client_proto_and_state "$target")"
+
+    # 1. Rotate subscription token (invalidates old /s/<token> & web portal immediately)
+    ensure_client_meta_record "$target" "1" >/dev/null
+
+    # 2. AmneziaWG 3.1: new PrivateKey/PublicKey + PresharedKey, preserving IP & paused state (zero-downtime syncconf)
+    if [ "$has_a" -eq 1 ] && [ -f "$WG_CONF" ]; then
+        local c_ip="" c_priv c_pub c_psk srv_priv srv_pub
+        c_ip=$(gawk -v client="$target" '
+            $0 == ("# Client: " client) || $0 == ("# Client: " client " [PAUSED]") { in_b=1; next }
+            in_b {
+                if ($0 ~ "^# Client:" || $0 ~ "^\\[Interface\\]") exit
+                if (match($0, /AllowedIPs[[:space:]]*=[[:space:]]*([0-9.]+)\/32/, m)) { print m[1]; exit }
+            }
+        ' "$WG_CONF")
+        if [ -z "$c_ip" ] && [ -f "$CLIENTS_DIR/${target}.conf" ]; then
+            c_ip=$(grep -m1 "^Address" "$CLIENTS_DIR/${target}.conf" | cut -d'=' -f2 | cut -d'/' -f1 | tr -d ' \t\r\n')
+        fi
+        srv_priv=$(grep -m1 "^[[:space:]]*PrivateKey" "$WG_CONF" | cut -d '=' -f 2- | tr -d ' \t\r\n')
+        if [ -n "$c_ip" ] && [ -n "$srv_priv" ] && command -v awg >/dev/null 2>&1; then
+            c_priv=$(awg genkey)
+            c_pub=$(echo "$c_priv" | awg pubkey)
+            c_psk=$(awg genpsk)
+            srv_pub=$(echo "$srv_priv" | awg pubkey)
+
+            local c_conf="$CLIENTS_DIR/${target}.conf" tmp_c
+            mkdir -p "$CLIENTS_DIR"
+            tmp_c=$(mktemp "${c_conf}.tmp.$$.XXXXXX")
+            if python3 "$WORKDIR/vpn_gen.py" --render "$SETTINGS_CONF" \
+                "$c_ip" "$c_priv" "$srv_pub" "$c_psk" "0.0.0.0/0" > "$tmp_c"; then
+                chmod 600 "$tmp_c"
+                mv -f "$tmp_c" "$c_conf"
+                local tmp_wg
+                tmp_wg=$(mktemp "${WG_CONF}.tmp.$$.XXXXXX")
+                gawk -v client="$target" -v pub="$c_pub" -v psk="$c_psk" '
+                    $0 == ("# Client: " client) { in_b=1; pfx=""; print; next }
+                    $0 == ("# Client: " client " [PAUSED]") { in_b=1; pfx="#PAUSED# "; print; next }
+                    in_b {
+                        if ($0 ~ "^# Client:" || $0 ~ "^\\[Interface\\]") { in_b=0; print; next }
+                        if ($0 ~ /^(#PAUSED# )?PublicKey[[:space:]]*=/) { print pfx "PublicKey = " pub; next }
+                        if ($0 ~ /^(#PAUSED# )?PresharedKey[[:space:]]*=/) { print pfx "PresharedKey = " psk; next }
+                        print; next
+                    }
+                    { print }
+                ' "$WG_CONF" > "$tmp_wg"
+                chmod 600 "$tmp_wg"
+                mv -f "$tmp_wg" "$WG_CONF"
+                check_file_permissions
+                sync_wg_config
+            else
+                rm -f "$tmp_c"
+            fi
+        fi
+    fi
+
+    # 3. NaiveProxy: new password for this client only + zero-downtime Caddy reload
+    if [ "$has_n" -eq 1 ] && [ -f "$NAIVE_USERS" ]; then
+        local new_npass
+        new_npass=$(head -c 18 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 20)
+        sed -i -E "s|^((#PAUSED#)?${target}):.*|\1:${new_npass}|" "$NAIVE_USERS"
+        rebuild_naive_caddyfile >/dev/null 2>&1 || true
+        reload_or_restart_naive >/dev/null 2>&1 || true
+    fi
+
+    # 4. Xray VLESS XHTTP: new UUID + hot rmu/adu sync without restarting xray
+    if [ -f "$XRAY_CONF" ] && declare -F _xray_hot_sync_client >/dev/null 2>&1; then
+        local new_xuuid
+        new_xuuid=$(python3 -c 'import uuid; print(str(uuid.uuid4()))')
+        _set_client_meta_field "$target" "xray_uuid" "$new_xuuid" >/dev/null 2>&1 || true
+        if [ "$state_b" = "PAUSED" ]; then
+            rebuild_xray_config >/dev/null 2>&1 || true
+        else
+            _xray_hot_sync_client "add" "$target" "$new_xuuid" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 5. OpenFlux: rotate encryption key if client has an OpenFlux channel
+    if [ "$has_o" -eq 1 ] && [ -f "$OPENFLUX_CLIENTS_DIR/$target/client.conf" ]; then
+        local of_cdir="$OPENFLUX_CLIENTS_DIR/$target"
+        rm -f "$of_cdir/share.link" 2>/dev/null || true
+        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | write_atomic "$of_cdir/encryption.key" 600
+        chown "$OPENFLUX_USER:$OPENFLUX_USER" "$of_cdir/encryption.key" 2>/dev/null || true
+        if systemctl is-active --quiet "angum-openflux@${target}.service" 2>/dev/null; then
+            systemctl restart "angum-openflux@${target}.service" >/dev/null 2>&1 || true
+        fi
+        declare -F _of_refresh_client_link >/dev/null 2>&1 && _of_refresh_client_link "$target" >/dev/null 2>&1 || true
+    fi
+
+    _modify_client_traffic_db "clear_ips" "$target" >/dev/null 2>&1 || true
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    _angum_emit_event "client_keys_reissued" "$target" "all_protocols"
+    return 0
+}
+
 ensure_client_routing_rules() {
     local force="${1:-0}"
     mkdir -p "$CLIENT_ROUTING_DIR" && chmod 700 "$CLIENT_ROUTING_DIR"
@@ -972,6 +1149,12 @@ rebuild_client_subscriptions() {
         [ -n "$_c" ] && ensure_client_meta_record "$_c" "0" >/dev/null
     done
 
+    ensure_server_country "0" >/dev/null 2>&1 || true
+    local _bot_uname=""
+    if [ -f "${BOT_CONF:-}" ]; then
+        _bot_uname=$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("bot_username","") or ""))' "$BOT_CONF" 2>/dev/null || true)
+    fi
+
     python3 "${ANGUM_ROOT}/py/angum/subs.py" \
         --workdir "$WORKDIR" \
         --wg-conf "$WG_CONF" \
@@ -994,7 +1177,9 @@ rebuild_client_subscriptions() {
         --xray-path "${XRAY_PATH:-}" \
         --xray-cdn-path "${XRAY_CDN_PATH:-}" \
         --xray-mode "${XRAY_MODE:-packet-up}" \
-        --xray-xmux "${XRAY_XMUX:-on}"
+        --xray-xmux "${XRAY_XMUX:-on}" \
+        --server-country "${SERVER_COUNTRY:-}" \
+        --bot-username "${_bot_uname:-}"
 
     chown -R root:www-data "$SUBS_DIR" "$NGINX_SUBS_INC" 2>/dev/null || true
     if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
@@ -1051,7 +1236,7 @@ _maybe_refresh_traffic_stats() {
     [ "${ANGUM_TESTING:-0}" = "1" ] && return 0
     [ "$EUID" -eq 0 ] || return 0
     if [ -f /etc/systemd/system/angum-traffic.timer ]; then
-        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v2" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
             setup_traffic_accounting "1" >/dev/null 2>&1 || true
         fi
     fi
@@ -1073,7 +1258,7 @@ get_monthly_traffic() {
     cur_ym=$(date +"%Y-%m")
     now_ts=$(date +%s)
 
-    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v2" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
         setup_traffic_accounting "1"
     fi
 

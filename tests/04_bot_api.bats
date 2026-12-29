@@ -454,7 +454,7 @@ PY_V492_STRUCT
 
 @test "v4.9.3 regressions: status clients_unique_online deduplication, traffic_flush xray_month_dl marker, and hot-sync rmu-before-adu" {
     # 1. Verify setup_traffic_accounting uses xray_month_dl marker (not stale angum-limit-actions)
-    grep -q 'grep -q "sharing_guard_v2" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'grep -q "sharing_guard_v4" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
     ! grep -q 'grep -q "angum-limit-actions" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
 
     # 2. Verify status returns deduplicated clients_unique_online across AWG + Xray
@@ -537,7 +537,7 @@ SET
     grep -q 'json:"ips,omitempty"' "$ANGUM_ROOT/lib/naive.sh"
     grep -q 'header_up X-Real-IP {remote_host}' "$ANGUM_ROOT/lib/naive.sh"
     grep -q '/run/angum-xray-access.log' "$ANGUM_ROOT/lib/xray.sh"
-    grep -q 'sharing_guard_v2' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'sharing_guard_v4' "$ANGUM_ROOT/lib/clients.sh"
 }
 
 @test "v4.9.6 regressions: paused clients never count online, clear_ips resets recent_ips, sb-stack removed, --post-update & Xray log optional port" {
@@ -589,4 +589,175 @@ m1 = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[
 assert m1 and m1.group(2) == "8.8.8.8" and m1.group(3) == "bob"
 assert "--post-update)" in cli
 PY_ORD_CHK
+}
+
+@test "v4.9.8 regressions: Caddy grace_period 5s & root TLS block, Xray trustedXForwardedFor, Watchdog entrypoints, client-reissue-keys & TUI header" {
+    # 1. TUI header has clean Angum title without protocol list
+    grep -q 'HEADER_TITLE="Angum"' "$ANGUM_ROOT/angum.sh"
+    ! grep -q 'TITLE_PARTS=' "$ANGUM_ROOT/angum.sh"
+
+    # 2. Caddyfile has grace_period 5s and separate root domain block (no `:443, <domain>:443`)
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="vpn.example.org"
+NAIVE_PORT="443"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="api.example.org"
+XRAY_PATH="/api/v2/sync-112233"
+SET
+    printf "bob:OldPass1234567890\n" > "$NAIVE_USERS"
+    touch "$XRAY_CONF"
+    rebuild_naive_caddyfile
+    grep -q 'grace_period 5s' "$NAIVE_CADDYFILE"
+    grep -q '^vpn\.example\.org:443 {' "$NAIVE_CADDYFILE"
+    ! grep -q '^:443, vpn\.example\.org:443' "$NAIVE_CADDYFILE"
+
+    # 3. Xray config has sockopt.trustedXForwardedFor = ["127.0.0.1", "::1"]
+    rebuild_xray_config
+    python3 - "$XRAY_CONF" << 'PY_XR_TFF'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+vless_inbs = [i for i in cfg["inbounds"] if i.get("protocol") == "vless"]
+assert vless_inbs, "No vless inbounds"
+for i in vless_inbs:
+    tff = i["streamSettings"]["sockopt"]["trustedXForwardedFor"]
+    assert tff == ["127.0.0.1", "::1"], f"Bad trustedXForwardedFor: {tff}"
+PY_XR_TFF
+
+    # 4. Watchdog monitors entrypoints (angum-naive :443, nginx, angum-xray) & emits service_restarted
+    grep -q 'watchdog_v2_entrypoints' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'notify_service_restart "angum-naive"' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'notify_service_restart "angum-xray"' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'notify_service_restart "nginx"' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'TimeoutStopSec=10' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'StartLimitIntervalSec=0' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'StartLimitIntervalSec=0' "$ANGUM_ROOT/lib/xray.sh"
+
+    # 5. client-reissue-keys rotates sub_token, NaiveProxy password & Xray UUID
+    old_tok=$(ensure_client_meta_record "bob" "0")
+    old_uuid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["clients"]["bob"].get("xray_uuid",""))' "$CLIENT_META")
+    old_npass=$(grep '^bob:' "$NAIVE_USERS" | cut -d':' -f2)
+
+    run angum_api_dispatch client-reissue-keys "bob"
+    [ "$status" -eq 0 ]
+    python3 - "$output" "$old_tok" "$old_uuid" "$old_npass" "$NAIVE_USERS" << 'PY_REISSUE_CHK'
+import json, sys
+d = json.loads(sys.argv[1])
+old_tok, old_uuid, old_npass, nv_p = sys.argv[2:6]
+assert d["ok"], d
+c = d["client"]
+assert c["sub_token"] and c["sub_token"] != old_tok
+assert c["xray_uuid"] and c["xray_uuid"] != old_uuid
+new_npass = [l.split(":",1)[1].strip() for l in open(nv_p) if l.startswith("bob:")][0]
+assert new_npass and new_npass != old_npass
+assert "active_ips_count" in c and "auto_resume_at" in c
+assert d.get("openflux_installed") is False
+PY_REISSUE_CHK
+}
+
+@test "v4.9.9: healthcheck engine (quick & deep), JSON/text formats, API healthcheck & health-daily-set, quiet daily autocheck" {
+    # 1. Prepare realistic isolated Angum files with a deliberate Caddy catch-all & duplicate tg_id to verify detection
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="api.example.org"
+XRAY_PATH="/api/v2/sync-123"
+SET
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+    chmod 600 "$NAIVE_USERS"
+    printf ":443, main.example.org:443 {\n}\n" > "$NAIVE_CADDYFILE"
+    printf '{"schema":1,"clients":{"alice":{"tg_id":"555","sub_token":"tok1"},"bob":{"tg_id":"555","sub_token":"tok2"}}}\n' > "$CLIENT_META"
+    chmod 600 "$CLIENT_META"
+    touch "$XRAY_CONF"
+    rebuild_xray_config
+
+    # 2. Run API `healthcheck quick` and validate JSON schema & detections
+    run angum_api_dispatch healthcheck quick
+    [ "$status" -eq 0 ]
+    python3 - "$output" << 'PY_HC_API'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["mode"] == "quick"
+assert 0 <= d["score"] <= 100
+assert len(d["layers"]) == 6
+layer_map = {l["id"]: l for l in d["layers"]}
+assert set(layer_map.keys()) == {"system", "configs", "protocols", "tunnels", "subs", "control"}
+# Must detect bad catch-all Caddy contract & missing grace_period 5s
+cfg_chks = {c["id"]: c for c in layer_map["configs"]["checks"]}
+assert cfg_chks["caddy_contract"]["status"] == "warn"
+assert cfg_chks["xray_tff"]["status"] == "ok"
+# Must detect duplicate tg_id 1-to-1 violation
+sub_chks = {c["id"]: c for c in layer_map["subs"]["checks"]}
+assert sub_chks["tg_1to1"]["status"] == "warn"
+PY_HC_API
+
+    # 3. Verify text report output format
+    run run_health_check_py quick text
+    [[ "$output" == *"Здоровье сервера Angum"* ]]
+    [[ "$output" == *"Конфиги и TLS"* ]]
+
+    # 4. Verify health-daily-set API creates & removes systemd timer cleanly
+    systemctl() { return 0; }
+    run angum_api_dispatch health-daily-set on
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["daily_enabled"] is True' "$output"
+    [ -f "$HEALTH_SVC" ] && [ -f "$HEALTH_TMR" ]
+    grep -q -- '--health-daily' "$HEALTH_SVC"
+    grep -q 'OnCalendar=daily' "$HEALTH_TMR"
+
+    run angum_api_dispatch health-daily-set off
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["daily_enabled"] is False' "$output"
+    [ ! -f "$HEALTH_TMR" ]
+
+    # 5. Quiet daily autocheck: silent when 0 fail/0 warn, emits health_alert when issues exist
+    local ev_log="$BATS_TEST_TMPDIR/health_events.log"
+    _angum_emit_event() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$ev_log"; }
+
+    run_health_check_py() { printf '{"ok":true,"score":100,"counts":{"ok":10,"warn":0,"fail":0,"info":0},"layers":[]}\n'; }
+    run_health_daily_check
+    [ ! -s "$ev_log" ]
+
+    run_health_check_py() { printf '{"ok":true,"score":80,"counts":{"ok":8,"warn":1,"fail":1,"info":0},"layers":[{"id":"configs","checks":[{"name":"TLS main","status":"fail","detail":"3 дн."},{"name":"NTP","status":"warn","detail":"off"}]}]}\n'; }
+    run_health_daily_check
+    [ -s "$ev_log" ]
+    grep -q '^health_alert|80:1:1|' "$ev_log"
+}
+
+@test "v4.10.0 API: offsite-backup-info/set/key, audit-log & country-labeled URIs in client-info" {
+    systemctl() { return 0; }
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+SERVER_COUNTRY="Finland"
+SERVER_COUNTRY_CODE="FI"
+SET
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+
+    run angum_api_dispatch client-info "alice"
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys,urllib.parse; d=json.loads(sys.argv[1]); u=d["client"]["naive_uri"]; assert urllib.parse.unquote(u.split("#",1)[1]) == "Naive - Finland", u' "$output"
+
+    run angum_api_dispatch offsite-backup-key show
+    [ "$status" -eq 0 ]
+    local k1
+    k1=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and len(d["key"])>=20; print(d["key"])' "$output")
+    run angum_api_dispatch offsite-backup-key rotate
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["rotated"] and d["key"] != sys.argv[2]' "$output" "$k1"
+
+    run angum_api_dispatch offsite-backup-set on
+    [ "$status" -eq 0 ]
+    [ -f "$OFFSITE_BKP_TMR" ] && grep -q 'OnCalendar=weekly' "$OFFSITE_BKP_TMR"
+    run angum_api_dispatch offsite-backup-info
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["enabled"] is True and d["has_key"] is True' "$output"
+    run angum_api_dispatch offsite-backup-set off
+    [ "$status" -eq 0 ]
+    [ ! -f "$OFFSITE_BKP_TMR" ]
+
+    python3 "$ANGUM_ROOT/py/angum/audit.py" --log "$AUDIT_LOG" --append --actor-id 222 --actor-role admin --actor-name "Admin" --action "client_delete" --target "bob" >/dev/null
+    run angum_api_dispatch audit-log 10
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and len(d["entries"])==1 and d["entries"][0]["action"]=="client_delete" and d["entries"][0]["target"]=="bob"' "$output"
 }

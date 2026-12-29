@@ -1218,3 +1218,125 @@ ensure_speedtest_cli() {
     echo -e "${RED} Не удалось загрузить Ookla Speedtest CLI.${NC}"
     return 1
 }
+
+run_health_check_py() {
+    local mode="${1:-quick}"
+    local fmt="${2:-json}"
+    local layer="${3:-}"
+    local hc_py="${ANGUM_ROOT}/py/angum/healthcheck.py"
+    if [ ! -f "$hc_py" ]; then
+        echo '{"ok":false,"error":"healthcheck.py not found"}'
+        return 1
+    fi
+    load_settings 2>/dev/null || true
+    ANGUM_WORKDIR="$WORKDIR" \
+    ANGUM_CONF_DIR="$CONF_DIR" \
+    ANGUM_SETTINGS="$SETTINGS_CONF" \
+    ANGUM_WG_CONF="$WG_CONF" \
+    ANGUM_CLIENTS_DIR="$CLIENTS_DIR" \
+    ANGUM_CLIENT_META="$CLIENT_META" \
+    ANGUM_TRAFFIC_DB="$WORKDIR/client_traffic.json" \
+    ANGUM_BOT_CONF="$BOT_CONF" \
+    ANGUM_NAIVE_USERS="$NAIVE_USERS" \
+    ANGUM_NAIVE_CADDYFILE="$NAIVE_CADDYFILE" \
+    ANGUM_NAIVE_BIN="$NAIVE_BIN" \
+    ANGUM_NAIVE_SVC="$NAIVE_SVC" \
+    ANGUM_NAIVE_CERT_STORE="${NAIVE_CERT_STORE:-/var/lib/angum-certs}" \
+    ANGUM_XRAY_CONF="$XRAY_CONF" \
+    ANGUM_XRAY_BIN="$XRAY_BIN" \
+    ANGUM_XRAY_SVC="$XRAY_SVC" \
+    ANGUM_SINGBOX_BIN="$SINGBOX_BIN" \
+    ANGUM_SINGBOX_CONF="$SINGBOX_CONF" \
+    ANGUM_SB_RULESETS_DIR="$SB_RULESETS_DIR" \
+    ANGUM_NGINX_DECOY_CONF="$NGINX_DECOY_CONF" \
+    ANGUM_NGINX_SUBS_INC="$NGINX_SUBS_INC" \
+    ANGUM_NGINX_SUBS_MAP="$NGINX_SUBS_MAP" \
+    ANGUM_SUBS_DIR="$SUBS_DIR" \
+    ANGUM_WATCHDOG_SCRIPT="$WATCHDOG_SCRIPT" \
+    ANGUM_OPENFLUX_CONF="$OPENFLUX_CONF" \
+    python3 "$hc_py" --mode "$mode" --format "$fmt" --version "${ANGUM_VERSION:-v4.9.9}" ${layer:+--layer "$layer"}
+}
+
+run_health_daily_check() {
+    local raw_json parsed_line
+    raw_json=$(run_health_check_py "deep" "json" 2>/dev/null) || return 1
+    parsed_line=$(python3 - "$raw_json" << 'PY_DAILY_PARSE'
+import json, sys
+d = json.loads(sys.argv[1])
+cnt = d.get("counts", {})
+score = int(d.get("score", 0) or 0)
+fail_c = int(cnt.get("fail", 0) or 0)
+warn_c = int(cnt.get("warn", 0) or 0)
+bad = []
+for l in d.get("layers", []):
+    for c in l.get("checks", []):
+        if c.get("status") == "fail":
+            bad.append(f"🔴 {c.get('name', '')}: {c.get('detail', '')}")
+for l in d.get("layers", []):
+    for c in l.get("checks", []):
+        if c.get("status") == "warn":
+            bad.append(f"🟡 {c.get('name', '')}: {c.get('detail', '')}")
+print(f"{score}|{fail_c}|{warn_c}|{' ; '.join(bad[:5])}")
+PY_DAILY_PARSE
+    ) || return 1
+
+    local h_score h_fail h_warn h_issues
+    IFS='|' read -r h_score h_fail h_warn h_issues <<< "$parsed_line"
+    if [ "${h_fail:-0}" -eq 0 ] && [ "${h_warn:-0}" -eq 0 ]; then
+        logger -t angum-health "Daily healthcheck OK (score=${h_score:-100})" 2>/dev/null || true
+        return 0
+    fi
+    logger -t angum-health "Daily healthcheck issues: score=${h_score} fail=${h_fail} warn=${h_warn} (${h_issues})" 2>/dev/null || true
+    _angum_emit_event "health_alert" "${h_score}:${h_fail}:${h_warn}" "${h_issues}"
+    return 0
+}
+
+run_health_menu() {
+    while true; do
+        clear
+        local d_st="${RED}ВЫКЛ${NC}"
+        if systemctl is-active --quiet angum-health.timer 2>/dev/null || systemctl is-enabled --quiet angum-health.timer 2>/dev/null; then
+            d_st="${GREEN}ВКЛ${NC}"
+        fi
+        echo -e "${CYAN}=========================================================${NC}"
+        echo -e " Проверка здоровья сервера и диагностика (${YELLOW}${ANGUM_VERSION}${NC})"
+        echo -e "${CYAN}=========================================================${NC}"
+        echo " 1. ⚡ Быстрая проверка всех узлов (~2–3 сек)"
+        echo " 2. 🔬 Глубокая E2E-проверка (TLS, XHTTP, подписки, туннели)"
+        echo " 3. 🩺 Классическая диагностика + автоисправление"
+        echo -e " 4. 🔔 Тихий суточный авточек: ${d_st} (переключить)"
+        echo " 0. Назад"
+        echo -e "${CYAN}=========================================================${NC}"
+        local h_opt
+        read -r -p " Выберите действие (0-4): " h_opt
+        case "${h_opt:-0}" in
+            1)
+                clear
+                run_health_check_py "quick" "text" || true
+                echo ""
+                read -r -p " Нажмите Enter для возврата..."
+                ;;
+            2)
+                clear
+                echo -e "${YELLOW} Выполняется глубокая E2E-проверка всех узлов (10–15 сек)...${NC}"
+                run_health_check_py "deep" "text" || true
+                echo ""
+                read -r -p " Нажмите Enter для возврата..."
+                ;;
+            3)
+                run_server_diagnostics
+                ;;
+            4)
+                if systemctl is-active --quiet angum-health.timer 2>/dev/null || systemctl is-enabled --quiet angum-health.timer 2>/dev/null; then
+                    remove_health_autocheck
+                    echo -e " ${YELLOW}Тихий суточный авточек отключён.${NC}"
+                else
+                    setup_health_autocheck
+                    echo -e " ${GREEN}Тихий суточный авточек включён (раз в сутки; пишет в Telegram только при WARN/FAIL).${NC}"
+                fi
+                sleep 1.5
+                ;;
+            0) return 0 ;;
+        esac
+    done
+}

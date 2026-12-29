@@ -236,7 +236,7 @@ assert any(b.get("callback_data") == "ep:del" for r in delivered[0]["reply_marku
 PY_TEST_NOTIFY
 }
 
-@test "v4.9.7+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
+@test "v4.9.8+ bot: role ACLs, header without decoy status, OpenFlux status, ephemeral QR cleanup, ANSI strip, and routing constructor with engineering" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V485'
 import importlib.util, json, sys, time
 
@@ -301,7 +301,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.7", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
+            ok=True, version="v4.9.8", hostname="vps", uptime_sec=100, reboot_required=False, disk_free_mb=10000,
             exit_ip="185.107.56.152 (NL | WG1: proton)", sites_exit_ip="45.134.12.88 (DE | Opera)",
             clients_unique_total=5,
             traffic_month=dict(dl_bytes=1048576, ul_bytes=524288, total_bytes=1572864),
@@ -353,13 +353,14 @@ bot.angum.api = fake_api
 # 1. Owner /start -> concise status WITHOUT decoy status, WITH OpenFlux, + full TUI-parity Owner buttons
 bot.handle_message({"chat": {"id": 111, "type": "private"}, "from": {"id": 111}, "text": "/start"})
 _, _, o_txt, o_kw = sent[-1]
-assert "Angum Control Panel" in o_txt and "v4.9.7" in o_txt
+assert "Angum Control Panel" in o_txt and "v4.9.8" in o_txt
 assert "AWG:" in o_txt and "Naive:" in o_txt and "OpenFlux:" in o_txt
 assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), f"Decoy status must not appear in header: {o_txt}"
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
 o_cbs = [b["callback_data"] for row in o_kw["reply_markup"]["inline_keyboard"] for b in row]
 assert "new:start" not in o_cbs
-for must in ("cl:0", "m:stats", "awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "mnt:menu", "gd:menu:home", "adm:menu", "m:home"):
+for must in ("cl:0", "awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "mnt:menu", "gd:menu:home", "adm:menu", "m:home"):
+    assert "m:stats" not in o_cbs
     assert must in o_cbs, f"Missing Owner button {must}"
 
 # 2. Admin /start -> Clients, Stats, Speedtest, Restart, Refresh
@@ -367,7 +368,7 @@ sent.clear()
 bot.handle_message({"chat": {"id": 222, "type": "private"}, "from": {"id": 222}, "text": "/start"})
 _, _, a_txt, a_kw = sent[-1]
 a_cbs = [b["callback_data"] for row in a_kw["reply_markup"]["inline_keyboard"] for b in row]
-assert a_cbs == ["cl:0", "m:stats", "gd:menu:home", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
+assert a_cbs == ["cl:0", "gd:menu:home", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
 
 # 3. Admin blocked from Owner-only sections, allowed to Restart
 for forbidden in ("awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "sbe:menu", "tun:menu", "st:menu", "bkp:menu", "m:diag", "mnt:menu", "upd:menu", "log:menu", "vps:menu", "adm:menu", "cl:delallq", "spd:menu"):
@@ -434,7 +435,7 @@ assert any("Инженерные настройки Sing-box" in txt for _, _, t
 PY_TEST_V485
 }
 
-@test "v4.9.7 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
+@test "v4.9.8 bot fixes: auto-delete Angum updated notification, CPS profile name in AWG header, and blank lines in stats" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$ANGUM_BOT_EPHEMERAL" << 'PY_TEST_V488'
 import http.server, importlib.util, json, os, subprocess, sys, threading, time
 
@@ -469,7 +470,7 @@ srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTG)
 t = threading.Thread(target=srv.serve_forever, daemon=True)
 t.start()
 env = dict(os.environ, ANGUM_TG_API_BASE=f"http://127.0.0.1:{srv.server_address[1]}", ANGUM_BOT_EPHEMERAL=eph_path)
-ev = json.dumps({"event": "angum_updated", "target": "v4.9.7", "detail": "from:v4.8.7"})
+ev = json.dumps({"event": "angum_updated", "target": "v4.9.8", "detail": "from:v4.8.7"})
 r = subprocess.run([sys.executable, bot_py, "--notify", ev, "--config", bot_conf], env=env, capture_output=True, text=True)
 srv.shutdown()
 
@@ -495,7 +496,7 @@ bot.angum.api = lambda *a, **kw: (
                  traffic=dict(dl_bytes=100, ul_bytes=50, total_bytes=150, awg_bytes=150, naive_bytes=0, openflux_bytes=0)),
             dict(name="bob", paused=False, online=False, last_seen=0, limit_gb=0, expire_date="",
                  traffic=dict(dl_bytes=200, ul_bytes=100, total_bytes=300, awg_bytes=0, naive_bytes=300, openflux_bytes=0)),
-        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.7", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
+        ]) if a[0] == "clients" else dict(ok=True, version="v4.9.8", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=2,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(awg=dict(installed=True, active=True), naive=dict(installed=True, active=True), openflux=dict(installed=False)))
     )
@@ -511,14 +512,14 @@ obf_txt, _ = bot.render_awg_obf_menu()
 assert "Mobile RU (iCloud DNS)" in awg_txt and "Заданы (I1" not in awg_txt
 assert "Mobile RU (iCloud DNS)" in obf_txt and "Заданы (I1" not in obf_txt
 
-# 3. Stats view has a blank line separating clients
-st_txt, _ = bot.render_stats_view()
-assert "alice" in st_txt and "bob" in st_txt
-assert "\n\n2. " in st_txt, f"Expected blank line before client 2 in stats:\n{st_txt}"
+# 3. Clients page lists clients with Online filter toggle (stats button removed in v4.9.8)
+cl_txt, cl_kb = bot.render_clients_page(111, 0)
+assert "Клиенты" in cl_txt
+assert any(b.get("callback_data") == "cl:0:onl" for r in cl_kb["inline_keyboard"] for b in r)
 PY_TEST_V488
 }
 
-@test "v4.9.7 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
+@test "v4.9.8 bot: Xray (XHTTP) 3rd menu item order, install/manage menu, CDN guide and client VLESS links" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V490'
 import importlib.util, json, sys
 
@@ -544,7 +545,7 @@ def fake_api(*args, **kw):
     cmd = args[0]
     if cmd == "status":
         return dict(
-            ok=True, version="v4.9.7", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
+            ok=True, version="v4.9.8", exit_ip="1.1.1.1", sites_exit_ip="", clients_unique_total=1,
             traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
             protocols=dict(
                 awg=dict(installed=True, active=True),
@@ -625,7 +626,7 @@ assert "✅ Включён" in card_txt and "🟢 Активен" not in card_tx
 PY_TEST_V490
 }
 
-@test "v4.9.7 bot: UDP GRO toggle in AWG menu, Anti-Sharing menu & Owner ACL, and sharing alert notifications" {
+@test "v4.9.8 bot: UDP GRO toggle in AWG menu, Anti-Sharing menu & Owner ACL, and sharing alert notifications" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V494'
 import importlib.util, json, sys
 
@@ -698,7 +699,7 @@ finally:
 PY_TEST_V494
 }
 
-@test "v4.9.7 bot: no notes/TUN-stack UI, Speedtest in Maintenance (Owner-only), compact Links panel with protocol QR/link buttons + 1-tap links (no separate QR menu / .conf), Owner-only Delete button on bind alerts, and GitHub Guides" {
+@test "v4.9.8 bot: no notes/TUN-stack UI, Speedtest in Maintenance (Owner-only), compact Links panel with protocol QR/link buttons + 1-tap links (no separate QR menu / .conf), Owner-only Delete button on bind alerts, and GitHub Guides" {
     python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "${ANGUM_ROOT}" << 'PY_TEST_V495'
 import http.server, importlib.util, json, os, sys, threading
 
@@ -854,7 +855,7 @@ srv.shutdown()
 assert s_res["ok"] and len(s_res["updated"]) == 5
 assert "Updated Guide" in open(os.path.join(cache_d, "android.md"), encoding="utf-8").read()
 
-# 5. Regression v4.9.7: verify me:links & c:links work against REAL TelegramAPI.send_message signature (no invalid kwargs!)
+# 5. Regression v4.9.8: verify me:links & c:links work against REAL TelegramAPI.send_message signature (no invalid kwargs!)
 real_calls = []
 bot.tg.send_message = mod.TelegramAPI.send_message.__get__(bot.tg, mod.TelegramAPI)
 bot.tg.call = lambda method, params=None, timeout=15: (real_calls.append((method, params)), {"ok": True, "result": {"message_id": 99}})[1]
@@ -863,4 +864,445 @@ bot.handle_callback({"id": "c_al", "from": {"id": 111}, "message": {"chat": {"id
 send_calls = [(m, p) for m, p in real_calls if m == "sendMessage"]
 assert len(send_calls) == 2 and all(p.get("disable_web_page_preview") is True for _, p in send_calls), f"Unexpected send_calls: {send_calls}"
 PY_TEST_V495
+}
+
+@test "v4.9.8 bot: 1-to-1 TG bind & unbind, Admin personal VPN + notifications, per-proto traffic card, reissue keys confirm, OpenFlux hiding, protocol icons, client sort/filter, sharing action buttons & watchdog alerts" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$CLIENT_META" << 'PY_TEST_V498'
+import importlib.util, json, os, sys, time
+
+bot_py, bot_conf, meta_path = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V498_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111, 222],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}, "222": {"name": "Admin", "role": "admin"}},
+    notifications=True,
+    invites=dict(
+        INV_A=dict(role="client", client_name="alice", expires_at=9999999999),
+        INV_B=dict(role="client", client_name="bob", expires_at=9999999999),
+        INV_ADM=dict(role="client", client_name="admin_vpn", expires_at=9999999999),
+    ),
+)
+mod.save_bot_config(bot_conf, cfg)
+bot = mod.AngumBot(bot_conf)
+
+sent, edited, alerts = [], [], []
+bot.tg.send_message = lambda cid, txt, **kw: (sent.append((cid, txt, kw)), {"ok": True, "result": {"message_id": 100 + len(sent)}})[1]
+bot.tg.edit_message = lambda cid, mid, txt, **kw: (edited.append((cid, mid, txt, kw)), {"ok": True})[1]
+bot.tg.answer_callback = lambda cb_id, text="", show_alert=False: (alerts.append((cb_id, text, show_alert)), {"ok": True})[1]
+
+now_ts = int(time.time())
+clients_state = dict(
+    alice=dict(
+        name="alice", paused=False, auto_paused_reason="", auto_resume_at=0, active_ips_count=1,
+        online=False, last_seen=now_ts - 600,
+        protocols=dict(awg=True, naive=True, xray=True, openflux=False),
+        limit_gb=0, expire_date="", tg_id="",
+        traffic=dict(
+            dl_bytes=5169480, ul_bytes=6459228, total_bytes=11628708,
+            awg_dl=1048576, awg_ul=2097152, awg_bytes=3145728,
+            naive_dl=2097152, naive_ul=1048576, naive_bytes=3145728,
+            xray_dl=2023752, xray_ul=3313500, xray_bytes=5337252,
+            openflux_dl=0, openflux_ul=0, openflux_bytes=0,
+        ),
+        sub_url="https://ex.org/s/a", portal_url="https://ex.org/s/a/portal",
+        open_throne_url="https://ex.org/s/a/open/throne",
+        open_karing_url="https://ex.org/s/a/open/karing",
+        open_incy_url="https://ex.org/s/a/open/incy",
+        naive_uri="naive+https://a:p@ex.org:443", xray_direct_uri="vless://u@a.ex.org:443?type=xhttp",
+        xray_cdn_uri="vless://u@c.ex.org:443?type=xhttp", awg_vpn_uri="vpn://xyz", openflux_uri="",
+    ),
+    bob=dict(
+        name="bob", paused=True, auto_paused_reason="sharing", auto_resume_at=now_ts + 720, active_ips_count=3,
+        online=False, last_seen=now_ts - 10,
+        protocols=dict(awg=True, naive=True, xray=False, openflux=False),
+        limit_gb=50, expire_date="2027-01-15", tg_id="",
+        traffic=dict(dl_bytes=0, ul_bytes=0, total_bytes=0, awg_dl=0, awg_ul=0, awg_bytes=0, naive_dl=0, naive_ul=0, naive_bytes=0),
+        sub_url="https://ex.org/s/b", portal_url="", naive_uri="", xray_direct_uri="", xray_cdn_uri="", awg_vpn_uri="", openflux_uri="",
+    ),
+    zoe_online=dict(
+        name="zoe_online", paused=False, auto_paused_reason="", auto_resume_at=0, active_ips_count=1,
+        online=True, last_seen=now_ts - 5,
+        protocols=dict(awg=True, naive=False, xray=False, openflux=False),
+        limit_gb=0, expire_date="", tg_id="",
+        traffic=dict(dl_bytes=100, ul_bytes=100, total_bytes=200, awg_dl=100, awg_ul=100, awg_bytes=200),
+        sub_url="", portal_url="", naive_uri="", xray_direct_uri="", xray_cdn_uri="", awg_vpn_uri="", openflux_uri="",
+    ),
+    admin_vpn=dict(
+        name="admin_vpn", paused=False, auto_paused_reason="", auto_resume_at=0, active_ips_count=1,
+        online=True, last_seen=now_ts - 2,
+        protocols=dict(awg=True, naive=True, xray=True, openflux=False),
+        limit_gb=0, expire_date="", tg_id="",
+        traffic=dict(dl_bytes=100, ul_bytes=100, total_bytes=200, awg_dl=100, awg_ul=100, awg_bytes=200, naive_dl=0, naive_ul=0, naive_bytes=0, xray_dl=0, xray_ul=0, xray_bytes=0),
+        sub_url="https://ex.org/s/adm", portal_url="", naive_uri="", xray_direct_uri="", xray_cdn_uri="", awg_vpn_uri="", openflux_uri="",
+    ),
+)
+reissued_log = []
+paused_log = []
+of_installed_flag = [False]
+
+def fake_api(*args, **kw):
+    cmd = args[0]
+    if cmd == "status":
+        return dict(
+            ok=True, version="v4.9.8", exit_ip="1.2.3.4", sites_exit_ip="",
+            clients_unique_total=len(clients_state), clients_unique_online=2,
+            protocols=dict(
+                awg=dict(installed=True, active=True),
+                naive=dict(installed=True, active=True),
+                xray=dict(installed=True, active=True),
+                openflux=dict(installed=of_installed_flag[0], enabled=False, active=False, running_channels=0, clients_total=0),
+            ),
+            traffic_month=dict(dl_bytes=0, ul_bytes=0, total_bytes=0),
+        )
+    if cmd == "clients":
+        return dict(ok=True, clients=list(clients_state.values()), openflux_installed=of_installed_flag[0])
+    if cmd == "client-info":
+        c = clients_state.get(args[1])
+        return dict(ok=True, client=c, openflux_installed=of_installed_flag[0]) if c else dict(ok=False, error="not found")
+    if cmd == "client-set-meta":
+        cn, fld, val = args[1], args[2], args[3]
+        if cn in clients_state:
+            clients_state[cn][fld] = val
+        return dict(ok=True)
+    if cmd == "client-pause":
+        clients_state[args[1]]["paused"] = True
+        paused_log.append(args[1])
+        return dict(ok=True)
+    if cmd == "client-reissue-keys":
+        reissued_log.append(args[1])
+        return dict(ok=True, client=clients_state[args[1]])
+    if cmd == "updates-check":
+        return dict(ok=True, apt_upgradable=0, kernel="6.8", components=dict(
+            angum=dict(local="v4.9.8", remote="v4.9.8", outdated=False),
+            awg_tools=dict(local="1.0", remote="1.0", outdated=False),
+            naive=dict(local="1.0", remote="1.0", outdated=False),
+            xray=dict(local="26.12", remote="26.12", outdated=False),
+            openflux=dict(local="—", remote="1.0", outdated=False),
+            singbox=dict(local="1.12", remote="1.12", outdated=False),
+            opera=dict(local="—", remote="1.0", outdated=False),
+            psiphon=dict(local="—", remote="1.0", outdated=False),
+            warpscout=dict(local="—", remote="1.0", outdated=False),
+        ))
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+# 1. Client card: NO "Протоколы:" line, per-protocol traffic lines, Active IPs, human pause reason, NO OpenFlux button when uninstalled, Reissue keys button instead of c:rot
+card_a, kb_a = bot.render_client_card("alice", viewer_is_owner=True)
+assert "Протоколы:" not in card_a
+assert "AWG 3.1: ↓" in card_a and "NaiveProxy: ↓" in card_a and "Xray XHTTP: ↓" in card_a and "OpenFlux:" not in card_a
+assert "Активные IP (2 мин): <b>1</b>" in card_a
+a_cbs = [b.get("callback_data", "") for r in kb_a["inline_keyboard"] for b in r]
+assert "c:reissueq:alice" in a_cbs and "c:rot:alice" not in a_cbs
+assert not any("cof:" in x for x in a_cbs)
+
+card_b, _ = bot.render_client_card("bob", viewer_is_owner=True)
+assert "лимит устройств — авто-снятие через ~" in card_b and "(sharing)" not in card_b
+
+# 2. Protocol icons in Links panel
+_, lnk_kb = bot.render_client_links_panel("alice", prefix="me")
+lbls = [b["text"] for r in lnk_kb["inline_keyboard"] for b in r]
+for want_lbl in ("🔗 Единая подписка", "🌐 NaiveProxy", "🛰 Xray VLESS XHTTP", "☁️ Xray CDN", "🟣 AmneziaVPN"):
+    assert want_lbl in lbls, f"Missing icon label {want_lbl} in {lbls}"
+
+# 3. OpenFlux hidden everywhere when not installed (Maintenance, Updates, Restart, Confirmations)
+_, mnt_kb = bot.render_maintenance_menu()
+assert not any(b.get("callback_data") == "of:menu" for r in mnt_kb["inline_keyboard"] for b in r)
+upd_txt, upd_kb = bot.render_updates_menu()
+assert "OpenFlux" not in upd_txt and not any(b.get("callback_data") == "upd:run:openflux" for r in upd_kb["inline_keyboard"] for b in r)
+edited.clear()
+bot.handle_callback({"id": "cb_rst", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "rst:menu"})
+assert not any(b.get("callback_data") == "rst:go:openflux" for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r)
+edited.clear()
+bot.handle_callback({"id": "cb_da", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "cl:delallq"})
+assert "OpenFlux" not in edited[-1][2]
+
+# 4. Clients list: online sorted first + filter cl:0:onl
+_, cl_kb_all = bot.render_clients_page(111, 0, "all")
+cl_btn_names = [b["callback_data"].split(":")[2] for r in cl_kb_all["inline_keyboard"] for b in r if b.get("callback_data", "").startswith("c:v:")]
+assert cl_btn_names[:2] == ["admin_vpn", "zoe_online"] and cl_btn_names[-1] == "bob", f"Bad sort order: {cl_btn_names}"
+_, cl_kb_onl = bot.render_clients_page(111, 0, "onl")
+onl_names = [b["callback_data"].split(":")[2] for r in cl_kb_onl["inline_keyboard"] for b in r if b.get("callback_data", "").startswith("c:v:")]
+assert onl_names == ["admin_vpn", "zoe_online"], f"Bad online filter: {onl_names}"
+
+# 5. Strict 1-to-1 Telegram binding + onboarding hint + Unbind with optional pause
+sent.clear()
+assert bot.handle_invite_token(555, {"first_name": "Alice"}, "INV_A") is True
+assert clients_state["alice"]["tg_id"] == "555"
+assert any("Ссылки и подписки" in t and "Инструкции" in t for cid, t, _ in sent if cid == 555)
+sent.clear()
+assert bot.handle_invite_token(555, {"first_name": "Alice"}, "INV_B") is True
+assert clients_state["bob"]["tg_id"] == ""
+assert any("только к одному VPN-профилю" in t for cid, t, _ in sent if cid == 555)
+_, kb_a2 = bot.render_client_card("alice", viewer_is_owner=True)
+assert any(b.get("callback_data") == "c:unbindq:alice" for r in kb_a2["inline_keyboard"] for b in r)
+bot.handle_callback({"id": "cb_ub", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 2}, "data": "c:unbind:alice:1"})
+assert clients_state["alice"]["tg_id"] == "" and "alice" in paused_log
+
+# 6. Admin (222) binds personal VPN -> gets 👤 Мой VPN in main menu + ⬅️ Админ-панель in personal card
+assert bot.handle_invite_token(222, {"first_name": "Admin"}, "INV_ADM") is True
+assert clients_state["admin_vpn"]["tg_id"] == "222"
+_, adm_kb = bot.render_main_panel(222)
+adm_cbs = [b["callback_data"] for r in adm_kb["inline_keyboard"] for b in r]
+assert "me:home" in adm_cbs and "m:stats" not in adm_cbs
+edited.clear()
+bot.handle_callback({"id": "cb_me", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 3}, "data": "me:home"})
+me_adm_cbs = [b.get("callback_data", "") for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
+assert "m:home" in me_adm_cbs and "me:links:admin_vpn" in me_adm_cbs
+
+# 7. Full key reissue flow (confirmation -> execute)
+bot.handle_callback({"id": "cb_rq", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 4}, "data": "c:reissueq:alice"})
+assert any("c:reissue:alice" in str(kw) for _, _, _, kw in edited[-1:])
+bot.handle_callback({"id": "cb_r", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 4}, "data": "c:reissue:alice"})
+assert reissued_log == ["alice"]
+
+# 8. run_notify(): sharing action buttons to Owner, Admin (222) receives bound-user alerts, Watchdog service_restarted to Owner
+with open(meta_path, "w", encoding="utf-8") as mf:
+    json.dump({"schema": 1, "clients": {"admin_vpn": {"tg_id": "222"}}}, mf)
+os.environ["ANGUM_CLIENT_META"] = meta_path
+
+notifs = []
+orig_sm = mod.TelegramAPI.send_message
+mod.TelegramAPI.send_message = lambda self, cid, txt, reply_markup=None, parse_mode="HTML": (notifs.append((cid, txt, reply_markup)), {"ok": True, "result": {"message_id": 300 + len(notifs)}})[1]
+try:
+    mod.run_notify(bot_conf, json.dumps({"event": "client_auto_paused", "target": "admin_vpn", "detail": "sharing:3:15:1.1.1.1,2.2.2.2,3.3.3.3"}))
+    own_sh = [n for n in notifs if n[0] == 111]
+    adm_sh = [n for n in notifs if n[0] == 222]
+    assert len(own_sh) == 1 and len(adm_sh) == 1
+    own_sh_cbs = [b["callback_data"] for r in own_sh[0][2]["inline_keyboard"] for b in r]
+    for must_act in ("c:v:admin_vpn", "c:unpause:admin_vpn", "c:reissueq:admin_vpn", "ep:del"):
+        assert must_act in own_sh_cbs, f"Missing {must_act} in sharing alert: {own_sh_cbs}"
+
+    notifs.clear()
+    mod.run_notify(bot_conf, json.dumps({"event": "client_quota_warn", "target": "admin_vpn", "detail": "85:100"}))
+    mod.run_notify(bot_conf, json.dumps({"event": "client_expire_warn", "target": "admin_vpn", "detail": "2:2027-01-01"}))
+    mod.run_notify(bot_conf, json.dumps({"event": "client_keys_reissued", "target": "admin_vpn", "detail": "all_protocols"}))
+    assert [n[0] for n in notifs] == [222, 222, 222], f"Client soft warnings should go only to bound user/admin 222: {notifs}"
+    assert "85%" in notifs[0][1] and "2 дн." in notifs[1][1] and "Ключи доступа обновлены" in notifs[2][1]
+
+    notifs.clear()
+    mod.run_notify(bot_conf, json.dumps({"event": "service_restarted", "target": "angum-naive", "detail": "restarted_ok"}))
+    assert len(notifs) == 1 and notifs[0][0] == 111 and "angum-naive" in notifs[0][1] and "Восстановлена" in notifs[0][1]
+finally:
+    mod.TelegramAPI.send_message = orig_sm
+PY_TEST_V498
+}
+
+@test "v4.9.9 bot: interactive multi-layer healthcheck summary, layer drill-down, deep mode, daily autocheck toggle, Owner ACL & health_alert notify" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" << 'PY_TEST_V499'
+import importlib.util, json, sys
+
+bot_py, bot_conf = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V499_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111, 222],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}, "222": {"name": "Admin", "role": "admin"}},
+    notifications=True, invites={},
+)
+mod.save_bot_config(bot_conf, cfg)
+bot = mod.AngumBot(bot_conf)
+
+edited, alerts = [], []
+bot.tg.edit_message = lambda cid, mid, txt, **kw: (edited.append((cid, mid, txt, kw)), {"ok": True})[1]
+bot.tg.answer_callback = lambda cb_id, text="", show_alert=False: (alerts.append((cb_id, text, show_alert)), {"ok": True})[1]
+
+daily_state = [False]
+calls = []
+def make_hc(mode):
+    return dict(
+        ok=True, mode=mode, version="v4.9.9", duration_ms=1450 if mode == "quick" else 9200,
+        score=95, status="warn", counts=dict(ok=18, warn=1, fail=0, info=1),
+        autofixable=True, daily_enabled=daily_state[0],
+        layers=[
+            dict(id="system", title="Система и ресурсы", short_title="Система", icon="🟢", status="ok", summary="RAM 22%, Диск 14.0 ГБ", counts=dict(ok=5, warn=0, fail=0, info=0),
+                 checks=[dict(id="ram", name="Память RAM", status="ok", detail="занято 22%", autofixable=False)]),
+            dict(id="configs", title="Конфиги и TLS", short_title="Конфиги/TLS", icon="🟡", status="warn", summary="angum.top (15 дн.)", counts=dict(ok=4, warn=1, fail=0, info=0),
+                 checks=[dict(id="tls_main", name="TLS angum.top", status="warn", detail="истекает через 15 дн.", autofixable=False)]),
+            dict(id="protocols", title="Входные протоколы", short_title="Протоколы", icon="🟢", status="ok", summary="AWG 3.1, NaiveProxy, Xray", counts=dict(ok=3, warn=0, fail=0, info=0), checks=[]),
+            dict(id="tunnels", title="Туннели и маршрутизация", short_title="Туннели", icon="🟢", status="ok", summary="extwg1 40 мс", counts=dict(ok=2, warn=0, fail=0, info=0), checks=[]),
+            dict(id="subs", title="Подписки и клиенты", short_title="Подписки", icon="🟢", status="ok", summary="10/10 OK", counts=dict(ok=2, warn=0, fail=0, info=0), checks=[]),
+            dict(id="control", title="Бот, таймеры и защита", short_title="Бот/Защита", icon="🟢", status="ok", summary="без ошибок", counts=dict(ok=2, warn=0, fail=0, info=1), checks=[]),
+        ],
+    )
+
+def fake_api(*args, **kw):
+    calls.append(args)
+    if args[0] == "healthcheck":
+        return make_hc(args[1] if len(args) > 1 else "quick")
+    if args[0] == "health-daily-set":
+        daily_state[0] = (args[1] == "on")
+        return dict(ok=True, daily_enabled=daily_state[0])
+    if args[0] == "diag-fix":
+        return dict(ok=True, issues=0, report="OK")
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+# 1. Admin (non-owner 222) is blocked from hl:* callbacks
+bot.handle_callback({"id": "c_adm", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": "hl:run:deep"})
+assert any(a[2] is True and "Владельцу" in a[1] for a in alerts)
+
+# 2. Owner opens m:diag -> runs quick healthcheck, renders 95/100 card with 6 layer buttons + Deep + Autofix + Daily toggle
+edited.clear()
+bot.handle_callback({"id": "c_d", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "m:diag"})
+txt_sum = edited[-1][2]
+cbs_sum = [b["callback_data"] for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
+assert "95/100" in txt_sum and "Быстрая" in txt_sum
+for must_cb in ("hl:cat:system", "hl:cat:configs", "hl:cat:protocols", "hl:cat:tunnels", "hl:cat:subs", "hl:cat:control", "hl:run:deep", "m:diagfix", "hl:daily:on"):
+    assert must_cb in cbs_sum, f"Missing {must_cb} in {cbs_sum}"
+
+# 3. Drill-down into configs layer uses cache (no extra API call!)
+api_n_before = len(calls)
+bot.handle_callback({"id": "c_cat", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "hl:cat:configs"})
+assert len(calls) == api_n_before, "Drill-down should use cached health result!"
+assert "TLS angum.top" in edited[-1][2] and "15 дн." in edited[-1][2]
+
+# 4. Toggle quiet daily autocheck ON -> calls health-daily-set on and updates button to hl:daily:off
+bot.handle_callback({"id": "c_t", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "hl:daily:on"})
+assert daily_state[0] is True
+assert "Тихий суточный авточек включён" in edited[-1][2]
+cbs_after = [b["callback_data"] for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
+assert "hl:daily:off" in cbs_after
+
+# 5. Deep mode run
+bot.handle_callback({"id": "c_deep", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "hl:run:deep"})
+assert "Глубокая E2E" in edited[-1][2]
+
+# 6. run_notify handles health_alert -> Owner-only with score & action buttons
+notifs = []
+orig_sm = mod.TelegramAPI.send_message
+mod.TelegramAPI.send_message = lambda self, cid, txt, reply_markup=None, parse_mode="HTML": (notifs.append((cid, txt, reply_markup)), {"ok": True, "result": {"message_id": 401}})[1]
+try:
+    mod.run_notify(bot_conf, json.dumps({"event": "health_alert", "target": "80:1:1", "detail": "🔴 TLS main: 3 дн. ; 🟡 NTP: off"}))
+    assert len(notifs) == 1 and notifs[0][0] == 111
+    assert "80/100" in notifs[0][1] and "TLS main" in notifs[0][1]
+    n_cbs = [b["callback_data"] for r in notifs[0][2]["inline_keyboard"] for b in r]
+    for want_cb in ("m:diag", "hl:run:deep", "m:diagfix", "ep:del"):
+        assert want_cb in n_cbs, f"Missing {want_cb} in health_alert kb: {n_cbs}"
+finally:
+    mod.TelegramAPI.send_message = orig_sm
+PY_TEST_V499
+}
+
+@test "v4.10.0 bot: client 'VPN not working?' + report, Owner broadcast (all & picked user), encrypted offsite backup to TG, and Audit Log with Admin alerts" {
+    python3 - "${ANGUM_ROOT}/py/tg_bot.py" "$BOT_CONF" "$BATS_TEST_TMPDIR/audit_test.jsonl" "$BATS_TEST_TMPDIR/fake.enc" << 'PY_TEST_V410'
+import importlib.util, json, os, sys
+
+bot_py, bot_conf, audit_p, enc_f = sys.argv[1:5]
+os.environ["ANGUM_AUDIT_LOG"] = audit_p
+
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg = dict(
+    schema=1, token="12345:TEST_TOKEN_V410_0123456789",
+    bot_username="angum_test_bot", owner_id=111, admins=[111, 222],
+    admin_meta={"111": {"name": "Owner", "role": "owner"}, "222": {"name": "HelperAdmin", "role": "admin"}},
+    notifications=True, invites={},
+)
+mod.save_bot_config(bot_conf, cfg)
+bot = mod.AngumBot(bot_conf)
+
+sent, edited, docs, alerts = [], [], [], []
+bot.tg.send_message = lambda cid, txt, **kw: (sent.append((cid, txt, kw)), {"ok": True, "result": {"message_id": 100 + len(sent)}})[1]
+bot.tg.edit_message = lambda cid, mid, txt, **kw: (edited.append((cid, mid, txt, kw)), {"ok": True})[1]
+bot.tg.send_document = lambda cid, fp, caption="", filename="", reply_markup=None: (docs.append((cid, fp, caption, filename)), {"ok": True, "result": {"message_id": 500 + len(docs)}})[1]
+bot.tg.answer_callback = lambda cb_id, text="", show_alert=False: (alerts.append((cb_id, text, show_alert)), {"ok": True})[1]
+
+off_en = [False]
+clients_db = dict(
+    alice=dict(name="alice", paused=False, auto_paused_reason="", auto_resume_at=0, online=True, last_seen=0, active_ips_count=1,
+               protocols=dict(awg=True, naive=True, xray=True, openflux=False), limit_gb=100, expire_date="", tg_id="555",
+               traffic=dict(dl_bytes=0, ul_bytes=0, total_bytes=0)),
+    bob=dict(name="bob", paused=True, auto_paused_reason="quota", auto_resume_at=0, online=False, last_seen=0, active_ips_count=0,
+             protocols=dict(awg=True, naive=False, xray=False, openflux=False), limit_gb=50, expire_date="", tg_id="666",
+             traffic=dict(dl_bytes=0, ul_bytes=0, total_bytes=0)),
+)
+
+def fake_api(*args, **kw):
+    cmd = args[0]
+    if cmd == "clients":
+        return dict(ok=True, clients=list(clients_db.values()), openflux_installed=False)
+    if cmd == "client-info":
+        c = clients_db.get(args[1])
+        return dict(ok=True, client=c, openflux_installed=False) if c else dict(ok=False, error="not found")
+    if cmd == "healthcheck":
+        return dict(ok=True, score=100, layers=[dict(id="protocols", checks=[]), dict(id="tunnels", checks=[])])
+    if cmd == "client-delete":
+        clients_db.pop(args[1], None)
+        return dict(ok=True)
+    if cmd == "offsite-backup-info":
+        return dict(ok=True, enabled=off_en[0], has_key=True, last_sent_ts=0)
+    if cmd == "offsite-backup-set":
+        off_en[0] = (args[1] == "on")
+        return dict(ok=True, enabled=off_en[0])
+    if cmd == "offsite-backup-key":
+        return dict(ok=True, key="SuperSecretKey1234567890ABCD", rotated=(args[1] == "rotate"))
+    if cmd == "offsite-backup-run":
+        with open(enc_f, "wb") as f:
+            f.write(b"ENCRYPTED_AES256_BYTES")
+        return dict(ok=True, path="/root/angum-backups/angum-backup-test.tar.gz", enc_path=enc_f, encrypted=True, size_bytes=22)
+    return dict(ok=True)
+bot.angum.api = fake_api
+
+# 1. Client personal card has "🛠 Не работает VPN?", help shows checklist for active & pause reason for paused, report alerts Owner + cooldown
+_, kb_me = bot.render_client_card("alice", for_client_self=True)
+assert any(b.get("callback_data") == "me:help:alice" for r in kb_me["inline_keyboard"] for b in r)
+
+edited.clear()
+bot.handle_callback({"id": "c_h1", "from": {"id": 555}, "message": {"chat": {"id": 555}, "message_id": 1}, "data": "me:help:alice"})
+assert "Профиль активен" in edited[-1][2] and any(b.get("callback_data") == "me:report:alice" for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r)
+
+edited.clear()
+bot.handle_callback({"id": "c_h2", "from": {"id": 666}, "message": {"chat": {"id": 666}, "message_id": 2}, "data": "me:help:bob"})
+assert "на паузе" in edited[-1][2] and "исчерпана квота" in edited[-1][2]
+
+sent.clear()
+bot.handle_callback({"id": "c_r1", "from": {"id": 555, "first_name": "Alice"}, "message": {"chat": {"id": 555}, "message_id": 1}, "data": "me:report:alice"})
+assert any(cid == 111 and "Запрос помощи" in t and "alice" in t for cid, t, _ in sent)
+edited.clear()
+bot.handle_callback({"id": "c_r2", "from": {"id": 555, "first_name": "Alice"}, "message": {"chat": {"id": 555}, "message_id": 1}, "data": "me:report:alice"})
+assert "уже отправляли отчёт" in edited[-1][2]
+
+# 2. Owner broadcast: (a) targeted single user (bc:pick:bob) and (b) ALL bound users (bc:all), Admin blocked from bc:*
+bot.handle_callback({"id": "c_bca", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 3}, "data": "bc:menu"})
+assert any(a[2] is True and "Владельцу" in a[1] for a in alerts)
+
+bot.handle_callback({"id": "c_bcp", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 4}, "data": "bc:pick:bob"})
+sent.clear()
+bot.handle_message({"chat": {"type": "private", "id": 111}, "from": {"id": 111}, "text": "Привет, Боб!"})
+assert any("Предпросмотр" in t and "bob" in t for cid, t, _ in sent if cid == 111)
+sent.clear()
+bot.handle_callback({"id": "c_bcs1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 5}, "data": "bc:send"})
+assert [cid for cid, _, _ in sent] == [666] and "Привет, Боб!" in sent[0][1]
+
+bot.handle_callback({"id": "c_bcall", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 6}, "data": "bc:all"})
+bot.handle_message({"chat": {"type": "private", "id": 111}, "from": {"id": 111}, "text": "Плановые работы"})
+sent.clear()
+bot.handle_callback({"id": "c_bcs2", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 7}, "data": "bc:send"})
+assert sorted(cid for cid, _, _ in sent) == [555, 666]
+
+# 3. Encrypted offsite backup: toggle weekly, manual send to Owner (deletes temp .enc)
+bot.handle_callback({"id": "c_os1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 8}, "data": "bkp:offsite:set:on"})
+assert off_en[0] is True
+docs.clear()
+bot.handle_callback({"id": "c_os2", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 8}, "data": "bkp:offsite:now"})
+assert len(docs) == 1 and docs[0][0] == 111 and docs[0][3].endswith(".enc") and not os.path.exists(enc_f)
+
+# 4. Audit log: Admin deletes bob -> Owner immediately alerted AND audit log records events
+sent.clear()
+bot.handle_callback({"id": "c_del", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 9}, "data": "c:del:bob"})
+assert any(cid == 111 and "Действие администратора" in t and "bob" in t for cid, t, _ in sent)
+edited.clear()
+bot.handle_callback({"id": "c_aud", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "aud:view:20"})
+aud_txt = edited[-1][2]
+assert "Журнал аудита" in aud_txt and "bob" in aud_txt and "HelperAdmin" in aud_txt
+PY_TEST_V410
 }

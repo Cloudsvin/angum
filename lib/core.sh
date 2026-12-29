@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.9.7"
+        ANGUM_VERSION="v4.10.0"
     fi
 fi
 
@@ -58,6 +58,13 @@ BACKUP_DIR="/root/angum-backups"
 WATCHDOG_SCRIPT="$WORKDIR/ext_watchdog.sh"
 WATCHDOG_SVC="/etc/systemd/system/angum-watchdog.service"
 WATCHDOG_TMR="/etc/systemd/system/angum-watchdog.timer"
+HEALTH_SVC="/etc/systemd/system/angum-health.service"
+HEALTH_TMR="/etc/systemd/system/angum-health.timer"
+OFFSITE_BKP_KEY="$WORKDIR/offsite_backup.key"
+OFFSITE_BKP_STAMP="$WORKDIR/offsite_backup.last"
+OFFSITE_BKP_SVC="/etc/systemd/system/angum-offsite-backup.service"
+OFFSITE_BKP_TMR="/etc/systemd/system/angum-offsite-backup.timer"
+AUDIT_LOG="$WORKDIR/audit.jsonl"
 PSIPHON_DIR="$WORKDIR/psiphon"
 PSIPHON_CONF="$PSIPHON_DIR/psiphon.config"
 PSIPHON_BIN="$PSIPHON_DIR/psiphon-tunnel-core"
@@ -575,6 +582,38 @@ get_number_or_range() {
     fi
 }
 
+ensure_server_country() {
+    local force="${1:-0}"
+    load_settings 2>/dev/null || true
+    if [ -n "${SERVER_COUNTRY:-}" ] && [ "$force" != "1" ]; then
+        return 0
+    fi
+    # Skip live external Cloudflare query during unit tests unless explicitly forced
+    if [ "${ANGUM_TESTING:-0}" = "1" ] && [ "$force" != "1" ] && [ -z "${ANGUM_CF_TRACE_URL:-}" ]; then
+        return 0
+    fi
+    local c_py="${ANGUM_ROOT}/py/angum/country.py"
+    [ -f "$c_py" ] || return 1
+    local wan_if="" res="" cc="" cname=""
+    wan_if=$(get_wan_interface 2>/dev/null || true)
+    if [ -n "${ANGUM_CF_TRACE_URL:-}" ]; then
+        res=$(python3 "$c_py" --trace-url "$ANGUM_CF_TRACE_URL" 2>/dev/null || true)
+    else
+        res=$(python3 "$c_py" ${wan_if:+--iface "$wan_if"} 2>/dev/null || true)
+    fi
+    if [[ "$res" == *"|"* ]]; then
+        cc="${res%%|*}"
+        cname="${res#*|}"
+        if [ -n "$cname" ]; then
+            SERVER_COUNTRY_CODE="$cc"
+            SERVER_COUNTRY="$cname"
+            save_settings 2>/dev/null || true
+            return 0
+        fi
+    fi
+    return 1
+}
+
 get_ip_country_code() {
     local ip="$1"
     [ -z "$ip" ] && { echo "??"; return 0; }
@@ -635,6 +674,8 @@ load_settings() {
     NODE_ROLE="standalone"
     NODE_ID=""
     NODE_LABEL=""
+    SERVER_COUNTRY=""
+    SERVER_COUNTRY_CODE=""
     ANGUM_LOCAL_QUOTA_ENFORCE="on"
     XRAY_ENABLED="off"
     XRAY_DOMAIN=""
@@ -668,7 +709,7 @@ local line key val
           NAIVE_ENABLED|NAIVE_DOMAIN|NAIVE_PORT|NAIVE_PROBE_HOST|NAIVE_DECOY_MODE|NAIVE_DECOY_SRC|\
           OPENFLUX_ENABLED|OPENFLUX_TRANSPORT|OPENFLUX_URL|OPENFLUX_ONEME_TOKEN|OPENFLUX_ONEME_UID|OPENFLUX_COOKIES_FILE|OPENFLUX_ROUTE_MODE|\
           SB_TUN_STACK|SB_SITES_PRESETS|SB_URLTEST_INTERVAL|SB_URLTEST_TOLERANCE|SB_MAIN_POOL|SB_SITES_POOL|\
-          NODE_ROLE|NODE_ID|NODE_LABEL|ANGUM_LOCAL_QUOTA_ENFORCE|\
+          NODE_ROLE|NODE_ID|NODE_LABEL|SERVER_COUNTRY|SERVER_COUNTRY_CODE|ANGUM_LOCAL_QUOTA_ENFORCE|\
           XRAY_ENABLED|XRAY_DOMAIN|XRAY_CDN_DOMAIN|XRAY_PATH|XRAY_CDN_PATH|XRAY_ORIGIN_KEY|XRAY_MODE|XRAY_XMUX|SHARING_GUARD|SHARING_MAX_IPS|SHARING_PAUSE_MIN)
               if [ -n "$val" ] || [[ "$key" =~ ^(SERVER_IP|HEADER_KEY|I[1-5]|ACTIVE_EXTWG1_CFG|ACTIVE_EXTWG2_CFG|NAIVE_DOMAIN|NAIVE_PROBE_HOST|NAIVE_DECOY_SRC|OPENFLUX_URL|OPENFLUX_ONEME_TOKEN|OPENFLUX_ONEME_UID|OPENFLUX_COOKIES_FILE|SB_SITES_PRESETS|SB_MAIN_POOL|SB_SITES_POOL|NODE_ID|NODE_LABEL|XRAY_DOMAIN|XRAY_CDN_DOMAIN|XRAY_PATH|XRAY_CDN_PATH|XRAY_ORIGIN_KEY)$ ]]; then
                   printf -v "$key" '%s' "$val"
@@ -762,6 +803,8 @@ OPENFLUX_ROUTE_MODE="${OPENFLUX_ROUTE_MODE:-skuid}"
 NODE_ROLE="${NODE_ROLE:-standalone}"
 NODE_ID="${NODE_ID:-}"
 NODE_LABEL="${NODE_LABEL:-}"
+SERVER_COUNTRY="${SERVER_COUNTRY:-}"
+SERVER_COUNTRY_CODE="${SERVER_COUNTRY_CODE:-}"
 ANGUM_LOCAL_QUOTA_ENFORCE="${ANGUM_LOCAL_QUOTA_ENFORCE:-on}"
 XRAY_ENABLED="${XRAY_ENABLED:-off}"
 XRAY_DOMAIN="${XRAY_DOMAIN:-}"

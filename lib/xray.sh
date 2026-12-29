@@ -358,6 +358,9 @@ def make_xhttp_inbound(tag: str, port: int, path: str, clients_list: list) -> di
         "streamSettings": {
             "network": "xhttp",
             "security": "none",
+            "sockopt": {
+                "trustedXForwardedFor": ["127.0.0.1", "::1"],
+            },
             "xhttpSettings": {
                 "path": p,
                 "mode": "auto",
@@ -476,6 +479,7 @@ setup_xray_service() {
 Description=Angum Xray-core (VLESS XHTTP Direct/CDN -> Sing-box)
 After=network-online.target angum-singbox.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
