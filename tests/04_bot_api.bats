@@ -684,7 +684,7 @@ layer_map = {l["id"]: l for l in d["layers"]}
 assert set(layer_map.keys()) == {"system", "configs", "protocols", "tunnels", "subs", "control"}
 # Must detect bad catch-all Caddy contract & missing grace_period 5s
 cfg_chks = {c["id"]: c for c in layer_map["configs"]["checks"]}
-assert cfg_chks["caddy_contract"]["status"] == "warn"
+assert cfg_chks["caddy_contract"]["status"] in ("warn", "fail")
 assert cfg_chks["xray_tff"]["status"] == "ok"
 # Must detect duplicate tg_id 1-to-1 violation
 sub_chks = {c["id"]: c for c in layer_map["subs"]["checks"]}
@@ -876,4 +876,145 @@ assert "caddy_contract" in step_ids and "unit_naive" in step_ids and "perms" in 
 assert "grace_period 5s" in caddy_txt and "TimeoutStopSec=10" in svc_txt and "StartLimitIntervalSec=0" in svc_txt
 assert nu_mode == 0o600, oct(nu_mode)
 PY_AF_CHK
+}
+
+@test "v4.10.2 hotfix: Caddyfile has (angum_naive_route) + root TLS block + :443 catch-all for CONNECT, and healthcheck runs REAL E2E TLS CONNECT tunnel check" {
+    # 1. Rebuild Caddyfile (both without CDN and with CDN) and verify snippet, root TLS block, :443 catch-all & .probe_auth
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="vpn.example.org"
+NAIVE_PORT="443"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="api.example.org"
+XRAY_PATH="/api/v2/sync-112233"
+SET
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+    touch "$XRAY_CONF"
+    rebuild_naive_caddyfile
+
+    [ -f "$NAIVE_DIR/.probe_auth" ]
+    grep -q '^__angum_probe__:' "$NAIVE_DIR/.probe_auth"
+    grep -q '^(angum_naive_route) {' "$NAIVE_CADDYFILE"
+    grep -q 'basic_auth __angum_probe__ ' "$NAIVE_CADDYFILE"
+    grep -q '^vpn\.example\.org:443 {' "$NAIVE_CADDYFILE"
+    grep -q '^:443 {' "$NAIVE_CADDYFILE"
+    ! grep -q '^:443, vpn\.example\.org:443' "$NAIVE_CADDYFILE"
+
+    # 2. Test REAL E2E NaiveProxy TLS CONNECT check in healthcheck.py against a local TLS mock proxy:
+    #    (a) Working NaiveProxy CONNECT -> HTTP 200 -> inner GET /generate_204 -> HTTP 204 => [OK]
+    #    (b) Broken v4.10.1 behavior (CONNECT closes socket immediately) => [FAIL] + fix_id="caddy_contract"
+    #    (c) Leaking 407 on unauth CONNECT => probe_resistance [FAIL]
+    python3 - "$ANGUM_ROOT/py/angum/healthcheck.py" "$BATS_TEST_TMPDIR" "$NAIVE_CADDYFILE" "$NAIVE_USERS" "$NAIVE_DIR/.probe_auth" << 'PY_NV_E2E'
+import base64, importlib.util, json, os, socket, ssl, subprocess, sys, threading
+
+hc_py, tmpd, caddy_f, nv_u, probe_f = sys.argv[1:6]
+spec = importlib.util.spec_from_file_location("hc", hc_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# Generate self-signed cert for local TLS server test
+cert_p = os.path.join(tmpd, "srv.crt")
+key_p = os.path.join(tmpd, "srv.key")
+subprocess.run([
+    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+    "-keyout", key_p, "-out", cert_p, "-days", "2", "-subj", "/CN=vpn.example.org"
+], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+p_user, p_pass = open(probe_f).read().strip().split(":", 1)
+expected_auth = "Basic " + base64.b64encode(f"{p_user}:{p_pass}".encode()).decode()
+
+mode_box = ["ok"]  # "ok" | "broken_close" | "leak_407"
+
+srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+srv_ctx.load_cert_chain(cert_p, key_p)
+
+lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+lsock.bind(("127.0.0.1", 0))
+lsock.listen(16)
+port = lsock.getsockname()[1]
+stop_ev = threading.Event()
+
+def serve():
+    lsock.settimeout(0.2)
+    while not stop_ev.is_set():
+        try:
+            c, _ = lsock.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            with srv_ctx.wrap_socket(c, server_side=True) as tls_c:
+                tls_c.settimeout(2.0)
+                data = tls_c.recv(4096).decode("iso-8859-1", errors="ignore")
+                has_auth = expected_auth in data
+                m = mode_box[0]
+                if not has_auth:
+                    if m == "leak_407":
+                        tls_c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n")
+                    else:
+                        tls_c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ndecoy")
+                else:
+                    if m == "broken_close":
+                        # Simulates v4.10.1 missing :443 catch-all: empty 200 + immediate close!
+                        tls_c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    else:
+                        tls_c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        inner = tls_c.recv(4096)
+                        if b"GET /generate_204" in inner:
+                            tls_c.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+        except Exception:
+            pass
+
+th = threading.Thread(target=serve, daemon=True)
+th.start()
+try:
+    # (a) Working CONNECT tunnel -> OK
+    ok1, ms1, det1 = mod._probe_naive_connect_e2e("vpn.example.org", port, p_user, p_pass)
+    assert ok1 is True and ms1 >= 0 and "HTTP 204" in det1, (ok1, ms1, det1)
+    pr1, _ = mod._probe_naive_unauth_resistance("vpn.example.org", port)
+    assert pr1 is True
+
+    # (b) Broken v4.10.1 (CONNECT closes immediately) -> FAIL!
+    mode_box[0] = "broken_close"
+    ok2, _, det2 = mod._probe_naive_connect_e2e("vpn.example.org", port, p_user, p_pass)
+    assert ok2 is False and "forward_proxy" in det2, (ok2, det2)
+
+    # (c) Leaking 407 on unauth CONNECT -> probe_resistance FAIL!
+    mode_box[0] = "leak_407"
+    pr3, det3 = mod._probe_naive_unauth_resistance("vpn.example.org", port)
+    assert pr3 is False and "407" in det3, (pr3, det3)
+
+    # (d) Full run_healthcheck() integration with ANGUM_NAIVE_E2E_PORT
+    mode_box[0] = "ok"
+    set_p = os.path.join(tmpd, "s_e2e.conf")
+    with open(set_p, "w") as f: f.write('NAIVE_DOMAIN="vpn.example.org"\nNAIVE_PORT="443"\n')
+    env = dict(os.environ)
+    env.update({
+        "ANGUM_WORKDIR": tmpd,
+        "ANGUM_SETTINGS": set_p,
+        "ANGUM_NAIVE_CADDYFILE": caddy_f,
+        "ANGUM_NAIVE_USERS": nv_u,
+        "ANGUM_NAIVE_E2E_PORT": str(port),
+    })
+    p = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "deep", "--format", "json"], env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    d = json.loads(p.stdout)
+    proto_l = next(l for l in d["layers"] if l["id"] == "protocols")
+    c_nv = next(c for c in proto_l["checks"] if c["id"] == "e2e_naive_connect")
+    assert c_nv["status"] == "ok", c_nv
+
+    # And when broken_close -> full healthcheck catches FAIL + puts caddy_contract in fix_plan!
+    mode_box[0] = "broken_close"
+    p2 = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "deep", "--format", "json"], env=env, capture_output=True, text=True)
+    d2 = json.loads(p2.stdout)
+    proto_l2 = next(l for l in d2["layers"] if l["id"] == "protocols")
+    c_nv2 = next(c for c in proto_l2["checks"] if c["id"] == "e2e_naive_connect")
+    assert c_nv2["status"] == "fail" and c_nv2["fix_id"] == "caddy_contract", c_nv2
+    assert any(x["id"] == "caddy_contract" for x in d2["fix_plan"])
+finally:
+    stop_ev.set()
+    lsock.close()
+    th.join(timeout=2)
+PY_NV_E2E
 }

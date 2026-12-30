@@ -1184,17 +1184,23 @@ rebuild_naive_caddyfile() {
 
     NAIVE_PORT="443"
 
+    # Dedicated internal healthcheck credential (never pollutes client traffic/online/anti-sharing stats)
+    local probe_auth_file="$NAIVE_DIR/.probe_auth"
+    local probe_pass=""
+    if [ -s "$probe_auth_file" ]; then
+        probe_pass=$(cut -d':' -f2- "$probe_auth_file" 2>/dev/null | tr -d ' \t\r\n')
+    fi
+    if [ -z "$probe_pass" ] || [[ ! "$probe_pass" =~ ^[A-Za-z0-9]{16,64}$ ]]; then
+        probe_pass=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 28)
+        printf '__angum_probe__:%s\n' "$probe_pass" | write_atomic "$probe_auth_file" 600
+    fi
+
     local auth_lines=""
     while IFS=':' read -r u_name u_pass; do
         [[ -z "$u_name" || "$u_name" =~ ^# ]] && continue
         auth_lines+="            basic_auth ${u_name} ${u_pass}"$'\n'
     done < "$NAIVE_USERS"
-
-    if [ -z "$auth_lines" ]; then
-        local guard_pass
-        guard_pass=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 28)
-        auth_lines="            basic_auth __angum_guard__ ${guard_pass}"$'\n'
-    fi
+    auth_lines+="            basic_auth __angum_probe__ ${probe_pass}"$'\n'
 
     local stats_directive=""
     if [ -x "$NAIVE_BIN" ] && "$NAIVE_BIN" list-modules 2>/dev/null | grep -q "http.handlers.naive_stats"; then
@@ -1216,6 +1222,11 @@ rebuild_naive_caddyfile() {
     fi
 
     # Build entire Caddyfile atomically in a single stream (no partial writes via cat >>)
+    # Architecture:
+    #   1) Snippet (angum_naive_route) holds naive_stats + forward_proxy + Nginx decoy fallback
+    #   2) Explicit ${NAIVE_DOMAIN}:443 block guarantees automatic Let's Encrypt TLS renewal + decoy + CONNECT to self
+    #   3) Catch-all :443 block ALWAYS present so HTTP/2 & HTTP/1.1 `CONNECT <target>:<port>` (where Host != NAIVE_DOMAIN)
+    #      hits forward_proxy (and CDN @xray_cdn_host when CDN is enabled)
     {
         cat <<EOF
 {
@@ -1228,10 +1239,7 @@ rebuild_naive_caddyfile() {
     }
 }
 
-${NAIVE_DOMAIN}:443 {
-    tls {
-        protocols tls1.2 tls1.3
-    }
+(angum_naive_route) {
     route {
 ${stats_directive}        forward_proxy {
 ${auth_lines}            hide_ip
@@ -1254,10 +1262,15 @@ ${auth_lines}            hide_ip
         }
     }
 }
+
+${NAIVE_DOMAIN}:443 {
+    tls {
+        protocols tls1.2 tls1.3
+    }
+    import angum_naive_route
+}
 EOF
         if [ "$has_cdn_blk" -eq 1 ]; then
-            # Separate catch-all :443 block ONLY for CDN Host: ${XRAY_CDN_DOMAIN} requests arriving at Origin
-            # so ${NAIVE_DOMAIN}:443 stays under automatic TLS renewal without ACME spam for the CDN domain.
             cat <<EOF
 
 :443 {
@@ -1283,16 +1296,18 @@ ${_okey_line}    }
         }
     }
     handle {
-        reverse_proxy 127.0.0.1:8480 {
-            header_up Host {host}
-            header_up X-Real-IP {remote_host}
-            header_up -Via
-            header_up -X-Forwarded-For
-            header_up -X-Forwarded-Proto
-            header_up -X-Forwarded-Host
-            header_down -Via
-        }
+        import angum_naive_route
     }
+}
+EOF
+        else
+            cat <<EOF
+
+:443 {
+    tls {
+        protocols tls1.2 tls1.3
+    }
+    import angum_naive_route
 }
 EOF
         fi

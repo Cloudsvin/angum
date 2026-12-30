@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Angum Unified Deep Server Healthcheck Engine (v4.10.1).
+"""Angum Unified Deep Server Healthcheck Engine (v4.10.2).
 
 Single comprehensive E2E self-check across 6 infrastructure layers with:
   - Structured JSON output + deduplicated, dependency-ordered `fix_plan`
@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -389,15 +390,21 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
             lb.add("caddy_val", "Валидация Caddyfile", "ok" if rc == 0 else "fail", "Valid configuration" if rc == 0 else err[:120], fix_id="caddy_contract")
         has_gp = "grace_period 5s" in c_txt
         bad_catchall = bool(naive_dom and re.search(rf"^:443,\s*{re.escape(naive_dom)}:443", c_txt, re.M))
-        if has_gp and not bad_catchall:
-            lb.add("caddy_contract", "Контракт Caddy (TLS/Grace)", "ok", "grace_period 5s, автопродление корневого домена активно")
+        has_connect_blk = bool(re.search(r"^:443\s*\{", c_txt, re.M)) and (
+            "import angum_naive_route" in c_txt or "forward_proxy" in c_txt.split(":443 {", 1)[-1]
+        )
+        if has_gp and not bad_catchall and has_connect_blk:
+            lb.add("caddy_contract", "Контракт Caddy (TLS/CONNECT/Grace)", "ok", "grace_period 5s, автопродление TLS и маршрут CONNECT :443 активны")
         else:
             probs = []
             if not has_gp:
                 probs.append("нет grace_period 5s")
             if bad_catchall:
-                probs.append("catch-all :443 блокирует автопродление TLS")
-            lb.add("caddy_contract", "Контракт Caddy (TLS/Grace)", "warn", "; ".join(probs), fix_id="caddy_contract")
+                probs.append("совмещённый :443 блокирует автопродление TLS")
+            if not has_connect_blk:
+                probs.append("нет catch-all :443 для NaiveProxy CONNECT (клиенты получат обрыв соединения!)")
+            st_cc = "fail" if not has_connect_blk else "warn"
+            lb.add("caddy_contract", "Контракт Caddy (TLS/CONNECT/Grace)", st_cc, "; ".join(probs), fix_id="caddy_contract")
 
     xr_conf = ctx["xray_conf"]
     if os.path.isfile(xr_conf):
@@ -524,6 +531,164 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
     return lb.build()
 
 
+def _get_naive_probe_creds(ctx: dict) -> tuple[str, str]:
+    """Return (username, password) for internal E2E NaiveProxy CONNECT test.
+    Prefers dedicated __angum_probe__ credential so real client stats/IPs are untouched."""
+    p_auth = os.path.join(os.path.dirname(ctx["naive_users"]), ".probe_auth")
+    if os.path.isfile(p_auth):
+        s = _read_text(p_auth).strip()
+        if ":" in s:
+            u, p = s.split(":", 1)
+            if u.strip() and p.strip():
+                return u.strip(), p.strip()
+    if os.path.isfile(ctx["naive_caddyfile"]):
+        m = re.search(r"basic_auth\s+(__angum_probe__|__angum_guard__)\s+(\S+)", _read_text(ctx["naive_caddyfile"]))
+        if m:
+            return m.group(1), m.group(2)
+    if os.path.isfile(ctx["naive_users"]):
+        for ln in _read_text(ctx["naive_users"]).splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or ":" not in s:
+                continue
+            u, p = s.split(":", 1)
+            if u.strip() and p.strip():
+                return u.strip(), p.strip()
+    return "", ""
+
+
+def _read_http_head(sock: ssl.SSLSocket, max_bytes: int = 8192) -> tuple[str, bytes]:
+    buf = b""
+    while b"\r\n\r\n" not in buf and len(buf) < max_bytes:
+        chunk = sock.recv(2048)
+        if not chunk:
+            break
+        buf += chunk
+    if b"\r\n\r\n" in buf:
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        return head.decode("iso-8859-1", errors="replace"), rest
+    return buf.decode("iso-8859-1", errors="replace"), b""
+
+
+def _probe_naive_connect_e2e(
+    sni_host: str,
+    port: int,
+    user: str,
+    password: str,
+    target_host: str = "www.gstatic.com",
+    target_port: int = 80,
+    target_path: str = "/generate_204",
+    timeout: float = 6.0,
+) -> tuple[bool, int, str]:
+    """Perform a REAL authenticated TLS + HTTP/1.1 CONNECT tunnel test through NaiveProxy.
+    Verifies both CONNECT handshake (200) AND actual bidirectional traffic inside the tunnel."""
+    t0 = time.monotonic()
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ssl_ctx.set_alpn_protocols(["http/1.1"])
+    except Exception:
+        pass
+
+    raw_sock = None
+    tls_sock = None
+    try:
+        raw_sock = socket.create_connection(("127.0.0.1", int(port)), timeout=timeout)
+        raw_sock.settimeout(timeout)
+        tls_sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=sni_host or "localhost")
+
+        auth_b64 = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        connect_req = (
+            f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+            f"Host: {target_host}:{target_port}\r\n"
+            f"Proxy-Authorization: Basic {auth_b64}\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        tls_sock.sendall(connect_req)
+
+        head, rest = _read_http_head(tls_sock)
+        first_ln = head.splitlines()[0].strip() if head else ""
+        if not first_ln:
+            return False, -1, "подключение закрыто на CONNECT (пустой ответ — проверьте блок :443 в Caddyfile)"
+        m_st = re.match(r"^HTTP/\S+\s+(\d{3})", first_ln)
+        code = int(m_st.group(1)) if m_st else 0
+        if code != 200:
+            return False, -1, f"CONNECT отклонён ({first_ln[:60]})"
+
+        # Now send a real HTTP request INSIDE the established CONNECT tunnel!
+        inner_req = (
+            f"GET {target_path} HTTP/1.1\r\n"
+            f"Host: {target_host}\r\n"
+            f"Connection: close\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        tls_sock.sendall(inner_req)
+
+        if rest and b"\r\n\r\n" in rest:
+            in_head = rest.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+        else:
+            in_head_part, _ = _read_http_head(tls_sock)
+            in_head = (rest.decode("iso-8859-1", errors="replace") + in_head_part) if rest else in_head_part
+
+        in_first = in_head.splitlines()[0].strip() if in_head else ""
+        m_in = re.match(r"^HTTP/\S+\s+(\d{3})", in_first)
+        in_code = int(m_in.group(1)) if m_in else 0
+        ms = int((time.monotonic() - t0) * 1000)
+        if 200 <= in_code < 400:
+            return True, ms, f"туннель CONNECT -> {target_host} OK (HTTP {in_code}, {ms} мс)"
+        if not in_first:
+            return False, -1, "CONNECT вернул 200, но туннель сразу закрыт (маршрут не попал в forward_proxy!)"
+        return False, -1, f"ошибка внутри туннеля ({in_first[:60]})"
+    except Exception as exc:
+        return False, -1, f"сбой CONNECT ({type(exc).__name__}: {str(exc)[:60]})"
+    finally:
+        for s_obj in (tls_sock, raw_sock):
+            if s_obj is not None:
+                try:
+                    s_obj.close()
+                except Exception:
+                    pass
+
+
+def _probe_naive_unauth_resistance(
+    sni_host: str,
+    port: int,
+    target_host: str = "www.gstatic.com",
+    target_port: int = 80,
+    timeout: float = 4.0,
+) -> tuple[bool, str]:
+    """Verify probe_resistance: unauthenticated CONNECT must NOT leak 407 Proxy-Authenticate."""
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ssl_ctx.set_alpn_protocols(["http/1.1"])
+    except Exception:
+        pass
+    raw_sock = None
+    tls_sock = None
+    try:
+        raw_sock = socket.create_connection(("127.0.0.1", int(port)), timeout=timeout)
+        raw_sock.settimeout(timeout)
+        tls_sock = ssl_ctx.wrap_socket(raw_sock, server_hostname=sni_host or "localhost")
+        req = f"CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n\r\n".encode("ascii")
+        tls_sock.sendall(req)
+        head, _ = _read_http_head(tls_sock)
+        first_ln = head.splitlines()[0].strip() if head else ""
+        if " 407 " in first_ln or "proxy-authenticate:" in head.lower():
+            return False, f"раскрывает прокси ({first_ln[:40]})"
+        return True, "маскировка probe_resistance активна"
+    except Exception:
+        return True, "маскировка probe_resistance активна"
+    finally:
+        for s_obj in (tls_sock, raw_sock):
+            if s_obj is not None:
+                try:
+                    s_obj.close()
+                except Exception:
+                    pass
+
+
 def _check_protocols(ctx: dict, deep: bool) -> dict:
     lb = LayerBuilder("protocols", "Входные протоколы", "Протоколы")
     st_cfg = ctx["settings"]
@@ -588,6 +753,30 @@ def _check_protocols(ctx: dict, deep: bool) -> dict:
                 lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "fail", "вернул 407 Proxy Auth вместо заглушки (probe_resistance сломан!)", fix_id="caddy_contract")
             else:
                 lb.add("e2e_naive_tls", f"E2E TLS/SNI ({naive_dom})", "fail", f"HTTP {code} ({err[:80]})", fix_id="nginx_restart")
+
+        if deep and (nv_up or ctx.get("naive_e2e_port_override")) and naive_dom:
+            nv_test_port = int(ctx.get("naive_e2e_port_override") or naive_port)
+            p_user, p_pass = _get_naive_probe_creds(ctx)
+            if p_user and p_pass:
+                ok_c, c_ms, c_det = _probe_naive_connect_e2e(
+                    naive_dom, nv_test_port, p_user, p_pass,
+                    target_host=ctx["naive_e2e_target_host"],
+                    target_port=ctx["naive_e2e_target_port"],
+                    target_path=ctx["naive_e2e_target_path"],
+                )
+                if ok_c:
+                    lb.add("e2e_naive_connect", "E2E NaiveProxy (CONNECT)", "ok", c_det)
+                else:
+                    lb.add("e2e_naive_connect", "E2E NaiveProxy (CONNECT)", "fail", c_det, fix_id="caddy_contract")
+                ok_pr, pr_det = _probe_naive_unauth_resistance(
+                    naive_dom, nv_test_port,
+                    target_host=ctx["naive_e2e_target_host"],
+                    target_port=ctx["naive_e2e_target_port"],
+                )
+                if not ok_pr:
+                    lb.add("e2e_naive_probe", "NaiveProxy probe_resistance", "fail", pr_det, fix_id="caddy_contract")
+            else:
+                lb.add("e2e_naive_connect", "E2E NaiveProxy (CONNECT)", "warn", "нет учётных данных для теста — пересоберите Caddyfile", fix_id="caddy_contract")
 
     if os.path.isfile(ctx["xray_conf"]):
         d_port = int(st_cfg.get("XRAY_DIRECT_PORT", "10443") or 10443)
@@ -1058,7 +1247,7 @@ def _build_fix_plan(layers: list[dict]) -> list[dict]:
     ]
 
 
-def run_healthcheck(mode: str = "deep", version: str = "v4.10.1") -> dict:
+def run_healthcheck(mode: str = "deep", version: str = "v4.10.2") -> dict:
     t0 = time.monotonic()
     deep = (mode != "quick")
     workdir = _env("ANGUM_WORKDIR", "/opt/angum")
@@ -1093,6 +1282,10 @@ def run_healthcheck(mode: str = "deep", version: str = "v4.10.1") -> dict:
         "nginx_subs_map": _env("ANGUM_NGINX_SUBS_MAP", "/etc/nginx/conf.d/angum-subs-map.conf"),
         "subs_dir": _env("ANGUM_SUBS_DIR", "/var/lib/angum-subs"),
         "subs_http_port": int(_env("ANGUM_SUBS_HTTP_PORT", "8480")),
+        "naive_e2e_port_override": int(_env("ANGUM_NAIVE_E2E_PORT", "0")),
+        "naive_e2e_target_host": _env("ANGUM_NAIVE_E2E_HOST", "www.gstatic.com"),
+        "naive_e2e_target_port": int(_env("ANGUM_NAIVE_E2E_TARGET_PORT", "80")),
+        "naive_e2e_target_path": _env("ANGUM_NAIVE_E2E_PATH", "/generate_204"),
         "watchdog_script": _env("ANGUM_WATCHDOG_SCRIPT", os.path.join(workdir, "ext_watchdog.sh")),
         "openflux_conf": _env("ANGUM_OPENFLUX_CONF", os.path.join(workdir, "openflux", "openflux.conf")),
         "openflux_clients_dir": _env("ANGUM_OPENFLUX_CLIENTS_DIR", os.path.join(workdir, "openflux", "clients")),
@@ -1215,7 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("quick", "deep"), default="deep")
     ap.add_argument("--format", choices=("json", "text"), default="json")
     ap.add_argument("--layer", default="")
-    ap.add_argument("--version", default="v4.10.1")
+    ap.add_argument("--version", default="v4.10.2")
     ap.add_argument("--color", action="store_true")
     ap.add_argument("--width", type=int, default=0)
     args = ap.parse_args(argv)

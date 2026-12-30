@@ -27,7 +27,7 @@ if [ -z "${ANGUM_VERSION:-}" ]; then
     if [ -f "${ANGUM_ROOT:-}/VERSION" ]; then
         ANGUM_VERSION="v$(tr -d ' \t\r\n' < "${ANGUM_ROOT}/VERSION")"
     else
-        ANGUM_VERSION="v4.10.1"
+        ANGUM_VERSION="v4.10.2"
     fi
 fi
 
@@ -1183,6 +1183,25 @@ self_update_angum() {
             fi
         done
 
+        local _post_hc_json=""
+        _post_hc_json=$(ANGUM_LOCK_HELD=1 "$SHORTCUT_BIN" --health-json 2>/dev/null || true)
+        if [ -n "$_post_hc_json" ] && printf '%s\n' "${active_svcs_before[@]}" | grep -qx "angum-naive.service"; then
+            local _nv_e2e_fail=""
+            _nv_e2e_fail=$(python3 - "$_post_hc_json" << 'PY_HG_NV' 2>/dev/null || true
+import json, sys
+d = json.loads(sys.argv[1])
+bad = []
+for l in d.get("layers", []):
+    if l.get("id") == "protocols":
+        for c in l.get("checks", []):
+            if c.get("id") in ("e2e_naive_connect", "e2e_naive_tls") and c.get("status") == "fail":
+                bad.append(c["id"])
+print(",".join(bad))
+PY_HG_NV
+            )
+            [ -n "$_nv_e2e_fail" ] && failed_after+=("naive_e2e(${_nv_e2e_fail})")
+        fi
+
         if [ ${#failed_after[@]} -gt 0 ] && [ -n "$prev_rel_dir" ] && [ -f "$prev_rel_dir/angum.sh" ]; then
             local fail_str
             fail_str=$(IFS=', '; echo "${failed_after[*]}")
@@ -1208,7 +1227,7 @@ self_update_angum() {
             return 1
         fi
 
-        post_score=$(ANGUM_LOCK_HELD=1 "$SHORTCUT_BIN" --health-json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("score",""))' 2>/dev/null || true)
+        post_score=$(printf '%s' "${_post_hc_json:-}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("score",""))' 2>/dev/null || true)
     fi
 
     # Храним 2 последних релиза (текущий + предыдущий для мгновенного отката)

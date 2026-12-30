@@ -518,13 +518,13 @@ handle_cli_args() {
                 systemctl daemon-reload >/dev/null 2>&1 || true
                 echo "[OK] юнит angum-xray.service обновлён"
             fi
-            if [ -f "$NAIVE_CADDYFILE" ] && { ! grep -q "grace_period 5s" "$NAIVE_CADDYFILE" 2>/dev/null || grep -qE "^:443,[[:space:]]*${NAIVE_DOMAIN:-__none__}:443" "$NAIVE_CADDYFILE" 2>/dev/null; }; then
+            if [ -f "$NAIVE_CADDYFILE" ] && { ! grep -q "grace_period 5s" "$NAIVE_CADDYFILE" 2>/dev/null || grep -qE "^:443,[[:space:]]*${NAIVE_DOMAIN:-__none__}:443" "$NAIVE_CADDYFILE" 2>/dev/null || ! grep -q "^(angum_naive_route)" "$NAIVE_CADDYFILE" 2>/dev/null; }; then
                 local _pu_cbak="${SESSION_TMP:-/tmp}/Caddyfile.pu.$$"
                 cp -f "$NAIVE_CADDYFILE" "$_pu_cbak" 2>/dev/null || true
                 rebuild_naive_caddyfile >/dev/null 2>&1 || true
                 if [ -x "$NAIVE_BIN" ] && "$NAIVE_BIN" validate --config "$NAIVE_CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
-                    reload_or_restart_naive >/dev/null 2>&1 || true
-                    echo "[OK] Caddyfile обновлён (grace_period 5s, TLS)"
+                    systemctl restart angum-naive.service >/dev/null 2>&1 || reload_or_restart_naive >/dev/null 2>&1 || true
+                    echo "[OK] Caddyfile обновлён (grace_period 5s, TLS + CONNECT :443)"
                 elif [ -f "$_pu_cbak" ]; then
                     cp -f "$_pu_cbak" "$NAIVE_CADDYFILE" 2>/dev/null || true
                     echo "[WARN] Caddyfile не прошёл валидацию — откат"
@@ -549,6 +549,13 @@ handle_cli_args() {
             ensure_server_country "0" >/dev/null 2>&1 || true
             if [ -f "$NAIVE_CADDYFILE" ]; then
                 rebuild_client_subscriptions >/dev/null 2>&1 && echo "[OK] подписки и rate-limit обновлены" || true
+                if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+                    if systemctl is-active --quiet nginx.service 2>/dev/null; then
+                        systemctl reload nginx.service >/dev/null 2>&1 || systemctl restart nginx.service >/dev/null 2>&1 || true
+                    else
+                        systemctl restart nginx.service >/dev/null 2>&1 || true
+                    fi
+                fi
             fi
             exit 0
             ;;

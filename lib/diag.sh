@@ -1261,7 +1261,7 @@ run_health_check_py() {
     ANGUM_OPENFLUX_CONF="$OPENFLUX_CONF" \
     ANGUM_OPENFLUX_CLIENTS_DIR="$OPENFLUX_CLIENTS_DIR" \
     ANGUM_IPOPTS_GUARD="$IPOPTS_GUARD_BIN" \
-    python3 "$hc_py" --mode "$mode" --format "$fmt" --version "${ANGUM_VERSION:-v4.10.1}" "${extra_args[@]}"
+    python3 "$hc_py" --mode "$mode" --format "$fmt" --version "${ANGUM_VERSION:-v4.10.2}" "${extra_args[@]}"
 }
 
 _apply_single_fix_id() {
@@ -1314,7 +1314,7 @@ _apply_single_fix_id() {
                 return 1
             fi
             rm -f "$_cbak"
-            reload_or_restart_naive >/dev/null 2>&1 || true
+            systemctl restart angum-naive.service >/dev/null 2>&1 || reload_or_restart_naive >/dev/null 2>&1 || true
             ;;
         xray_tff)
             [ -f "$XRAY_CONF" ] || return 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.10.1).
+Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.10.2).
 Builds per-client static subscription artifacts served by Nginx:
   - /s/<tok>              -> Auto-selected by User-Agent / ?format= (Karing, Throne, Incy, Browser Portal)
   - /s/<tok>/portal       -> Standalone HTML portal styled to match decoy palette with cached SVG QR codes
