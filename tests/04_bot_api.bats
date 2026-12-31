@@ -454,7 +454,7 @@ PY_V492_STRUCT
 
 @test "v4.9.3 regressions: status clients_unique_online deduplication, traffic_flush xray_month_dl marker, and hot-sync rmu-before-adu" {
     # 1. Verify setup_traffic_accounting uses xray_month_dl marker (not stale angum-limit-actions)
-    grep -q 'grep -q "sharing_guard_v4" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'grep -q "sharing_guard_v5" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
     ! grep -q 'grep -q "angum-limit-actions" "\$WORKDIR/traffic_flush.sh"' "$ANGUM_ROOT/lib/clients.sh"
 
     # 2. Verify status returns deduplicated clients_unique_online across AWG + Xray
@@ -537,7 +537,7 @@ SET
     grep -q 'json:"ips,omitempty"' "$ANGUM_ROOT/lib/naive.sh"
     grep -q 'header_up X-Real-IP {remote_host}' "$ANGUM_ROOT/lib/naive.sh"
     grep -q '/run/angum-xray-access.log' "$ANGUM_ROOT/lib/xray.sh"
-    grep -q 'sharing_guard_v4' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'sharing_guard_v5' "$ANGUM_ROOT/lib/clients.sh"
 }
 
 @test "v4.9.6 regressions: paused clients never count online, clear_ips resets recent_ips, sb-stack removed, --post-update & Xray log optional port" {
@@ -620,7 +620,7 @@ vless_inbs = [i for i in cfg["inbounds"] if i.get("protocol") == "vless"]
 assert vless_inbs, "No vless inbounds"
 for i in vless_inbs:
     tff = i["streamSettings"]["sockopt"]["trustedXForwardedFor"]
-    assert tff == ["127.0.0.1", "::1"], f"Bad trustedXForwardedFor: {tff}"
+    assert tff == ["X-Real-IP"], f"Bad trustedXForwardedFor: {tff}"
 PY_XR_TFF
 
     # 4. Watchdog monitors entrypoints (angum-naive :443, nginx, angum-xray) & emits service_restarted
@@ -1017,4 +1017,129 @@ finally:
     lsock.close()
     th.join(timeout=2)
 PY_NV_E2E
+}
+
+@test "v4.10.3: Xray trustedXForwardedFor=['X-Real-IP'] (no blackhole), traffic_flush IP:0 parser fix & Caddy runtime TLS auto-renewal check via Admin Unix socket" {
+    # 1. Xray config has trustedXForwardedFor=["X-Real-IP"] and NO deprecated blackhole outbound
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="main.example.org"
+NAIVE_PORT="443"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="api.example.org"
+XRAY_PATH="/api/v2/sync-112233"
+SET
+    printf "Pixel:Pass123456\n" > "$NAIVE_USERS"
+    touch "$XRAY_CONF"
+    rebuild_xray_config
+    python3 - "$XRAY_CONF" << 'PY_XR_4103'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+for inb in cfg["inbounds"]:
+    if inb.get("protocol") == "vless":
+        assert inb["streamSettings"]["sockopt"]["trustedXForwardedFor"] == ["X-Real-IP"]
+assert not any(ob.get("protocol") == "blackhole" for ob in cfg["outbounds"]), "Deprecated blackhole still present!"
+PY_XR_4103
+
+    # 2. Verify Xray access-log parser in lib/clients.sh extracts clean public IP from `from 81.201.17.180:0` and `[2606:4700:4700::1111]:0`
+    python3 - "$ANGUM_ROOT/lib/clients.sh" << 'PY_RE_4103'
+import ipaddress, re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m_pat = re.search(r'm_ac = re\.search\(r"([^"]+)"', src)
+assert m_pat, "Regex not found in lib/clients.sh"
+pat = m_pat.group(1)
+samples = [
+    ("2026/12/31 14:43:19.303664 from 81.201.17.180:0 accepted tcp:142.251.154.119:443 [vless-xhttp-direct -> singbox-out] email: Pixel", "81.201.17.180", "Pixel"),
+    ("2026/12/31 14:43:19.303664 from tcp:91.198.174.192:54321 accepted tcp:1.1.1.1:443 [vless-xhttp-direct -> singbox-out] email: Bob", "91.198.174.192", "Bob"),
+    ("2026/12/31 14:43:19.303664 from [2606:4700:4700::1111]:0 accepted tcp:1.1.1.1:443 [vless-xhttp-direct -> singbox-out] email: Alice", "2606:4700:4700::1111", "Alice"),
+]
+for ln, want_ip, want_u in samples:
+    m = re.search(pat, ln)
+    assert m, f"No match for: {ln}"
+    raw_ip, u = m.group(2), m.group(3)
+    ip_s = raw_ip.strip()
+    if ip_s.startswith("["):
+        ip_s = ip_s.split("]", 1)[0].lstrip("[")
+    elif ip_s.count(":") == 1 and "." in ip_s:
+        ip_s = ip_s.split(":", 1)[0]
+    assert str(ipaddress.ip_address(ip_s)) == want_ip and u == want_u, (raw_ip, ip_s, u)
+PY_RE_4103
+
+    # 3. Verify Caddy runtime TLS auto-renewal check via local Unix domain socket mock (/config/apps/http)
+    python3 - "$ANGUM_ROOT/py/angum/healthcheck.py" "$BATS_TEST_TMPDIR" "$SETTINGS_CONF" "$XRAY_CONF" << 'PY_TLS_RT'
+import json, os, socket, subprocess, sys, threading
+
+hc_py, tmpd, set_p, xr_p = sys.argv[1:5]
+caddy_f = os.path.join(tmpd, "Caddyfile_rt")
+with open(caddy_f, "w") as f:
+    f.write("{\n    grace_period 5s\n}\n(angum_naive_route) {\n    route {\n        forward_proxy {\n        }\n    }\n}\nmain.example.org:443 {\n    import angum_naive_route\n}\n:443 {\n    import angum_naive_route\n}\napi.example.org:443 {\n}\n")
+
+sock_p = os.path.join(tmpd, "caddy_admin.sock")
+resp_cfg = [
+    {"servers": {"srv0": {"listen": [":443"], "routes": [{"match": [{"host": ["main.example.org"]}]}, {"match": [{"host": ["api.example.org"]}]}]}}}
+]
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_p)
+srv.listen(8)
+stop_ev = threading.Event()
+
+def serve():
+    srv.settimeout(0.2)
+    while not stop_ev.is_set():
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            c.recv(4096)
+            body = json.dumps(resp_cfg[0]).encode("utf-8")
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        finally:
+            c.close()
+
+th = threading.Thread(target=serve, daemon=True)
+th.start()
+try:
+    env = dict(os.environ)
+    env.update({
+        "ANGUM_WORKDIR": tmpd,
+        "ANGUM_SETTINGS": set_p,
+        "ANGUM_NAIVE_CADDYFILE": caddy_f,
+        "ANGUM_NAIVE_ADMIN_SOCK": sock_p,
+        "ANGUM_XRAY_CONF": xr_p,
+    })
+    # (a) Both domains present -> caddy_tls_runtime = ok & xray_tff = ok
+    p1 = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "quick", "--format", "json"], env=env, capture_output=True, text=True)
+    assert p1.returncode == 0, p1.stderr
+    d1 = json.loads(p1.stdout)
+    chks1 = {c["id"]: c for c in next(l for l in d1["layers"] if l["id"] == "configs")["checks"]}
+    assert chks1["caddy_tls_runtime"]["status"] == "ok", chks1["caddy_tls_runtime"]
+    assert chks1["xray_tff"]["status"] == "ok", chks1["xray_tff"]
+
+    # (b) Root domain missing from live Caddy config -> caddy_tls_runtime = fail + fix_id="caddy_contract"
+    resp_cfg[0] = {"servers": {"srv0": {"listen": [":443"], "routes": [{"match": [{"host": ["api.example.org"]}]}]}}}
+    p2 = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "quick", "--format", "json"], env=env, capture_output=True, text=True)
+    assert p2.returncode == 0, p2.stderr
+    d2 = json.loads(p2.stdout)
+    chks2 = {c["id"]: c for c in next(l for l in d2["layers"] if l["id"] == "configs")["checks"]}
+    assert chks2["caddy_tls_runtime"]["status"] == "fail" and chks2["caddy_tls_runtime"]["fix_id"] == "caddy_contract"
+    assert "main.example.org" in chks2["caddy_tls_runtime"]["detail"]
+
+    # (c) Old trustedXForwardedFor=["127.0.0.1", "::1"] -> xray_tff = warn!
+    xc = json.load(open(xr_p))
+    for i in xc["inbounds"]:
+        if i.get("protocol") == "vless":
+            i["streamSettings"]["sockopt"]["trustedXForwardedFor"] = ["127.0.0.1", "::1"]
+    json.dump(xc, open(xr_p, "w"))
+    p3 = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "quick", "--format", "json"], env=env, capture_output=True, text=True)
+    d3 = json.loads(p3.stdout)
+    chks3 = {c["id"]: c for c in next(l for l in d3["layers"] if l["id"] == "configs")["checks"]}
+    assert chks3["xray_tff"]["status"] == "warn" and "X-Real-IP" in chks3["xray_tff"]["detail"]
+finally:
+    stop_ev.set()
+    srv.close()
+    th.join(timeout=2)
+PY_TLS_RT
 }

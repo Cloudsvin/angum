@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Cloudsvin/angum/main/install.sh | sudo bash
 # Optional env overrides:
-#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.10.2" sudo -E bash install.sh
+#   ANGUM_REPO="user/repo" ANGUM_TAG="v4.10.3" sudo -E bash install.sh
 # =============================================================================
 set -euo pipefail
 

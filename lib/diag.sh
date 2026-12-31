@@ -1261,7 +1261,7 @@ run_health_check_py() {
     ANGUM_OPENFLUX_CONF="$OPENFLUX_CONF" \
     ANGUM_OPENFLUX_CLIENTS_DIR="$OPENFLUX_CLIENTS_DIR" \
     ANGUM_IPOPTS_GUARD="$IPOPTS_GUARD_BIN" \
-    python3 "$hc_py" --mode "$mode" --format "$fmt" --version "${ANGUM_VERSION:-v4.10.2}" "${extra_args[@]}"
+    python3 "$hc_py" --mode "$mode" --format "$fmt" --version "${ANGUM_VERSION:-v4.10.3}" "${extra_args[@]}"
 }
 
 _apply_single_fix_id() {
@@ -1327,6 +1327,7 @@ _apply_single_fix_id() {
                 return 1
             fi
             rm -f "$_xbak"
+            [ -f /run/angum-xray-access.log ] && : > /run/angum-xray-access.log 2>/dev/null || true
             if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
                 systemctl restart angum-xray.service >/dev/null 2>&1 || return 1
             fi

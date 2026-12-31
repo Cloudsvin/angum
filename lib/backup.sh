@@ -1172,7 +1172,7 @@ PY_EOF
         _xray_restart_and_verify >/dev/null 2>&1 || true
     fi
 
-    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v5" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
         setup_traffic_accounting "1" >/dev/null 2>&1 || true
     fi
 

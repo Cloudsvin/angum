@@ -76,7 +76,7 @@ setup_traffic_accounting() {
     mkdir -p "$WORKDIR" "$NAIVE_DIR"
 
     if [ "$force" != "1" ] && [ -x "$WORKDIR/traffic_flush.sh" ] && \
-       grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
+       grep -q "sharing_guard_v5" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
        [ -f /etc/systemd/system/angum-traffic.timer ]; then
         return 0
     fi
@@ -162,7 +162,7 @@ if os.path.exists(db_path):
 
 clients = db["clients"]
 
-# sharing_guard_v4
+# sharing_guard_v5
 import ipaddress
 
 def ensure_client(c):
@@ -173,7 +173,11 @@ def ensure_client(c):
 def record_public_ip(c_rec, raw_ip, ts_val=None):
     if not raw_ip:
         return
-    ip_s = str(raw_ip).strip().strip("[]")
+    ip_s = str(raw_ip).strip()
+    if ip_s.startswith("["):
+        ip_s = ip_s.split("]", 1)[0].lstrip("[")
+    elif ip_s.count(":") == 1 and "." in ip_s:
+        ip_s = ip_s.split(":", 1)[0]
     if not ip_s:
         return
     try:
@@ -457,7 +461,7 @@ if os.path.isfile(xray_access_log):
                 xf.readline()
             tail_lines = xf.read().decode("utf-8", errors="ignore").splitlines()
         for xln in tail_lines:
-            m_ac = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[?[0-9a-fA-F.:]+\]?)(?::\d+)?\b.*?email:\s*(\S+)", xln)
+            m_ac = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[[0-9a-fA-F:]+\]|\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]+?)(?::\d+)?\s.*?email:\s*(\S+)", xln)
             if not m_ac:
                 continue
             ts_str, raw_ip, u_em = m_ac.group(1), m_ac.group(2), m_ac.group(3)
@@ -1236,7 +1240,7 @@ _maybe_refresh_traffic_stats() {
     [ "${ANGUM_TESTING:-0}" = "1" ] && return 0
     [ "$EUID" -eq 0 ] || return 0
     if [ -f /etc/systemd/system/angum-traffic.timer ]; then
-        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+        if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v5" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
             setup_traffic_accounting "1" >/dev/null 2>&1 || true
         fi
     fi
@@ -1258,7 +1262,7 @@ get_monthly_traffic() {
     cur_ym=$(date +"%Y-%m")
     now_ts=$(date +%s)
 
-    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v4" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
+    if [ ! -x "$WORKDIR/traffic_flush.sh" ] || ! grep -q "sharing_guard_v5" "$WORKDIR/traffic_flush.sh" 2>/dev/null; then
         setup_traffic_accounting "1"
     fi
 

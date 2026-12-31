@@ -531,15 +531,16 @@ handle_cli_args() {
                 fi
                 rm -f "$_pu_cbak"
             fi
-            if [ -f "$XRAY_CONF" ] && ! grep -q "trustedXForwardedFor" "$XRAY_CONF" 2>/dev/null; then
+            if [ -f "$XRAY_CONF" ] && { ! grep -q '"X-Real-IP"' "$XRAY_CONF" 2>/dev/null || grep -q '"blackhole"' "$XRAY_CONF" 2>/dev/null; }; then
                 local _pu_xbak="${SESSION_TMP:-/tmp}/xray.pu.$$"
                 cp -f "$XRAY_CONF" "$_pu_xbak" 2>/dev/null || true
                 rebuild_xray_config >/dev/null 2>&1 || true
                 if [ -x "$XRAY_BIN" ] && "$XRAY_BIN" run -test -c "$XRAY_CONF" >/dev/null 2>&1; then
+                    [ -f /run/angum-xray-access.log ] && : > /run/angum-xray-access.log 2>/dev/null || true
                     if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
                         systemctl restart angum-xray.service >/dev/null 2>&1 || true
                     fi
-                    echo "[OK] Xray trustedXForwardedFor включён"
+                    echo "[OK] Xray обновлён (trustedXForwardedFor: X-Real-IP, без blackhole)"
                 elif [ -f "$_pu_xbak" ]; then
                     cp -f "$_pu_xbak" "$XRAY_CONF" 2>/dev/null || true
                     echo "[WARN] Xray config не прошёл тест — откат"

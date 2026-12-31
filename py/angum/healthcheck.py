@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Angum Unified Deep Server Healthcheck Engine (v4.10.2).
+"""Angum Unified Deep Server Healthcheck Engine (v4.10.3).
 
 Single comprehensive E2E self-check across 6 infrastructure layers with:
   - Structured JSON output + deduplicated, dependency-ordered `fix_plan`
@@ -39,7 +39,7 @@ FIX_CATALOG: dict[str, tuple[int, str, str, str]] = {
     "caddy_contract":       (30, "Пересобрать Caddyfile (grace_period 5s, TLS reload)", "seamless", "без разрыва"),
     "xray_tff":             (35, "Включить trustedXForwardedFor в Xray + рестарт Xray", "restart",  "рестарт Xray"),
     "watchdog_update":      (40, "Обновить Watchdog (v3: Caddy/Xray/Nginx + WARP)",     "seamless", "без разрыва"),
-    "traffic_flush_update": (45, "Обновить traffic_flush.sh (v4 + живой портал)",       "seamless", "без разрыва"),
+    "traffic_flush_update": (45, "Обновить traffic_flush.sh (v5 + IP Xray + портал)",       "seamless", "без разрыва"),
     "awg_sync":             (50, "Синхронизировать .conf клиентов AWG 3.1",             "seamless", "без разрыва"),
     "geo_srs":              (55, "Докачать базы GeoIP / Geosite (.srs)",                "seamless", "без разрыва"),
     "decoy_fouc":           (58, "Обновить заглушку Nginx (Anti-FOUC / кэш статики)",   "seamless", "без разрыва"),
@@ -376,6 +376,148 @@ def _check_system(ctx: dict, deep: bool) -> dict:
     return lb.build()
 
 
+def _unix_http_get_json(sock_path: str, req_path: str, timeout: float = 3.0):
+    """Issue a lightweight HTTP/1.1 GET over a Unix domain socket and parse JSON response."""
+    if not sock_path or not os.path.exists(sock_path):
+        return None
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        req = f"GET {req_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
+        s.sendall(req)
+        chunks = []
+        while True:
+            b = s.recv(8192)
+            if not b:
+                break
+            chunks.append(b)
+            if sum(len(x) for x in chunks) > 1048576:
+                break
+        raw = b"".join(chunks)
+        parts = raw.split(b"\r\n\r\n", 1)
+        if len(parts) != 2:
+            return None
+        hdr_s = parts[0].decode("iso-8859-1", errors="ignore")
+        first_ln = hdr_s.splitlines()[0] if hdr_s else ""
+        if " 200 " not in first_ln:
+            return None
+        body = parts[1]
+        if "transfer-encoding: chunked" in hdr_s.lower():
+            out_b = bytearray()
+            pos = 0
+            while pos < len(body):
+                nl = body.find(b"\r\n", pos)
+                if nl == -1:
+                    break
+                sz_s = body[pos:nl].split(b";", 1)[0].strip()
+                try:
+                    sz = int(sz_s, 16)
+                except ValueError:
+                    break
+                if sz == 0:
+                    break
+                pos = nl + 2
+                out_b.extend(body[pos : pos + sz])
+                pos += sz + 2
+            body = bytes(out_b)
+        return json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _extract_caddy_managed_domains(http_cfg: dict) -> tuple[set[str], set[str], bool]:
+    """Extract (managed_hosts, skipped_hosts, auto_https_disabled) from Caddy /config/apps/http JSON."""
+    managed: set[str] = set()
+    skipped: set[str] = set()
+    disabled_all = False
+    if not isinstance(http_cfg, dict):
+        return managed, skipped, disabled_all
+    servers = http_cfg.get("servers") or {}
+    if not isinstance(servers, dict):
+        return managed, skipped, disabled_all
+    for srv in servers.values():
+        if not isinstance(srv, dict):
+            continue
+        listens = [str(x) for x in (srv.get("listen") or [])]
+        if listens and not any(":443" in x for x in listens):
+            continue
+        auto_https = srv.get("automatic_https") or {}
+        if isinstance(auto_https, dict):
+            if auto_https.get("disable"):
+                disabled_all = True
+            for d in (auto_https.get("skip") or []) + (auto_https.get("skip_certificates") or []):
+                ds = str(d or "").strip().lower()
+                if ds:
+                    skipped.add(ds)
+        for route in (srv.get("routes") or []):
+            if not isinstance(route, dict):
+                continue
+            for m in (route.get("match") or []):
+                if not isinstance(m, dict):
+                    continue
+                for h in (m.get("host") or []):
+                    hs = str(h or "").strip().lower()
+                    if hs and "*" not in hs:
+                        managed.add(hs)
+    return managed, skipped, disabled_all
+
+
+def _check_caddy_tls_runtime(ctx: dict, required_domains: list[str]) -> tuple[str, str]:
+    """Verify via Caddy Admin API (/run/angum-naive.sock) + journalctl that all required domains
+    are actively enrolled in automatic TLS certificate management."""
+    req = [d.strip().lower() for d in required_domains if d and d.strip()]
+    if not req:
+        return "skip", ""
+
+    sock_path = ctx.get("naive_admin_sock", "/run/angum-naive.sock")
+    api_cfg = _unix_http_get_json(sock_path, "/config/apps/http")
+
+    if isinstance(api_cfg, dict):
+        managed, skipped, disabled_all = _extract_caddy_managed_domains(api_cfg)
+        if disabled_all:
+            return "fail", "automatic_https отключён в живом конфиге Caddy"
+        missing = [d for d in req if (d not in managed or d in skipped)]
+        if missing:
+            return "fail", f"не на автопродлении в Caddy Admin API: {', '.join(missing)}"
+        # Cross-check journalctl if available (only flag if latest startup log explicitly lacks a domain)
+        if _which("journalctl"):
+            rc_j, j_out, _ = _run(["journalctl", "-u", "angum-naive.service", "-n", "200", "--no-pager", "-q"], timeout=3.0)
+            if rc_j == 0 and j_out:
+                auto_lns = [ln for ln in j_out.splitlines() if "enabling automatic TLS certificate management" in ln]
+                if auto_lns:
+                    last_ln = auto_lns[-1]
+                    m_dom = re.search(r'"domains"\s*:\s*\[([^\]]*)\]', last_ln)
+                    if m_dom:
+                        j_doms = {x.strip().strip('"').lower() for x in m_dom.group(1).split(",") if x.strip()}
+                        j_miss = [d for d in req if d not in j_doms]
+                        if j_miss:
+                            return "fail", f"в логе старта Caddy нет автопродления для: {', '.join(j_miss)}"
+        return "ok", f"активно в Caddy для {', '.join(req)}"
+
+    # Fallback when socket is unavailable: inspect journalctl only if service is active
+    if _svc_active("angum-naive.service") and _which("journalctl"):
+        rc_j, j_out, _ = _run(["journalctl", "-u", "angum-naive.service", "-n", "200", "--no-pager", "-q"], timeout=3.0)
+        if rc_j == 0 and j_out:
+            auto_lns = [ln for ln in j_out.splitlines() if "enabling automatic TLS certificate management" in ln]
+            if auto_lns:
+                m_dom = re.search(r'"domains"\s*:\s*\[([^\]]*)\]', auto_lns[-1])
+                if m_dom:
+                    j_doms = {x.strip().strip('"').lower() for x in m_dom.group(1).split(",") if x.strip()}
+                    j_miss = [d for d in req if d not in j_doms]
+                    if j_miss:
+                        return "fail", f"в логе Caddy нет автопродления для: {', '.join(j_miss)}"
+                    return "ok", f"подтверждено по логу Caddy для {', '.join(req)}"
+    return "skip", ""
+
+
 def _check_configs(ctx: dict, deep: bool) -> dict:
     lb = LayerBuilder("configs", "Конфиги и TLS", "Конфиги/TLS")
     st_cfg = ctx["settings"]
@@ -411,14 +553,20 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
         try:
             xc = _read_json(xr_conf)
             vless_inbs = [i for i in xc.get("inbounds", []) if i.get("protocol") == "vless"]
-            has_tff = bool(vless_inbs) and all(
-                bool(((i.get("streamSettings") or {}).get("sockopt") or {}).get("trustedXForwardedFor"))
+            tff_lists = [
+                ((i.get("streamSettings") or {}).get("sockopt") or {}).get("trustedXForwardedFor") or []
                 for i in vless_inbs
+            ]
+            has_tff = bool(vless_inbs) and all(
+                isinstance(lst, list) and any(str(x).lower() == "x-real-ip" for x in lst)
+                for lst in tff_lists
             )
             if has_tff:
-                lb.add("xray_tff", "Xray trustedXForwardedFor", "ok", "реальные IP клиентов включены")
+                lb.add("xray_tff", "Xray trustedXForwardedFor", "ok", "X-Real-IP настроен — реальные IP клиентов включены")
             else:
-                lb.add("xray_tff", "Xray trustedXForwardedFor", "warn", "не задан — анти-шеринг не видит реальные IP Xray", fix_id="xray_tff")
+                cur_tff = tff_lists[0] if tff_lists else []
+                det_tff = f'устаревшее значение {cur_tff} — требуется ["X-Real-IP"]' if cur_tff else "не задан — анти-шеринг не видит реальные IP Xray"
+                lb.add("xray_tff", "Xray trustedXForwardedFor", "warn", det_tff, fix_id="xray_tff")
         except Exception as e:
             lb.add("xray_json", "JSON конфиг Xray", "fail", f"ошибка чтения: {e}", fix_id="xray_tff")
 
@@ -468,8 +616,8 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
     tf_sh = os.path.join(ctx["workdir"], "traffic_flush.sh")
     if os.path.isfile(tf_sh):
         t_txt = _read_text(tf_sh)
-        if "sharing_guard_v4" in t_txt:
-            lb.add("tf_ver", "Скрипт traffic_flush.sh", "ok", "актуален (v4)")
+        if "sharing_guard_v5" in t_txt:
+            lb.add("tf_ver", "Скрипт traffic_flush.sh", "ok", "актуален (v5)")
         else:
             lb.add("tf_ver", "Скрипт traffic_flush.sh", "warn", "устаревшая версия (нужно обновление)", fix_id="traffic_flush_update")
 
@@ -524,6 +672,14 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
         else:
             lb.add(f"tls_{dom}", f"TLS {dom}", "ok", f"действителен ещё {days} дн.")
             cert_summary.append(f"{dom} ({days} дн.)")
+
+    req_tls_doms = [dom for dom, req in domains_to_check if req]
+    if req_tls_doms and os.path.isfile(caddy_f):
+        rt_st, rt_det = _check_caddy_tls_runtime(ctx, req_tls_doms)
+        if rt_st == "ok":
+            lb.add("caddy_tls_runtime", "Автопродление TLS (Caddy runtime)", "ok", rt_det)
+        elif rt_st == "fail":
+            lb.add("caddy_tls_runtime", "Автопродление TLS (Caddy runtime)", "fail", rt_det, fix_id="caddy_contract")
 
     if cert_summary:
         lb.note_summary(", ".join(cert_summary[:2]))
@@ -1247,7 +1403,7 @@ def _build_fix_plan(layers: list[dict]) -> list[dict]:
     ]
 
 
-def run_healthcheck(mode: str = "deep", version: str = "v4.10.2") -> dict:
+def run_healthcheck(mode: str = "deep", version: str = "v4.10.3") -> dict:
     t0 = time.monotonic()
     deep = (mode != "quick")
     workdir = _env("ANGUM_WORKDIR", "/opt/angum")
@@ -1268,6 +1424,7 @@ def run_healthcheck(mode: str = "deep", version: str = "v4.10.2") -> dict:
         "naive_caddyfile": _env("ANGUM_NAIVE_CADDYFILE", "/etc/angum-naive/Caddyfile"),
         "naive_bin": _env("ANGUM_NAIVE_BIN", "/usr/local/bin/angum-naive"),
         "naive_svc": _env("ANGUM_NAIVE_SVC", "/etc/systemd/system/angum-naive.service"),
+        "naive_admin_sock": _env("ANGUM_NAIVE_ADMIN_SOCK", "/run/angum-naive.sock"),
         "cert_store": _env("ANGUM_NAIVE_CERT_STORE", "/var/lib/angum-certs"),
         "xray_conf": _env("ANGUM_XRAY_CONF", os.path.join(workdir, "xray", "config.json")),
         "xray_bin": _env("ANGUM_XRAY_BIN", os.path.join(workdir, "xray", "xray")),
@@ -1408,7 +1565,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("quick", "deep"), default="deep")
     ap.add_argument("--format", choices=("json", "text"), default="json")
     ap.add_argument("--layer", default="")
-    ap.add_argument("--version", default="v4.10.2")
+    ap.add_argument("--version", default="v4.10.3")
     ap.add_argument("--color", action="store_true")
     ap.add_argument("--width", type=int, default=0)
     args = ap.parse_args(argv)

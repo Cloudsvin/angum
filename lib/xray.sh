@@ -359,7 +359,7 @@ def make_xhttp_inbound(tag: str, port: int, path: str, clients_list: list) -> di
             "network": "xhttp",
             "security": "none",
             "sockopt": {
-                "trustedXForwardedFor": ["127.0.0.1", "::1"],
+                "trustedXForwardedFor": ["X-Real-IP"],
             },
             "xhttpSettings": {
                 "path": p,
@@ -420,7 +420,6 @@ cfg = {
             },
         },
         {"tag": "direct", "protocol": "freedom"},
-        {"tag": "block", "protocol": "blackhole"},
     ],
     "routing": {
         "domainStrategy": "AsIs",
