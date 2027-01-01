@@ -43,7 +43,7 @@ import zlib
 from dataclasses import dataclass, field
 
 
-SIM_VERSION = "1.0.0"
+SIM_VERSION = "1.0.1"
 
 # Release Gate Thresholds (SIMULATION_SPEC.md Section 4)
 GATE_TF_MAX_SEC = 1.5
@@ -320,6 +320,14 @@ source "{self.root}/angum.sh"
 
 WORKDIR="{work}"
 SETTINGS_CONF="$WORKDIR/settings.conf"
+TRAFFIC_LOCK="$WORKDIR/angum-traffic.lock"
+LOCK_FILE="$WORKDIR/angum-installer.lock"
+EXIT_IP_CACHE="$WORKDIR/exit-ip.cache"
+LOG_FILE="$WORKDIR/angum.log"
+BACKUP_DIR="$WORKDIR/backups"
+CLIENT_ROUTING_DIR="$WORKDIR/client-routing"
+export ANGUM_HEALTH_CACHE="$WORKDIR/health.cache.json"
+export ANGUM_BOT_EPHEMERAL="$WORKDIR/bot-ephemeral.json"
 SINGBOX_CONF="$WORKDIR/singbox.json"
 SB_DOM_SITES="$WORKDIR/sb_domains_sites.txt"
 SB_RULESETS_DIR="$WORKDIR/rulesets"
@@ -481,6 +489,7 @@ printf "[Interface]\nPrivateKey = AAAA\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey
             }
 
         def _check_transport_contracts():
+            assert "T1_full_split" in generated, "T1_full_split не сгенерирован (см. ошибку выше)"
             t1 = generated["T1_full_split"]
             cf = t1["caddyfile"]
             assert not re.search(r"handle\s+@xray_direct\s*\{\s*request_body", cf, re.S), (
@@ -611,6 +620,14 @@ export ANGUM_TESTING=1
 source "{self.root}/angum.sh"
 WORKDIR="{c2s}/work"
 CLIENTS_DIR="$WORKDIR/clients"
+TRAFFIC_LOCK="$WORKDIR/angum-traffic.lock"
+LOCK_FILE="$WORKDIR/angum-installer.lock"
+EXIT_IP_CACHE="$WORKDIR/exit-ip.cache"
+LOG_FILE="$WORKDIR/angum.log"
+BACKUP_DIR="$WORKDIR/backups"
+CLIENT_ROUTING_DIR="$WORKDIR/client-routing"
+export ANGUM_HEALTH_CACHE="$WORKDIR/health.cache.json"
+export ANGUM_BOT_EPHEMERAL="$WORKDIR/bot-ephemeral.json"
 CONF_DIR="{c2s}/awg"
 WG_CONF="$CONF_DIR/wg0.conf"
 NAIVE_DIR="$WORKDIR/naive"
@@ -626,7 +643,7 @@ XRAY_CONF="$XRAY_DIR/config.json"
 OPENFLUX_CLIENTS_DIR="$WORKDIR/openflux/clients"
 SETTINGS_CONF="$WORKDIR/settings.conf"
 SESSION_TMP="{c2s}/tmp"
-mkdir -p "$WORKDIR" "$CLIENTS_DIR" "$CONF_DIR" "$NAIVE_DIR" "$SUBS_DIR" "$XRAY_DIR" "$OPENFLUX_CLIENTS_DIR" "$SESSION_TMP"
+mkdir -p "$WORKDIR" "$CLIENTS_DIR" "$CONF_DIR" "$NAIVE_DIR" "$SUBS_DIR" "$XRAY_DIR" "$OPENFLUX_CLIENTS_DIR" "$SESSION_TMP" "$CLIENT_ROUTING_DIR" "$BACKUP_DIR"
 
 cat << 'SET' > "$SETTINGS_CONF"
 NAIVE_DOMAIN="angum.top"
@@ -738,6 +755,14 @@ export ANGUM_TESTING=1
 source "{self.root}/angum.sh"
 WORKDIR="{c3}/work"
 SETTINGS_CONF="$WORKDIR/settings.conf"
+TRAFFIC_LOCK="$WORKDIR/angum-traffic.lock"
+LOCK_FILE="$WORKDIR/angum-installer.lock"
+EXIT_IP_CACHE="$WORKDIR/exit-ip.cache"
+LOG_FILE="$WORKDIR/angum.log"
+BACKUP_DIR="$WORKDIR/backups"
+CLIENT_ROUTING_DIR="$WORKDIR/client-routing"
+export ANGUM_HEALTH_CACHE="$WORKDIR/health.cache.json"
+export ANGUM_BOT_EPHEMERAL="$WORKDIR/bot-ephemeral.json"
 CLIENTS_DIR="$WORKDIR/clients"
 CONF_DIR="$WORKDIR/awg"
 WG_CONF="$CONF_DIR/wg0.conf"
