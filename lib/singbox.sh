@@ -1138,7 +1138,7 @@ udp_tags = {"extwg1-out", "extwg2-out", "warp-out"}
 def calc_udp_route(pool_tags, auto_tag, is_multi):
     if not is_multi or not any(t in tcp_only for t in pool_tags):
         return None, []
-    if not any(t in wg_tags for t in pool_tags):
+    if not any(t in udp_tags for t in pool_tags):
         return None, []
     u_members = [t for t in pool_tags if t in udp_tags]
     if len(u_members) == 1:
@@ -1467,7 +1467,7 @@ udp_tags = {"extwg1-out", "extwg2-out", "warp-out"}
 def calc_udp_route(pool_tags, auto_tag, is_multi):
     if not is_multi or not any(t in tcp_only for t in pool_tags):
         return None, []
-    if not any(t in wg_tags for t in pool_tags):
+    if not any(t in udp_tags for t in pool_tags):
         return None, []
     u_members = [t for t in pool_tags if t in udp_tags]
     if len(u_members) == 1:
@@ -2135,9 +2135,6 @@ singbox_engineering_menu() {
         clear
         load_settings 2>/dev/null || true
 
-        local WD_STATUS="${YELLOW}ОТКЛЮЧЕН${NC}"
-        systemctl is-active --quiet angum-watchdog.timer 2>/dev/null && WD_STATUS="${GREEN}АКТИВЕН (каждые 2 мин)${NC}"
-
         local GEO_UPD_STATUS="${YELLOW}ОТКЛЮЧЕНО${NC}"
         systemctl is-active --quiet angum-geo-update.timer 2>/dev/null && GEO_UPD_STATUS="${GREEN}АКТИВНО (раз в неделю)${NC}"
 
@@ -2146,38 +2143,36 @@ singbox_engineering_menu() {
 
         local srs_cnt=0 gb_cnt=""
         [ -d "$SB_RULESETS_DIR" ] && srs_cnt=$(find "$SB_RULESETS_DIR" -name "*.srs" -size +64c 2>/dev/null | wc -l)
-        [ -f "$SB_RULESETS_DIR/geoblock.count" ] && gb_cnt=" | GeoBlock: $(cat "$SB_RULESETS_DIR/geoblock.count" 2>/dev/null) доменов"
+        [ -f "$SB_RULESETS_DIR/geoblock.count" ] && gb_cnt=" | GeoBlock: $(cat "$SB_RULESETS_DIR/geoblock.count" 2>/dev/null)"
 
         echo -e "${CYAN}=========================================================${NC}"
         echo -e " Инженерные настройки маршрутизатора Sing-box"
         echo -e "${CYAN}=========================================================${NC}"
-        echo -e " Тайминги:    Интервал: ${YELLOW}${SB_URLTEST_INTERVAL:-60s}${NC} | Порог: ${YELLOW}${SB_URLTEST_TOLERANCE:-100} мс${NC}"
+        echo -e " Тайминги:    ${YELLOW}${SB_URLTEST_INTERVAL:-60s}${NC} | порог: ${YELLOW}${SB_URLTEST_TOLERANCE:-100} мс${NC}"
         echo -e " DNS клиентов:${CYAN} ${CLIENT_DNS:-1.1.1.1, 1.0.0.1}${NC}"
         echo -e " Базы Geo:    ${GREEN}${srs_cnt}${NC}${gb_cnt}"
         echo -e " Торренты:    $BT_STATUS"
-        echo -e " Watchdog:    $WD_STATUS"
         echo -e " Geo-апдейт:  $GEO_UPD_STATUS"
         echo -e "${CYAN}=========================================================${NC}"
         echo " 1. Настроить тайминги сплитов"
-        echo " 2. GeoIP / Geosite / GeoBlock: обновить базы сейчас"
-        echo " 3. Автообновление Geo-баз (раз в неделю): вкл / выкл"
+        echo " 2. Обновить базы GeoIP / Geosite / GeoBlock"
+        echo " 3. Автообновление Geo-баз: вкл / выкл"
         echo " 4. Изменить DNS-серверы для клиентов"
-        echo " 5. Watchdog туннелей: включить / отключить"
-        echo " 6. Блокировка торрентов: включить / отключить"
-        echo " 7. Показать конфиг $SINGBOX_CONF"
-        echo " 8. Принудительно перезапустить службу Sing-box"
+        echo " 5. Блокировка торрентов: вкл / выкл"
+        echo " 6. Показать конфиг Sing-box"
+        echo " 7. Перезапустить службу Sing-box"
         echo " 0. Назад в конструктор"
         echo -e "${CYAN}=========================================================${NC}"
 
         local e_opt
-        read -r -p " Выберите действие (0-8): " e_opt
+        read -r -p " Выберите действие (0-7): " e_opt
         case "${e_opt:-0}" in
             1) configure_singbox_timings ;;
             2)
                 ensure_sb_geo_resources "1"
                 reload_active_singbox
-                echo -e " ${GREEN}Базы доменов GeoIP/Geosite/GeoBlock обновлены!${NC}"
-                read -r -p " Нажмите Enter..."
+                echo -e " ${GREEN}Geo-базы обновлены и применены!${NC}"
+                sleep 1.5
                 ;;
             3)
                 if systemctl is-active --quiet angum-geo-update.timer 2>/dev/null; then
@@ -2185,44 +2180,39 @@ singbox_engineering_menu() {
                     echo -e " ${YELLOW}Автообновление Geo-баз отключено.${NC}"
                 else
                     setup_geo_autoupdate
-                    echo -e " ${GREEN}Еженедельное автообновление Geo-баз активировано!${NC}"
+                    echo -e " ${GREEN}Автообновление Geo-баз включено!${NC}"
                 fi
-                sleep 1
+                sleep 1.5
                 ;;
             4) change_dns_settings ;;
             5)
-                if systemctl is-active --quiet angum-watchdog.timer 2>/dev/null; then
-                    remove_ext_watchdog
-                    echo -e " ${YELLOW}Watchdog отключен.${NC}"
-                else
-                    setup_ext_watchdog
-                    echo -e " ${GREEN}Watchdog активирован!${NC}"
-                fi
-                sleep 1
-                ;;
-            6)
                 if [ "${TORRENT_BLOCK:-on}" = "on" ]; then
                     TORRENT_BLOCK="off"
-                    echo -e " ${YELLOW}Блокировка торрент-трафика отключена.${NC}"
+                    echo -e " ${YELLOW}Блокировка торрентов отключена.${NC}"
                 else
                     TORRENT_BLOCK="on"
-                    echo -e " ${GREEN}Блокировка торрент-трафика включена!${NC}"
+                    echo -e " ${GREEN}Блокировка торрентов включена.${NC}"
                 fi
                 save_settings
                 reload_active_singbox
-                sleep 1
+                sleep 1.5
                 ;;
-            7)
-                echo ""
+            6)
+                clear
                 if [ -f "$SINGBOX_CONF" ]; then
-                    "$SINGBOX_BIN" check -c "$SINGBOX_CONF" 2>&1 && echo -e " ${GREEN}[OK] Синтаксис singbox.json корректен!${NC}\n"
                     cat "$SINGBOX_CONF"
+                else
+                    echo -e " ${RED}Файл $SINGBOX_CONF не найден.${NC}"
                 fi
+                echo ""
                 read -r -p " Нажмите Enter..."
                 ;;
-            8) reload_active_singbox; sleep 1 ;;
+            7)
+                reload_active_singbox
+                echo -e " ${GREEN}Служба Sing-box перезапущена!${NC}"
+                sleep 1.5
+                ;;
             0) return ;;
-            *) echo -e " ${RED}Неверный выбор!${NC}"; sleep 1 ;;
         esac
     done
 }

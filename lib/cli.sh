@@ -99,14 +99,15 @@ maintenance_menu() {
         else
             echo " 6. Настройки и управление OpenFlux"
         fi
-        echo " 7. Telegram-бот управления (установка / админы / логи)"
-        echo " 8. Защита SSH и харденинг сервера"
-        echo " 9. Перезагрузить сервер VPS (Reboot)"
-        echo -e " 10. ${RED}Полное удаление сервера и всех клиентов${NC}"
+        echo " 7. Watchdog: мониторинг и обслуживание служб"
+        echo " 8. Telegram-бот управления"
+        echo " 9. Защита SSH и харденинг сервера"
+        echo " 10. Перезагрузить сервер VPS"
+        echo -e " 11. ${RED}Полное удаление сервера и всех клиентов${NC}"
         echo " 0. Назад в главное меню"
         echo -e "${CYAN}=========================================================${NC}"
         local m_opt
-        read -r -p " Выберите действие (0-10): " m_opt
+        read -r -p " Выберите действие (0-11): " m_opt
         case "${m_opt:-0}" in
             1) run_health_menu ;;
             2) backup_menu ;;
@@ -142,10 +143,11 @@ maintenance_menu() {
                     openflux_server_menu
                 fi
                 ;;
-            7) telegram_bot_menu ;;
-            8) ssh_hardening_menu ;;
-            9) reboot_vps_server ;;
-            10)
+            7) watchdog_menu ;;
+            8) telegram_bot_menu ;;
+            9) ssh_hardening_menu ;;
+            10) reboot_vps_server ;;
+            11)
                 uninstall
                 if [ ! -f "$WG_CONF" ] && [ ! -f "$NAIVE_CADDYFILE" ] && [ ! -f "$OPENFLUX_CONF" ]; then
                     return

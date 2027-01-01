@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Angum Unified Deep Server Healthcheck Engine (v4.10.4).
+"""Angum Unified Deep Server Healthcheck Engine (v4.10.5).
 
 Single comprehensive E2E self-check across 6 infrastructure layers with:
   - Structured JSON output + deduplicated, dependency-ordered `fix_plan`
@@ -617,16 +617,16 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
     tf_sh = os.path.join(ctx["workdir"], "traffic_flush.sh")
     if os.path.isfile(tf_sh):
         t_txt = _read_text(tf_sh)
-        if "sharing_guard_v5" in t_txt:
-            lb.add("tf_ver", "Скрипт traffic_flush.sh", "ok", "актуален (v5)")
+        if "traffic_flush_v6_portal_fix" in t_txt:
+            lb.add("tf_ver", "Скрипт traffic_flush.sh", "ok", "актуален (v6)")
         else:
             lb.add("tf_ver", "Скрипт traffic_flush.sh", "warn", "устаревшая версия (нужно обновление)", fix_id="traffic_flush_update")
 
     wd_sh = ctx["watchdog_script"]
     if os.path.isfile(wd_sh):
         w_txt = _read_text(wd_sh)
-        if "watchdog_v3_warp_reprobe" in w_txt:
-            lb.add("wd_ver", "Скрипт watchdog.sh", "ok", "актуален (v3: входные службы + WARP)")
+        if "watchdog_v4_sliding_warp" in w_txt:
+            lb.add("wd_ver", "Скрипт watchdog.sh", "ok", "актуален (v4: отдельный лок + окно WARP)")
         else:
             lb.add("wd_ver", "Скрипт watchdog.sh", "warn", "устаревшая версия без контроля Caddy/Xray или WARP", fix_id="watchdog_update")
 
@@ -1425,7 +1425,7 @@ def _build_fix_plan(layers: list[dict]) -> list[dict]:
     ]
 
 
-def run_healthcheck(mode: str = "deep", version: str = "v4.10.4") -> dict:
+def run_healthcheck(mode: str = "deep", version: str = "v4.10.5") -> dict:
     t0 = time.monotonic()
     deep = (mode != "quick")
     workdir = _env("ANGUM_WORKDIR", "/opt/angum")
@@ -1626,7 +1626,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("quick", "deep"), default="deep")
     ap.add_argument("--format", choices=("json", "text"), default="json")
     ap.add_argument("--layer", default="")
-    ap.add_argument("--version", default="v4.10.4")
+    ap.add_argument("--version", default="v4.10.5")
     ap.add_argument("--color", action="store_true")
     ap.add_argument("--width", type=int, default=0)
     args = ap.parse_args(argv)

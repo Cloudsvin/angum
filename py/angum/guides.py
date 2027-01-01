@@ -77,7 +77,7 @@ def sync_guides_from_github(
     for plat, _, fn in PLATFORMS:
         url = f"{base}/{fn}"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Angum-Bot/4.10.4"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Angum-Bot/4.10.5"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace").strip()
             if raw and len(raw) >= 20:
@@ -93,7 +93,7 @@ def load_guide_markdown(
     platform: str,
     cache_dir: str = "/opt/angum/guides",
     bundled_dir: str = "",
-    max_age_sec: int = 3600,
+    max_age_sec: int = 259200,
     allow_remote: bool = True,
 ) -> tuple:
     """Return (markdown_text, source_label) for the requested platform."""
@@ -114,7 +114,7 @@ def load_guide_markdown(
         repo = detect_angum_repo().strip().strip("/")
         url = f"https://raw.githubusercontent.com/{repo}/main/guides/{fn}"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Angum-Bot/4.10.4"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Angum-Bot/4.10.5"})
             with urllib.request.urlopen(req, timeout=5) as resp:
                 raw = resp.read().decode("utf-8", errors="replace").strip()
             if raw and len(raw) >= 20:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.10.4).
+Angum Multi-Node & User-Agent-Aware Subscription Builder (v4.10.5).
 Builds per-client static subscription artifacts served by Nginx:
   - /s/<tok>              -> Auto-selected by User-Agent / ?format= (Karing, Throne, Incy, Browser Portal)
   - /s/<tok>/portal       -> Standalone HTML portal styled to match decoy palette with cached SVG QR codes
@@ -121,6 +121,7 @@ def make_xray_vless_uri(
     xmux_on: bool = True,
     kind: str = "direct",
     node_label: str = "",
+    fp: str = "chrome",
 ) -> str:
     """Build bulletproof VLESS + XHTTP URI (Direct or CDN) with packet-up & xmux extra."""
     if not (xray_uuid and domain and path):
@@ -148,7 +149,7 @@ def make_xray_vless_uri(
         ("encryption", "none"),
         ("security", "tls"),
         ("sni", domain),
-        ("fp", "chrome"),
+        ("fp", fp if fp in ("chrome", "firefox", "safari", "ios", "edge", "randomized") else "chrome"),
         ("alpn", alpn),
         ("type", "xhttp"),
         ("host", domain),
@@ -418,6 +419,7 @@ def build_subscriptions_for_local_server(
     xray_path: str = "",
     xray_cdn_path: str = "",
     xray_mode: str = "packet-up",
+    xray_fp: str = "chrome",
     xray_xmux: str = "on",
     server_country: str = "",
     bot_username: str = "",
@@ -634,11 +636,11 @@ def build_subscriptions_for_local_server(
             xmux_bool = str(xray_xmux or "on").lower() not in ("off", "0", "false", "no")
             xray_direct_uri = make_xray_vless_uri(
                 c, xr_uuid, xray_domain, int(nport or 443), xray_path,
-                mode=xray_mode, xmux_on=xmux_bool, kind="direct", node_label=eff_country,
+                mode=xray_mode, xmux_on=xmux_bool, kind="direct", node_label=eff_country, fp=xray_fp,
             ) if xr_uuid else ""
             xray_cdn_uri = make_xray_vless_uri(
                 c, xr_uuid, xray_cdn_domain, 443, xray_cdn_path,
-                mode="packet-up", xmux_on=xmux_bool, kind="cdn", node_label=eff_country,
+                mode="packet-up", xmux_on=xmux_bool, kind="cdn", node_label=eff_country, fp=xray_fp,
             ) if (xr_uuid and xray_cdn_domain and xray_cdn_path) else ""
 
             awg_conf_path = os.path.join(clients_dir, f"{c}.conf")
@@ -1113,6 +1115,7 @@ def main() -> int:
     parser.add_argument("--xray-path", default="")
     parser.add_argument("--xray-cdn-path", default="")
     parser.add_argument("--xray-mode", default="packet-up")
+    parser.add_argument("--xray-fp", default="chrome")
     parser.add_argument("--xray-xmux", default="on")
     parser.add_argument("--server-country", default="")
     parser.add_argument("--bot-username", default="")
@@ -1140,6 +1143,7 @@ def main() -> int:
         xray_path=args.xray_path,
         xray_cdn_path=args.xray_cdn_path,
         xray_mode=args.xray_mode,
+        xray_fp=args.xray_fp,
         xray_xmux=args.xray_xmux,
         server_country=args.server_country,
         bot_username=args.bot_username,

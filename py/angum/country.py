@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Angum Server Country Detection via Cloudflare Trace (v4.10.4)."""
+"""Angum Server Country Detection via Cloudflare Trace (v4.10.5)."""
 
 from __future__ import annotations
 

@@ -77,6 +77,7 @@ setup_traffic_accounting() {
 
     if [ "$force" != "1" ] && [ -x "$WORKDIR/traffic_flush.sh" ] && \
        grep -q "sharing_guard_v5" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
+       grep -q "traffic_flush_v6_portal_fix" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
        [ -f /etc/systemd/system/angum-traffic.timer ]; then
         return 0
     fi
@@ -85,6 +86,7 @@ setup_traffic_accounting() {
 
     write_atomic "$WORKDIR/traffic_flush.sh" 700 << 'EOF'
 #!/bin/bash
+# traffic_flush_v6_portal_fix
 TRAFFIC_LOCK="/run/angum-traffic.lock"
 exec 202>"$TRAFFIC_LOCK"
 flock -w 10 202 || exit 0
@@ -522,6 +524,15 @@ actions_path = "/run/angum-limit-actions.tmp"
 today_str = datetime.datetime.now().strftime("%Y-%m-%d")
 actions = []
 meta_changed = False
+m_clients = {}
+if not local_quota_enforce and os.path.exists(meta_path):
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mf0:
+            _m0 = json.load(mf0)
+        if isinstance(_m0, dict) and isinstance(_m0.get("clients"), dict):
+            m_clients = _m0["clients"]
+    except Exception:
+        pass
 
 if local_quota_enforce and os.path.exists(meta_path):
     try:
@@ -632,7 +643,7 @@ if actions:
         pass
 
 # Live web-portal status.json update (atomic, no Nginx reload needed)
-if os.path.isdir("/var/lib/angum-subs") and isinstance(meta_clients, dict):
+if os.path.isdir("/var/lib/angum-subs") and isinstance(m_clients, dict):
     def _live_pause_ru(rsn, resume_at):
         r = str(rsn or "").strip()
         if r == "sharing" or r.startswith("sharing:"):
@@ -646,7 +657,7 @@ if os.path.isdir("/var/lib/angum-subs") and isinstance(meta_clients, dict):
             return "истёк срок действия"
         return r
 
-    for c_name, m_rec in meta_clients.items():
+    for c_name, m_rec in m_clients.items():
         tok = str((m_rec or {}).get("sub_token", "") or "").strip()
         if not tok:
             continue
@@ -1181,6 +1192,7 @@ rebuild_client_subscriptions() {
         --xray-path "${XRAY_PATH:-}" \
         --xray-cdn-path "${XRAY_CDN_PATH:-}" \
         --xray-mode "${XRAY_MODE:-packet-up}" \
+            --xray-fp "${XRAY_FP:-chrome}" \
         --xray-xmux "${XRAY_XMUX:-on}" \
         --server-country "${SERVER_COUNTRY:-}" \
         --bot-username "${_bot_uname:-}"
@@ -1569,9 +1581,9 @@ PY_DUC_XR
 )
         if [ -n "$XRAY_UUID" ] && declare -F _xray_build_client_uri >/dev/null 2>&1; then
             has_xray=1
-            XRAY_DIRECT_LINK=$(_xray_build_client_uri "$CLIENT_NAME" "$XRAY_UUID" "$XRAY_DOMAIN" "${NAIVE_PORT:-443}" "$XRAY_PATH" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "direct" "${NODE_LABEL:-}")
+            XRAY_DIRECT_LINK=$(_xray_build_client_uri "$CLIENT_NAME" "$XRAY_UUID" "$XRAY_DOMAIN" "${NAIVE_PORT:-443}" "$XRAY_PATH" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "direct" "${NODE_LABEL:-}" "${XRAY_FP:-chrome}")
             if [ -n "${XRAY_CDN_DOMAIN:-}" ] && [ -n "${XRAY_CDN_PATH:-}" ]; then
-                XRAY_CDN_LINK=$(_xray_build_client_uri "$CLIENT_NAME" "$XRAY_UUID" "$XRAY_CDN_DOMAIN" "443" "$XRAY_CDN_PATH" "packet-up" "${XRAY_XMUX:-on}" "cdn" "${NODE_LABEL:-}")
+                XRAY_CDN_LINK=$(_xray_build_client_uri "$CLIENT_NAME" "$XRAY_UUID" "$XRAY_CDN_DOMAIN" "443" "$XRAY_CDN_PATH" "packet-up" "${XRAY_XMUX:-on}" "cdn" "${NODE_LABEL:-}" "${XRAY_FP:-chrome}")
             fi
         fi
     fi

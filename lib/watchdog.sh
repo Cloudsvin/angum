@@ -9,12 +9,19 @@ remove_ext_watchdog() {
 }
 
 setup_ext_watchdog() {
+    load_settings 2>/dev/null || true
+    local wd_int="${WATCHDOG_INTERVAL_MIN:-2}"
+    case "$wd_int" in
+        1|2|5|10) ;;
+        *) wd_int="2" ;;
+    esac
     mkdir -p "$WORKDIR"
     ensure_wg_render_helper
     cat << 'EOF' > "$WATCHDOG_SCRIPT"
 #!/bin/bash
-# watchdog_v2_entrypoints watchdog_v3_warp_reprobe
-LOCK_FILE="/run/angum-installer.lock"
+# watchdog_v2_entrypoints watchdog_v3_warp_reprobe watchdog_v4_sliding_warp
+WD_LOCK_FILE="/run/angum-watchdog.lock"
+INSTALLER_LOCK="/run/angum-installer.lock"
 CONF_DIR="/etc/amnezia/amneziawg"
 EXTWG_DIR="/opt/angum/extwg_configs"
 SETTINGS_CONF="/opt/angum/settings.conf"
@@ -24,10 +31,23 @@ WARP_CONF="/opt/angum/warp.json"
 RENDER_WG="/opt/angum/render_wg.sh"
 FAIL_DIR="/run/angum-watchdog-fails"
 
-exec 201>"$LOCK_FILE"
+exec 201>"$WD_LOCK_FILE"
 if ! flock -n 201; then
     exit 0
 fi
+
+# Skip cycle gently if interactive installer/API holds write lock right now
+installer_busy() {
+    exec 203>"$INSTALLER_LOCK"
+    if flock -n 203; then
+        flock -u 203
+        exec 203>&-
+        return 1
+    fi
+    exec 203>&-
+    return 0
+}
+installer_busy && exit 0
 
 mkdir -p "$FAIL_DIR" && chmod 700 "$FAIL_DIR"
 [ -x /opt/angum/traffic_flush.sh ] && /opt/angum/traffic_flush.sh >/dev/null 2>&1 || true
@@ -380,7 +400,7 @@ if systemctl is-enabled --quiet angum-opera.service 2>/dev/null && [ -f "$OPERA_
     fi
 fi
 
-# 5. Проверка встроенного Cloudflare WARP (обрыв или деградация RTT > 1000 мс 3 цикла подряд -> warpscout автопереподбор с кулдауном 4 ч)
+# 5. Проверка встроенного Cloudflare WARP (скользящее окно: >= 4 из 6 плохих/медленных проб -> warpscout автопереподбор с кулдауном 4 ч)
 warp_en=$(grep "^WARP_ENABLED=" "$SETTINGS_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d '"')
 sb_mpool=$(grep "^SB_MAIN_POOL=" "$SETTINGS_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d '"')
 sb_spool=$(grep "^SB_SITES_POOL=" "$SETTINGS_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d '"')
@@ -396,12 +416,22 @@ if [ "$warp_en" = "on" ] && [ -s "$WARP_CONF" ] && ss -tln 2>/dev/null | grep -q
             warp_degraded=1
         fi
 
+        win_file="$FAIL_DIR/warp_window"
+        win_prev=""
+        [ -f "$win_file" ] && win_prev=$(tr -cd '01' < "$win_file" 2>/dev/null || true)
+        win_cur="${win_prev}${warp_degraded}"
+        if (( ${#win_cur} > 6 )); then
+            win_cur="${win_cur: -6}"
+        fi
+        printf '%s\n' "$win_cur" > "$win_file"
+        win_bad=$(printf '%s' "$win_cur" | tr -cd '1' | wc -c | tr -d ' ')
+
         if [ "$warp_degraded" -eq 0 ]; then
             fail_reset "warp"
         else
             w_fails=$(fail_inc "warp")
-            if (( w_fails < 3 )); then
-                logger -t angum-watchdog "Cloudflare WARP (127.0.0.1:10882) degraded/unresponsive (rtt=${warp_rtt}ms, ${w_fails}/3), waiting for next cycle..."
+            if (( win_bad < 4 && w_fails < 3 )); then
+                logger -t angum-watchdog "Cloudflare WARP (127.0.0.1:10882) degraded/unresponsive (rtt=${warp_rtt}ms, window=${win_bad}/${#win_cur}), monitoring..."
             else
                 reprobe_stamp="/run/angum-warp-reprobe.stamp"
                 now_ep=$(date +%s)
@@ -410,12 +440,13 @@ if [ "$warp_en" = "on" ] && [ -s "$WARP_CONF" ] && ss -tln 2>/dev/null | grep -q
                 [[ ! "$last_rp" =~ ^[0-9]+$ ]] && last_rp=0
 
                 reprobed=0
-                if (( now_ep - last_rp >= 14400 )) && [ -x /usr/local/bin/angum ]; then
+                if (( now_ep - last_rp >= 14400 )) && [ -x /usr/local/bin/angum ] && ! installer_busy; then
                     printf '%s\n' "$now_ep" > "$reprobe_stamp"
-                    logger -t angum-watchdog "Cloudflare WARP degraded (rtt=${warp_rtt}ms for 3 cycles), triggering warpscout auto-reprobe..."
-                    if ANGUM_LOCK_HELD=1 /usr/local/bin/angum --reprobe-warp-auto "$warp_rtt" >/dev/null 2>&1; then
+                    logger -t angum-watchdog "Cloudflare WARP degraded (rtt=${warp_rtt}ms, window=${win_bad}/${#win_cur}), triggering warpscout auto-reprobe..."
+                    if /usr/local/bin/angum --reprobe-warp-auto "$warp_rtt" >/dev/null 2>&1; then
                         reprobed=1
                         fail_reset "warp"
+                        rm -f "$win_file" 2>/dev/null || true
                         warm_singbox_urltest
                         clear_caches
                     fi
@@ -432,6 +463,7 @@ if [ "$warp_en" = "on" ] && [ -s "$WARP_CONF" ] && ss -tln 2>/dev/null | grep -q
 
                     if [ "$warp_critical" -eq 1 ]; then
                         fail_reset "warp"
+                        rm -f "$win_file" 2>/dev/null || true
                         logger -t angum-watchdog "Cloudflare WARP is sole active tunnel in pool and unresponsive, restarting angum-singbox.service..."
                         systemctl restart angum-singbox.service 2>/dev/null
                         sleep 2
@@ -439,7 +471,7 @@ if [ "$warp_en" = "on" ] && [ -s "$WARP_CONF" ] && ss -tln 2>/dev/null | grep -q
                         clear_caches
                     else
                         if (( w_fails == 3 || w_fails % 5 == 0 )); then
-                            logger -t angum-watchdog "Cloudflare WARP unresponsive (${w_fails} cycles), skipping sing-box restart (other tunnels active in pool)"
+                            logger -t angum-watchdog "Cloudflare WARP unresponsive (${w_fails} cycles, window=${win_bad}/${#win_cur}), skipping sing-box restart (other tunnels active in pool)"
                         fi
                         warm_singbox_urltest
                     fi
@@ -448,6 +480,8 @@ if [ "$warp_en" = "on" ] && [ -s "$WARP_CONF" ] && ss -tln 2>/dev/null | grep -q
         fi
     fi
 fi
+
+printf '%s\n' "$(date +%s)" > /run/angum-watchdog-last.ts 2>/dev/null || true
 EOF
     chmod 700 "$WATCHDOG_SCRIPT"
 
@@ -461,13 +495,13 @@ Type=oneshot
 ExecStart=$WATCHDOG_SCRIPT
 EOF
 
-    cat << 'EOF' > "$WATCHDOG_TMR"
+    cat << EOF > "$WATCHDOG_TMR"
 [Unit]
-Description=Run AmneziaWG sing-box & Tunnels Watchdog every 2 minutes
+Description=Run Angum Watchdog every ${wd_int} min
 
 [Timer]
 OnBootSec=2min
-OnUnitActiveSec=2min
+OnUnitActiveSec=${wd_int}min
 Unit=angum-watchdog.service
 
 [Install]
@@ -550,4 +584,133 @@ remove_health_autocheck() {
     systemctl stop angum-health.service >/dev/null 2>&1 || true
     rm -f "${HEALTH_TMR:-/etc/systemd/system/angum-health.timer}" "${HEALTH_SVC:-/etc/systemd/system/angum-health.service}"
     systemctl daemon-reload 2>/dev/null || true
+}
+
+
+watchdog_menu() {
+    while true; do
+        clear
+        load_settings 2>/dev/null || true
+        local wd_int="${WATCHDOG_INTERVAL_MIN:-2}"
+        local wd_st="${YELLOW}ОТКЛЮЧЕН${NC}"
+        systemctl is-active --quiet angum-watchdog.timer 2>/dev/null && wd_st="${GREEN}АКТИВЕН (каждые ${wd_int} мин)${NC}"
+
+        local dh_st="${YELLOW}ВЫКЛ${NC}"
+        systemctl is-active --quiet angum-health.timer 2>/dev/null && dh_st="${GREEN}ВКЛ (раз в сутки)${NC}"
+
+        local last_run="нет данных"
+        if [ -f /run/angum-watchdog-last.ts ]; then
+            local _lts
+            _lts=$(cat /run/angum-watchdog-last.ts 2>/dev/null || echo 0)
+            [[ "$_lts" =~ ^[0-9]+$ ]] && (( _lts > 0 )) && last_run=$(date -d "@$_lts" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || echo "$_lts")
+        fi
+
+        local hc_score="—"
+        if [ -f /run/angum-health.cache.json ]; then
+            hc_score=$(python3 -c 'import json; d=json.load(open("/run/angum-health.cache.json")); print(f"{d.get(\"score\",\"?\")}/100")' 2>/dev/null || echo "—")
+        fi
+
+        local warp_win="—"
+        if [ -f /run/angum-watchdog-fails/warp_window ]; then
+            local _ww _wb
+            _ww=$(tr -cd '01' < /run/angum-watchdog-fails/warp_window 2>/dev/null || true)
+            _wb=$(printf '%s' "$_ww" | tr -cd '1' | wc -c | tr -d ' ')
+            warp_win="сбоев ${_wb}/${#_ww}"
+        fi
+
+        echo -e "${CYAN}=========================================================${NC}"
+        echo -e " Watchdog: мониторинг и обслуживание служб"
+        echo -e "${CYAN}=========================================================${NC}"
+        echo -e " Статус Watchdog:  $wd_st"
+        echo -e " Последний прогон: ${CYAN}${last_run}${NC}"
+        echo -e " Окно WARP:        ${CYAN}${warp_win}${NC}"
+        echo -e " Суточный авточек: $dh_st (оценка: ${GREEN}${hc_score}${NC})"
+        echo -e " Уведомления TG:   ${GREEN}ВКЛ (всегда активны)${NC}"
+        echo -e "${CYAN}---------------------------------------------------------${NC}"
+        echo -e " ${YELLOW}Последние события Watchdog / WARP:${NC}"
+        local _wd_ev=""
+        _wd_ev=$(journalctl -t angum-watchdog -t angum-warp -n 6 --no-pager -o short 2>/dev/null | grep -v '^-- ' || true)
+        if [ -n "$_wd_ev" ]; then
+            echo "$_wd_ev" | cut -c1-56 | sed 's/^/ /'
+        else
+            echo -e " ${GREEN}Сбоев и рестартов не зафиксировано.${NC}"
+        fi
+        echo -e "${CYAN}=========================================================${NC}"
+        echo " 1. Включить / отключить Watchdog"
+        echo " 2. Изменить интервал проверки (1/2/5/10 мин)"
+        echo " 3. Запустить проверку Watchdog сейчас"
+        echo " 4. Переподобрать WARP (сбросить кулдаун)"
+        echo " 5. Суточный авточек здоровья: вкл / выкл"
+        echo " 6. Показать полный журнал Watchdog (30 строк)"
+        echo " 0. Назад в обслуживание"
+        echo -e "${CYAN}=========================================================${NC}"
+
+        local w_opt
+        read -r -p " Выберите действие (0-6): " w_opt
+        case "${w_opt:-0}" in
+            1)
+                if systemctl is-active --quiet angum-watchdog.timer 2>/dev/null; then
+                    remove_ext_watchdog
+                    echo -e " ${YELLOW}Watchdog отключён.${NC}"
+                else
+                    setup_ext_watchdog
+                    echo -e " ${GREEN}Watchdog включён (каждые ${WATCHDOG_INTERVAL_MIN:-2} мин)!${NC}"
+                fi
+                sleep 1.5
+                ;;
+            2)
+                echo " 1. 1 мин   2. 2 мин   3. 5 мин   4. 10 мин"
+                local i_ch
+                read -r -p " Интервал (1-4): " i_ch
+                case "$i_ch" in
+                    1) WATCHDOG_INTERVAL_MIN="1" ;;
+                    2) WATCHDOG_INTERVAL_MIN="2" ;;
+                    3) WATCHDOG_INTERVAL_MIN="5" ;;
+                    4) WATCHDOG_INTERVAL_MIN="10" ;;
+                    *) i_ch="" ;;
+                esac
+                if [ -n "$i_ch" ]; then
+                    save_settings
+                    if systemctl is-active --quiet angum-watchdog.timer 2>/dev/null; then
+                        setup_ext_watchdog
+                    fi
+                    echo -e " ${GREEN}Интервал Watchdog: ${WATCHDOG_INTERVAL_MIN} мин.${NC}"
+                    sleep 1.5
+                fi
+                ;;
+            3)
+                echo -e " ${CYAN}Запуск проверки Watchdog...${NC}"
+                [ ! -x "$WATCHDOG_SCRIPT" ] && setup_ext_watchdog >/dev/null 2>&1 || true
+                "$WATCHDOG_SCRIPT" >/dev/null 2>&1 || true
+                echo -e " ${GREEN}Проверка Watchdog завершена.${NC}"
+                sleep 1.5
+                ;;
+            4)
+                rm -f /run/angum-warp-reprobe.stamp /run/angum-watchdog-fails/warp /run/angum-watchdog-fails/warp_window 2>/dev/null || true
+                if [ "${WARP_ENABLED:-off}" = "on" ] && [ -s "$WARP_CONF" ]; then
+                    reprobe_warp_endpoint || true
+                else
+                    echo -e " ${YELLOW}Кулдаун сброшен (WARP сейчас выключен).${NC}"
+                fi
+                read -r -p " Нажмите Enter..."
+                ;;
+            5)
+                if systemctl is-active --quiet angum-health.timer 2>/dev/null; then
+                    remove_daily_health_timer
+                    echo -e " ${YELLOW}Суточный авточек отключён.${NC}"
+                else
+                    setup_daily_health_timer
+                    echo -e " ${GREEN}Суточный авточек включён!${NC}"
+                fi
+                sleep 1.5
+                ;;
+            6)
+                clear
+                journalctl -t angum-watchdog -t angum-warp -n 30 --no-pager 2>/dev/null || echo "Журнал пуст"
+                echo ""
+                read -r -p " Нажмите Enter..."
+                ;;
+            0) return ;;
+        esac
+    done
 }

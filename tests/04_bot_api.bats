@@ -1211,3 +1211,75 @@ PY_4104_ST
     # Verify `lib/awg.sh` removed DNS line from AWG server menu
     ! grep -q 'Клиентские DNS:' "$ANGUM_ROOT/lib/awg.sh"
 }
+
+@test "v4.10.5: traffic_flush m_clients fix, sing-box UDP on psiphon+warp, watchdog v4 separate lock & interval API, Xray fp & cert expiry" {
+    # 1. traffic_flush.sh must NOT reference undefined meta_clients and must carry v6 marker
+    ! grep -q 'meta_clients' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'traffic_flush_v6_portal_fix' "$ANGUM_ROOT/lib/clients.sh"
+
+    # 2. sing-box UDP route for main=[psiphon,warp] must route UDP via warp-out (not psiphon-out!)
+    cat << 'SET' > "$SETTINGS_CONF"
+SB_MAIN_POOL="psiphon,warp"
+SB_SITES_POOL=""
+WARP_ENABLED="on"
+CLIENT_DNS="1.1.1.1, 1.0.0.1"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="xr.example.org"
+XRAY_PATH="/api/v2/sync-aabbcc"
+XRAY_MODE="packet-up"
+XRAY_XMUX="on"
+XRAY_FP="firefox"
+WATCHDOG_INTERVAL_MIN="5"
+SET
+    cat << 'WJSON' > "$WARP_CONF"
+{"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peer_public_key":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","address_v4":"172.16.0.2/32","endpoint_ip":"162.159.192.1","endpoint_port":2408,"reserved":[1,2,3]}
+WJSON
+    _get_active_tunnels() { echo "0|1|1|0|0"; }
+    generate_singbox_config
+    python3 - "$SINGBOX_CONF" << 'PY_UDP_4105'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+rules = cfg["route"]["rules"]
+udp_rules = [r for r in rules if r.get("network") == ["udp"]]
+assert any(r.get("outbound") == "warp-out" for r in udp_rules), udp_rules
+PY_UDP_4105
+
+    # 3. Watchdog v4 uses separate lock, sliding warp window, and configurable interval
+    grep -q 'watchdog_v4_sliding_warp' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'WD_LOCK_FILE="/run/angum-watchdog.lock"' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'warp_window' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'watchdog_menu()' "$ANGUM_ROOT/lib/watchdog.sh"
+    ! grep -q 'Watchdog туннелей' "$ANGUM_ROOT/lib/singbox.sh"
+
+    systemctl() { return 0; }
+    journalctl() { echo "Jan 01 12:00:00 vps angum-watchdog[1]: test event"; }
+    run angum_api_dispatch watchdog-info
+    [ "$status" -eq 0 ]
+    python3 - "$output" << 'PY_WD_API'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["interval_min"] == 5 and d["notifications_always_on"] is True, d
+PY_WD_API
+
+    # 4. Xray fp API & URI generation + subs.py --xray-fp
+    touch "$XRAY_CONF" "$NAIVE_CADDYFILE"
+    rebuild_client_subscriptions() { return 0; }
+    get_naive_cert_status() { echo "ok|75 дн."; }
+    run angum_api_dispatch xray-fp "safari"
+    [ "$status" -eq 0 ]
+    python3 - "$output" << 'PY_XR_FP'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["fp"] == "safari" and "75" in d["cert_direct_msg"], d
+PY_XR_FP
+    uri=$(_xray_build_client_uri "alice" "11111111-2222-4333-8444-555555555555" "xr.example.org" "443" "/api/v2/sync-1" "packet-up" "on" "direct" "LV" "safari")
+    [[ "$uri" == *"fp=safari"* ]]
+    python3 - "$ANGUM_ROOT/py/angum/subs.py" << 'PY_SUB_FP'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("subs", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+u = m.make_xray_vless_uri("alice", "11111111-2222-4333-8444-555555555555", "xr.example.org", 443, "/p", fp="firefox")
+assert "fp=firefox" in u, u
+PY_SUB_FP
+}

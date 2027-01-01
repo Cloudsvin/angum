@@ -21,6 +21,23 @@ _xray_validate_domain_fmt() {
     [[ -n "$d" && "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ && ${#d} -le 253 ]]
 }
 
+_xray_validate_fp() {
+    case "${1:-}" in
+        chrome|firefox|safari|ios|edge|randomized) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_core_set_xray_fp() {
+    local new_fp="${1:-chrome}"
+    _xray_validate_fp "$new_fp" || { echo "Некорректный fingerprint: $new_fp" >&2; return 1; }
+    load_settings 2>/dev/null || true
+    XRAY_FP="$new_fp"
+    save_settings
+    rebuild_client_subscriptions >/dev/null 2>&1 || true
+    return 0
+}
+
 _xray_build_client_uri() {
     local c_name="$1"
     local c_uuid="$2"
@@ -31,12 +48,14 @@ _xray_build_client_uri() {
     local xmux_on="${7:-on}"
     local kind="${8:-direct}"
     local node_label="${9:-}"
+    local fp="${10:-${XRAY_FP:-chrome}}"
 
     [ -n "$c_uuid" ] && [ -n "$domain" ] && [ -n "$path" ] || return 0
-    python3 - "$c_name" "$c_uuid" "$domain" "$port" "$path" "$mode" "$xmux_on" "$kind" "$node_label" << 'PY_XRAY_URI'
+    python3 - "$c_name" "$c_uuid" "$domain" "$port" "$path" "$mode" "$xmux_on" "$kind" "$node_label" "$fp" << 'PY_XRAY_URI'
 import json, sys, urllib.parse
 
-c_name, c_uuid, dom, port, path, mode, xmux_on, kind, nlbl = sys.argv[1:10]
+c_name, c_uuid, dom, port, path, mode, xmux_on, kind, nlbl, fp = sys.argv[1:11]
+use_fp = fp if fp in ("chrome", "firefox", "safari", "ios", "edge", "randomized") else "chrome"
 if not (c_uuid and dom and path):
     sys.exit(0)
 
@@ -65,7 +84,7 @@ params = [
     ("encryption", "none"),
     ("security", "tls"),
     ("sni", dom),
-    ("fp", "chrome"),
+    ("fp", use_fp),
     ("alpn", alpn),
     ("type", "xhttp"),
     ("host", dom),
@@ -925,7 +944,15 @@ xray_server_menu() {
         echo -e " Субдомен Direct: ${GREEN}${XRAY_DOMAIN}${NC} (${XRAY_PATH:-})"
         echo -e " Субдомен CDN:    $cdn_st"
         echo -e " Защита CDN Key:  $okey_st"
-        echo -e " Режим / xmux:    ${GREEN}${XRAY_MODE:-packet-up}${NC} / xmux: ${GREEN}${XRAY_XMUX:-on}${NC}"
+        local xr_cert_code="" xr_cert_msg=""
+        IFS='|' read -r xr_cert_code xr_cert_msg <<< "$(get_naive_cert_status "${XRAY_DOMAIN:-}")"
+        echo -e " TLS Direct:      ${xr_cert_msg:-не найден}"
+        if [ -n "${XRAY_CDN_DOMAIN:-}" ]; then
+            local xc_code="" xc_msg=""
+            IFS='|' read -r xc_code xc_msg <<< "$(get_naive_cert_status "${XRAY_CDN_DOMAIN:-}")"
+            echo -e " TLS CDN:         ${xc_msg:-CDN}"
+        fi
+        echo -e " Режим / xmux:    ${GREEN}${XRAY_MODE:-packet-up}${NC} / ${GREEN}${XRAY_XMUX:-on}${NC} / fp: ${CYAN}${XRAY_FP:-chrome}${NC}"
         echo -e " Выход трафика:   ${GREEN}Sing-box (127.0.0.1:10881)${NC}"
         echo -e " Клиенты Xray:    Всего: ${YELLOW}${xr_tot}${NC} | Онлайн: ${GREEN}${xr_on}${NC} | Пауза: ${YELLOW}${xr_p}${NC}"
         echo -e "${CYAN}=========================================================${NC}"
@@ -934,15 +961,16 @@ xray_server_menu() {
         echo " 3. Настроить защитный заголовок X-Origin-Key"
         echo " 4. Переключить режим Direct"
         echo " 5. Включить / отключить xmux"
-        echo " 6. Ротация секретных путей XHTTP"
-        echo " 7. Перегенерировать заглушки субдоменов"
-        echo " 8. Перезапустить Xray и синхронизировать клиентов"
-        echo " 9. Обновить бинарник Xray-core"
-        echo -e " 10. ${RED}Удалить Xray${NC}"
+        echo " 6. Имитация браузера TLS (${XRAY_FP:-chrome})"
+        echo " 7. Ротация секретных путей XHTTP"
+        echo " 8. Перегенерировать заглушки субдоменов"
+        echo " 9. Перезапустить Xray и синхронизировать клиентов"
+        echo " 10. Обновить бинарник Xray-core"
+        echo -e " 11. ${RED}Удалить Xray${NC}"
         echo " 0. Назад в главное меню"
         echo -e "${CYAN}=========================================================${NC}"
         local ch
-        read -r -p " Выберите действие (0-10): " ch
+        read -r -p " Выберите действие (0-11): " ch
         case "$ch" in
             1)
                 local nd
@@ -1017,6 +1045,24 @@ xray_server_menu() {
                 sleep 1
                 ;;
             6)
+                echo " 1. chrome   2. firefox   3. safari"
+                echo " 4. ios      5. edge      6. randomized"
+                local fp_ch new_fp=""
+                read -r -p " Выбор имитации TLS (1-6): " fp_ch
+                case "$fp_ch" in
+                    1) new_fp="chrome" ;;
+                    2) new_fp="firefox" ;;
+                    3) new_fp="safari" ;;
+                    4) new_fp="ios" ;;
+                    5) new_fp="edge" ;;
+                    6) new_fp="randomized" ;;
+                esac
+                if [ -n "$new_fp" ]; then
+                    _core_set_xray_fp "$new_fp" && echo -e " ${GREEN}Имитация TLS: ${XRAY_FP}. Подписки обновлены.${NC}"
+                    sleep 1
+                fi
+                ;;
+            7)
                 echo -e "\n ${YELLOW}Внимание: ротация секретных путей XHTTP!${NC}"
                 echo " Все единые подписки обновятся автоматически,"
                 echo " но клиенты по старым/прямым ссылкам потеряют"
@@ -1030,13 +1076,13 @@ xray_server_menu() {
                 fi
                 read -r -p " Нажмите Enter..."
                 ;;
-            7)
+            8)
                 deploy_xray_decoys
                 deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
                 echo -e " ${GREEN}Заглушки субдоменов обновлены!${NC}"
                 sleep 1
                 ;;
-            8)
+            9)
                 rebuild_xray_config
                 rebuild_naive_caddyfile >/dev/null 2>&1 || true
                 reload_or_restart_naive
@@ -1044,11 +1090,11 @@ xray_server_menu() {
                 echo -e " ${GREEN}Xray и Caddy перезапущены.${NC}"
                 sleep 1
                 ;;
-            9)
+            10)
                 ensure_xray_bin "1" && systemctl is-active --quiet angum-xray.service && systemctl restart angum-xray.service
                 read -r -p " Нажмите Enter..."
                 ;;
-            10)
+            11)
                 uninstall_xray_server
                 [ ! -f "$XRAY_CONF" ] && return
                 ;;

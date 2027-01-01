@@ -1452,7 +1452,7 @@ assert (111, 11) in deleted
 sent.clear(); deleted.clear()
 bot.handle_message({"message_id": 20, "chat": {"type": "private", "id": 777}, "from": {"id": 777}, "text": "👤 Мой профиль"})
 assert (777, 20) in deleted
-assert any(rm and rm.get("is_persistent") and rm.get("keyboard") == [[{"text": "👤 Мой профиль"}, {"text": "🛠 Нет связи?"}]] for _, _, rm in sent)
+assert any(rm and rm.get("is_persistent") and rm.get("keyboard") == [[{"text": "👤 Мой профиль"}, {"text": "📖 Инструкции"}]] for _, _, rm in sent)
 last_kb = sent[-1][2]["inline_keyboard"]
 cbs = [b["callback_data"] for r in last_kb for b in r]
 assert "me:v:p1" in cbs and "me:v:p2" in cbs, cbs
@@ -1474,4 +1474,119 @@ edited.clear()
 bot.handle_callback({"id": "c_w", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 6}, "data": "tun:warpa:reprobe"})
 assert "162.159.192.1:2408 (45 мс)" in edited[-1][2], edited[-1][2]
 PY_BOT_4104
+}
+
+@test "v4.10.5 bot: client bottom Инструкции, clean client list names, clean Xray header + TLS certs + fp selector, no guides GitHub sync button, Watchdog menu in Maintenance & /start menu button" {
+    python3 - "$ANGUM_ROOT/py/tg_bot.py" "$BATS_TEST_TMPDIR" << 'PY_BOT_4105'
+import importlib.util, json, os, sys
+
+bot_py, tmpd = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg_p = os.path.join(tmpd, "bot.json")
+with open(cfg_p, "w") as f:
+    json.dump({"token": "123:TEST", "owner_id": 111, "admins": [111], "admin_meta": {"111": {"role": "owner"}}, "invites": {}}, f)
+
+bot = mod.AngumBot(cfg_p, angum_bin="/bin/true")
+sent, edited, deleted, api_calls = [], [], [], []
+bot.tg.send_message = lambda cid, txt, reply_markup=None, parse_mode="HTML": (sent.append((cid, txt, reply_markup)), {"ok": True, "result": {"message_id": len(sent)}})[1]
+bot.tg.edit_message = lambda cid, mid, txt, reply_markup=None, parse_mode="HTML": (edited.append((cid, mid, txt, reply_markup)), {"ok": True})[1]
+bot.tg.delete_message = lambda cid, mid: (deleted.append((cid, mid)), {"ok": True})[1]
+bot.tg.answer_callback = lambda *a, **kw: {"ok": True}
+
+def fake_api(cmd, *args, timeout=60):
+    api_calls.append((cmd, args))
+    if cmd == "clients":
+        return {"ok": True, "clients": [
+            {"name": "alice", "tg_id": "777", "online": True, "paused": False, "traffic": {"total_bytes": 5368709120}},
+            {"name": "bob", "tg_id": "", "online": False, "paused": True, "traffic": {"total_bytes": 1048576}},
+        ]}
+    if cmd == "xray-info":
+        return {
+            "ok": True, "installed": True, "active": True, "version": "26.12.22",
+            "domain": "a.ex.org", "path": "/api/v2/secret-path-999",
+            "cdn_domain": "cdn.ex.org", "cdn_path": "/api/v2/edge-secret",
+            "origin_key": "TopSecretKey777", "origin_key_enabled": True,
+            "mode": "packet-up", "xmux": True, "fp": "chrome",
+            "cert_direct_msg": "действителен 82 дн.", "cert_cdn_msg": "действителен 60 дн.",
+            "clients_total": 2, "clients_online": 1, "clients_paused": 0,
+        }
+    if cmd == "xray-fp":
+        return {
+            "ok": True, "installed": True, "active": True, "version": "26.12.22",
+            "domain": "a.ex.org", "path": "/api/v2/secret-path-999",
+            "cdn_domain": "", "cdn_path": "", "origin_key": "", "origin_key_enabled": False,
+            "mode": "packet-up", "xmux": True, "fp": args[0],
+            "cert_direct_msg": "действителен 82 дн.", "cert_cdn_msg": "",
+            "clients_total": 2, "clients_online": 1, "clients_paused": 0,
+        }
+    if cmd == "sb-eng-info":
+        return {"ok": True, "singbox_version": "1.12", "urltest_interval": "60s", "urltest_tolerance": 100, "client_dns": "1.1.1.1", "srs_count": 13, "geoblock_domains": 1000, "torrent_block": True, "watchdog_active": True, "geo_autoupdate_active": True}
+    if cmd in ("watchdog-info", "watchdog-set"):
+        iv = int(args[1]) if (cmd == "watchdog-set" and len(args) > 1 and str(args[1]).isdigit()) else 2
+        return {
+            "ok": True, "active": True, "enabled": True, "interval_min": iv,
+            "daily_health_active": True, "last_run_ts": 1798731635,
+            "warp_enabled": True, "warp_window_bad": 1, "warp_window_len": 6,
+            "warp_cooldown_rem_min": 0, "fail_counters": {}, "last_health_score": 100,
+            "notifications_always_on": True, "recent_logs": ["Jan 01 12:00:00 vps angum-watchdog: OK"],
+        }
+    return {"ok": True}
+
+bot.angum.api = fake_api
+
+# 1. Client list buttons show online/paused icon + name ONLY (no traffic in parentheses!)
+_, cl_kb = bot.render_clients_page(111)
+cl_texts = [b["text"] for r in cl_kb["inline_keyboard"] for b in r]
+assert "🟢 alice" in cl_texts and "⏸ bob" in cl_texts, cl_texts
+assert not any("GiB" in t or "MiB" in t for t in cl_texts), cl_texts
+
+# 2. Client tapping 📖 Инструкции deletes user message and opens guides menu (no GitHub sync button!)
+sent.clear(); deleted.clear()
+bot.handle_message({"message_id": 55, "chat": {"type": "private", "id": 777}, "from": {"id": 777}, "text": "📖 Инструкции"})
+assert (777, 55) in deleted
+assert "Инструкции по подключению" in sent[-1][1]
+_, g_owner_kb = bot.render_guides_menu(back="home", is_owner=True)
+assert not any("gd:sync" in b.get("callback_data", "") for r in g_owner_kb["inline_keyboard"] for b in r)
+
+# 3. Xray menu hides secret path & X-Origin-Key value, displays TLS cert expiry & fp selector
+xr_txt, xr_kb = bot.render_xray_menu()
+assert "secret-path-999" not in xr_txt and "edge-secret" not in xr_txt and "TopSecretKey777" not in xr_txt, xr_txt
+assert "🟢 включена" in xr_txt and "действителен 82 дн." in xr_txt and "действителен 60 дн." in xr_txt, xr_txt
+assert "TLS fp: <b>chrome</b>" in xr_txt
+xr_cbs = [b["callback_data"] for r in xr_kb["inline_keyboard"] for b in r]
+assert "xr:fpm" in xr_cbs
+
+edited.clear()
+bot.handle_callback({"id": "c_fpm", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "xr:fpm"})
+fp_cbs = [b["callback_data"] for r in edited[-1][3]["inline_keyboard"] for b in r]
+assert set(["xr:fp:chrome", "xr:fp:firefox", "xr:fp:safari", "xr:fp:ios", "xr:fp:edge", "xr:fp:randomized"]).issubset(set(fp_cbs))
+bot.handle_callback({"id": "c_fp", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "xr:fp:firefox"})
+assert ("xray-fp", ("firefox",)) in api_calls
+
+# 4. Watchdog moved out of Sing-box Engineering into Maintenance -> Watchdog menu with interval & notifications always ON
+sbe_txt, sbe_kb = bot.render_sb_eng_menu()
+assert "Watchdog" not in sbe_txt
+assert not any("sbe:wd" in b["callback_data"] for r in sbe_kb["inline_keyboard"] for b in r)
+
+_, mnt_kb = bot.render_maintenance_menu()
+assert any(b["callback_data"] == "wd:menu" for r in mnt_kb["inline_keyboard"] for b in r)
+
+wd_txt, wd_kb = bot.render_watchdog_menu()
+assert "Всегда включены" in wd_txt and "100/100" in wd_txt and "1/6" in wd_txt, wd_txt
+wd_cbs = [b["callback_data"] for r in wd_kb["inline_keyboard"] for b in r]
+assert "wd:int" in wd_cbs and "wd:set:run" in wd_cbs and "wd:set:warp-reset" in wd_cbs
+
+edited.clear()
+bot.handle_callback({"id": "c_wdi", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 2}, "data": "wd:int"})
+int_cbs = [b["callback_data"] for r in edited[-1][3]["inline_keyboard"] for b in r]
+assert set(["wd:set:interval:1", "wd:set:interval:2", "wd:set:interval:5", "wd:set:interval:10"]).issubset(set(int_cbs))
+bot.handle_callback({"id": "c_wds", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 2}, "data": "wd:set:interval:5"})
+assert ("watchdog-set", ("interval", "5")) in api_calls
+
+# 5. TelegramAPI exposes set_my_commands & set_chat_menu_button for /start Menu button
+assert hasattr(bot.tg, "set_my_commands") and hasattr(bot.tg, "set_chat_menu_button")
+PY_BOT_4105
 }

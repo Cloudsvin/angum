@@ -2705,14 +2705,24 @@ _api_cmd_xray_info() {
         systemctl is-active --quiet angum-xray.service 2>/dev/null && active=1
         IFS='|' read -r tot on p <<< "$(get_xray_clients_counts)"
     fi
-    local xr_ver
+    local xr_ver cert_d_code="" cert_d_msg="" cert_c_code="" cert_c_msg=""
     xr_ver=$(get_resource_version "XRAY_VER" "")
+    if [ -n "${XRAY_DOMAIN:-}" ]; then
+        IFS='|' read -r cert_d_code cert_d_msg <<< "$(get_naive_cert_status "${XRAY_DOMAIN}")"
+    fi
+    if [ -n "${XRAY_CDN_DOMAIN:-}" ]; then
+        IFS='|' read -r cert_c_code cert_c_msg <<< "$(get_naive_cert_status "${XRAY_CDN_DOMAIN}")"
+    fi
     python3 - "$installed" "$active" "$has_caddy" "$xr_ver" \
         "${NAIVE_DOMAIN:-}" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" \
         "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_ORIGIN_KEY:-}" \
-        "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "$tot" "$on" "$p" << 'PY_XR_INFO'
-import json, sys
-(inst, act, hc, ver, nv_d, x_d, c_d, x_p, c_p, ok_k, mode, xmux, tot, on, p) = sys.argv[1:16]
+        "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "${XRAY_FP:-chrome}" "$tot" "$on" "$p" \
+        "$cert_d_code" "$cert_d_msg" "$cert_c_code" "$cert_c_msg" << 'PY_XR_INFO'
+import json, re, sys
+(inst, act, hc, ver, nv_d, x_d, c_d, x_p, c_p, ok_k, mode, xmux, fp, tot, on, p,
+ cd_code, cd_msg, cc_code, cc_msg) = sys.argv[1:21]
+def clean(s):
+    return re.sub(r"\x1b\[[0-9;]*m|\\033\[[0-9;]*m", "", s or "").strip()
 print(json.dumps({
     "ok": True,
     "installed": inst == "1",
@@ -2725,13 +2735,143 @@ print(json.dumps({
     "path": x_p,
     "cdn_path": c_p,
     "origin_key": ok_k,
+    "origin_key_enabled": bool(ok_k),
     "mode": mode or "packet-up",
     "xmux": (xmux.lower() not in ("off", "0", "false", "no")),
+    "fp": fp or "chrome",
+    "cert_direct_code": cd_code,
+    "cert_direct_msg": clean(cd_msg),
+    "cert_cdn_code": cc_code,
+    "cert_cdn_msg": clean(cc_msg),
     "clients_total": int(tot or 0),
     "clients_online": int(on or 0),
     "clients_paused": int(p or 0),
 }, ensure_ascii=False))
 PY_XR_INFO
+}
+
+_api_cmd_xray_fp() {
+    [ -f "$XRAY_CONF" ] || { _api_json_err "Xray не установлен"; return 1; }
+    local err_msg=""
+    if ! err_msg=$(_core_set_xray_fp "${1:-}" 2>&1 >/dev/null); then
+        _api_json_err "${err_msg:-Некорректный fingerprint}"
+        return 1
+    fi
+    _api_cmd_xray_info
+}
+
+_api_cmd_watchdog_info() {
+    load_settings 2>/dev/null || true
+    local wd_act=0 wd_en=0 dh_act=0 last_ts=0
+    systemctl is-active --quiet angum-watchdog.timer 2>/dev/null && wd_act=1
+    systemctl is-enabled --quiet angum-watchdog.timer 2>/dev/null && wd_en=1
+    systemctl is-active --quiet angum-health.timer 2>/dev/null && dh_act=1
+    [ -f /run/angum-watchdog-last.ts ] && last_ts=$(cat /run/angum-watchdog-last.ts 2>/dev/null || echo 0)
+    local next_tr="" last_tr=""
+    if command -v systemctl >/dev/null 2>&1; then
+        next_tr=$(systemctl show angum-watchdog.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)
+        last_tr=$(systemctl show angum-watchdog.timer -p LastTriggerUSec --value 2>/dev/null || true)
+    fi
+    local wd_logs=""
+    wd_logs=$(journalctl -t angum-watchdog -t angum-warp -n 10 --no-pager -o short 2>/dev/null | grep -v '^-- ' || true)
+    python3 - "$wd_act" "$wd_en" "${WATCHDOG_INTERVAL_MIN:-2}" "$dh_act" "$last_ts" "$next_tr" "$last_tr" "${WARP_ENABLED:-off}" "$wd_logs" "${ANGUM_HEALTH_CACHE:-/run/angum-health.cache.json}" << 'PY_WD_INFO'
+import json, os, sys, time
+(wd_act, wd_en, wd_int, dh_act, last_ts, next_tr, last_tr, warp_en, wd_logs, hc_p) = sys.argv[1:11]
+fail_dir = "/run/angum-watchdog-fails"
+fails = {}
+w_bad = 0
+w_len = 0
+if os.path.isdir(fail_dir):
+    for fn in sorted(os.listdir(fail_dir)):
+        fp = os.path.join(fail_dir, fn)
+        if not os.path.isfile(fp):
+            continue
+        try:
+            raw = open(fp, "r", encoding="utf-8", errors="ignore").read().strip()
+            if fn == "warp_window":
+                bits = "".join(ch for ch in raw if ch in "01")
+                w_len = len(bits)
+                w_bad = bits.count("1")
+            elif raw.isdigit() and int(raw) > 0:
+                fails[fn] = int(raw)
+        except Exception:
+            pass
+
+cd_rem = 0
+rp_p = "/run/angum-warp-reprobe.stamp"
+if os.path.isfile(rp_p):
+    try:
+        l_rp = int(open(rp_p).read().strip() or 0)
+        rem_s = 14400 - (int(time.time()) - l_rp)
+        if rem_s > 0:
+            cd_rem = (rem_s + 59) // 60
+    except Exception:
+        pass
+
+hc_score = None
+hc_ts = 0
+if hc_p and os.path.isfile(hc_p):
+    try:
+        hcd = json.load(open(hc_p, "r", encoding="utf-8"))
+        hc_score = hcd.get("score")
+        hc_ts = int(hcd.get("ts", 0) or 0)
+    except Exception:
+        pass
+
+logs_list = [ln.strip()[:140] for ln in (wd_logs or "").splitlines() if ln.strip()][-10:]
+print(json.dumps({
+    "ok": True,
+    "active": wd_act == "1",
+    "enabled": wd_en == "1",
+    "interval_min": int(wd_int) if str(wd_int).isdigit() else 2,
+    "daily_health_active": dh_act == "1",
+    "last_run_ts": int(last_ts) if str(last_ts).isdigit() else 0,
+    "next_trigger": next_tr,
+    "last_trigger": last_tr,
+    "warp_enabled": warp_en == "on",
+    "warp_window_bad": w_bad,
+    "warp_window_len": w_len,
+    "warp_cooldown_rem_min": cd_rem,
+    "fail_counters": fails,
+    "last_health_score": hc_score,
+    "last_health_ts": hc_ts,
+    "notifications_always_on": True,
+    "recent_logs": logs_list,
+}, ensure_ascii=False))
+PY_WD_INFO
+}
+
+_api_cmd_watchdog_set() {
+    local act="${1:-}" val="${2:-}"
+    load_settings 2>/dev/null || true
+    case "$act" in
+        on)  setup_ext_watchdog >/dev/null 2>&1 || true ;;
+        off) remove_ext_watchdog >/dev/null 2>&1 || true ;;
+        interval)
+            case "$val" in
+                1|2|5|10)
+                    WATCHDOG_INTERVAL_MIN="$val"
+                    save_settings
+                    systemctl is-active --quiet angum-watchdog.timer 2>/dev/null && setup_ext_watchdog >/dev/null 2>&1 || true
+                    ;;
+                *) _api_json_err "Допустимые интервалы: 1, 2, 5, 10 мин"; return 1 ;;
+            esac
+            ;;
+        run)
+            [ ! -x "$WATCHDOG_SCRIPT" ] && setup_ext_watchdog >/dev/null 2>&1 || true
+            "$WATCHDOG_SCRIPT" >/dev/null 2>&1 || true
+            ;;
+        warp-reset)
+            rm -f /run/angum-warp-reprobe.stamp /run/angum-watchdog-fails/warp /run/angum-watchdog-fails/warp_window 2>/dev/null || true
+            if [ "${WARP_ENABLED:-off}" = "on" ] && [ -s "$WARP_CONF" ]; then
+                reprobe_warp_endpoint >/dev/null 2>&1 || true
+            fi
+            ;;
+        daily-on)  setup_daily_health_timer >/dev/null 2>&1 || true ;;
+        daily-off) remove_daily_health_timer >/dev/null 2>&1 || true ;;
+        *) _api_json_err "allowed: on, off, interval, run, warp-reset, daily-on, daily-off"; return 1 ;;
+    esac
+    _api_cmd_watchdog_info
 }
 
 _api_cmd_xray_install() {
@@ -2956,6 +3096,9 @@ angum_api_dispatch() {
         naive-rebuild)          _api_cmd_naive_rebuild ;;
         naive-uninstall)        _api_cmd_naive_uninstall ;;
         xray-info)              _api_cmd_xray_info ;;
+        xray-fp)                _api_cmd_xray_fp "$@" ;;
+        watchdog-info)          _api_cmd_watchdog_info ;;
+        watchdog-set)           _api_cmd_watchdog_set "$@" ;;
         xray-install)           _api_cmd_xray_install "$@" ;;
         xray-domain)            _api_cmd_xray_domain "$@" ;;
         xray-cdn)               _api_cmd_xray_cdn "$@" ;;

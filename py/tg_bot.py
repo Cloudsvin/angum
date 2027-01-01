@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.10.4)
+Angum Telegram Bot — Zero-Dependency Python 3 Management Bot (v4.10.5)
 Modes:
   --pair --token <TOKEN> [--mode owner|admin] [--timeout 180] [--config /opt/angum/bot.json]
   --run [--config /opt/angum/bot.json]
@@ -350,6 +350,12 @@ class TelegramAPI:
 
     def delete_webhook(self) -> dict:
         return self.call("deleteWebhook", {"drop_pending_updates": False}, timeout=10)
+
+    def set_my_commands(self, commands: list) -> dict:
+        return self.call("setMyCommands", {"commands": commands}, timeout=10)
+
+    def set_chat_menu_button(self, menu_button: dict) -> dict:
+        return self.call("setChatMenuButton", {"menu_button": menu_button}, timeout=10)
 
     def get_updates(self, offset: int = 0, timeout: int = 25) -> dict:
         params = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
@@ -946,13 +952,13 @@ class AngumBot:
 
     BTN_MAIN_MENU = "🏠 Главное меню"
     BTN_MY_PROFILE = "👤 Мой профиль"
-    BTN_NO_CONN = "🛠 Нет связи?"
+    BTN_GUIDES = "📖 Инструкции"
 
     def bottom_reply_kb(self, uid: int) -> dict:
         if self.is_admin(uid):
             rows = [[{"text": self.BTN_MAIN_MENU}, {"text": self.BTN_MY_PROFILE}]]
         else:
-            rows = [[{"text": self.BTN_MY_PROFILE}, {"text": self.BTN_NO_CONN}]]
+            rows = [[{"text": self.BTN_MY_PROFILE}, {"text": self.BTN_GUIDES}]]
         return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
 
     def ensure_bottom_menu(self, uid: int, force: bool = False) -> None:
@@ -1045,7 +1051,7 @@ class AngumBot:
             )
             return txt, self.main_menu_kb(uid)
 
-        ver = html.escape(str(d.get("version") or "v4.10.4"))
+        ver = html.escape(str(d.get("version") or "v4.10.5"))
         p = d.get("protocols", {})
         awg = p.get("awg", {})
         nv = p.get("naive", {})
@@ -1168,8 +1174,7 @@ class AngumBot:
         row = []
         for c in chunk:
             icon = "⏸" if c.get("paused") else ("🟢" if c.get("online") else "⚪")
-            tr_tot = fmt_bytes(c.get("traffic", {}).get("total_bytes", 0))
-            btn = {"text": f"{icon} {c['name']} ({tr_tot})", "callback_data": f"c:v:{c['name']}"}
+            btn = {"text": f"{icon} {c['name']}", "callback_data": f"c:v:{c['name']}"}
             row.append(btn)
             if len(row) == 2:
                 kb.append(row)
@@ -1336,8 +1341,6 @@ class AngumBot:
             [{"text": lbl, "callback_data": f"gd:show:{key}:{back}"}]
             for key, lbl, _ in GUIDE_PLATFORMS
         ]
-        if is_owner:
-            kb.append([{"text": "🔄 Обновить инструкции с GitHub", "callback_data": f"gd:sync:{back}"}])
         back_cb = "me:home" if back == "me" else "m:home"
         kb.append([{"text": "⬅️ Назад", "callback_data": back_cb}])
         return "\n".join(lines), {"inline_keyboard": kb}
@@ -1350,7 +1353,7 @@ class AngumBot:
                 platform,
                 cache_dir=cache_dir,
                 bundled_dir=bundled_dir,
-                max_age_sec=0 if force_remote else 3600,
+                max_age_sec=0 if force_remote else 259200,
                 allow_remote=True,
             )
             txt = markdown_to_telegram_html(md) if md else "❌ Инструкция для этой платформы пока не найдена."
@@ -1530,24 +1533,30 @@ class AngumBot:
         st = "🟢 РАБОТАЕТ" if d.get("active") else "🔴 ОСТАНОВЛЕН"
         ver = html.escape(str(d.get("version") or "—"))
         dom = html.escape(str(d.get("domain") or "—"))
-        path = html.escape(str(d.get("path") or "—"))
         cdn_d = str(d.get("cdn_domain") or "")
-        cdn_p = str(d.get("cdn_path") or "")
-        cdn_line = f"<code>{html.escape(cdn_d)}</code> (<code>{html.escape(cdn_p)}</code>)" if cdn_d else "<i>не задан</i>"
-        okey = str(d.get("origin_key") or "")
-        okey_line = f"🟢 <code>{html.escape(okey)}</code>" if okey else "⚪ отключён"
+        cdn_line = f"<code>{html.escape(cdn_d)}</code>" if cdn_d else "<i>не задан</i>"
+        okey_on = bool(d.get("origin_key_enabled") if "origin_key_enabled" in d else d.get("origin_key"))
+        okey_line = "🟢 включена" if okey_on else "⚪ отключена"
         mode = html.escape(str(d.get("mode") or "packet-up"))
         xmux = "🟢 ВКЛ" if d.get("xmux", True) else "🟡 ВЫКЛ"
+        fp = html.escape(str(d.get("fp") or "chrome"))
+        cert_d = strip_ansi(str(d.get("cert_direct_msg") or "—"))
+        cert_c = strip_ansi(str(d.get("cert_cdn_msg") or ""))
 
         lines = [
             f"🛰 <b>Настройки Xray (VLESS + XHTTP)</b> (<code>{ver}</code>)\n",
             f"Статус: <b>{st}</b>",
-            f"Субдомен Direct: <code>{dom}</code> (<code>{path}</code>)",
+            f"Субдомен Direct: <code>{dom}</code>",
+            f"TLS Direct: <code>{html.escape(cert_d)}</code>",
             f"Субдомен CDN: {cdn_line}",
-            f"Защита X-Origin-Key: {okey_line}",
-            f"Режим Direct: <b>{mode}</b> · xmux: <b>{xmux}</b>",
-            f"Клиенты: <b>{d.get('clients_total', 0)}</b> (онлайн: {d.get('clients_online', 0)}, пауза: {d.get('clients_paused', 0)})",
         ]
+        if cdn_d and cert_c:
+            lines.append(f"TLS CDN: <code>{html.escape(cert_c)}</code>")
+        lines.extend([
+            f"Защита X-Origin-Key: <b>{okey_line}</b>",
+            f"Режим Direct: <b>{mode}</b> · xmux: <b>{xmux}</b> · TLS fp: <b>{fp}</b>",
+            f"Клиенты: <b>{d.get('clients_total', 0)}</b> (онлайн: {d.get('clients_online', 0)}, пауза: {d.get('clients_paused', 0)})",
+        ])
         next_mode = "auto" if mode == "packet-up" else "packet-up"
         kb = [
             [{"text": "✏️ Субдомен Direct", "callback_data": "xr:dom"},
@@ -1556,12 +1565,13 @@ class AngumBot:
              {"text": "🔓 Убрать Key", "callback_data": "xr:ok:off"}],
             [{"text": f"🔀 Режим: {mode} → {next_mode}", "callback_data": f"xr:mode:{next_mode}"},
              {"text": "🧩 xmux Вкл/Выкл", "callback_data": "xr:xmux"}],
-            [{"text": "🔄 Ротация путей", "callback_data": "xr:rot"},
-             {"text": "🎭 Пересобрать заглушки", "callback_data": "xr:dec"}],
-            [{"text": "🔁 Перезапуск Xray", "callback_data": "xr:rst"},
-             {"text": "⬆️ Обновить Xray-core", "callback_data": "xr:upd"}],
-            [{"text": "🔄 Обновить", "callback_data": "xr:menu"},
+            [{"text": f"🌐 Имитация TLS: {fp}", "callback_data": "xr:fpm"},
+             {"text": "🔄 Ротация путей", "callback_data": "xr:rot"}],
+            [{"text": "🎭 Пересобрать заглушки", "callback_data": "xr:dec"},
+             {"text": "🔁 Перезапуск Xray", "callback_data": "xr:rst"}],
+            [{"text": "⬆️ Обновить Xray-core", "callback_data": "xr:upd"},
              {"text": "🗑 Удалить Xray", "callback_data": "xr:delq"}],
+            [{"text": "🔄 Обновить", "callback_data": "xr:menu"}],
         ]
         return "\n".join(lines), {"inline_keyboard": kb}
 
@@ -1776,7 +1786,6 @@ class AngumBot:
                 "inline_keyboard": [[{"text": "⬅️ Конструктор", "callback_data": "rt:show"}]]
             }
         bt = d.get("torrent_block", True)
-        wd = d.get("watchdog_active", False)
         geo = d.get("geo_autoupdate_active", False)
         lines = [
             f"🛠 <b>Инженерные настройки Sing-box</b> (<code>{html.escape(str(d.get('singbox_version') or ''))}</code>)\n",
@@ -1784,7 +1793,6 @@ class AngumBot:
             f"DNS клиентов: <code>{html.escape(str(d.get('client_dns', '')))}</code>",
             f"Geo-базы: <b>{d.get('srs_count', 0)}</b> .srs | GeoBlock: <b>{d.get('geoblock_domains', 0)}</b> доменов",
             f"Блокировка торрентов: <b>{'🟢 ВКЛ' if bt else '🟡 ВЫКЛ'}</b>",
-            f"Watchdog туннелей: <b>{'🟢 ВКЛ' if wd else '🟡 ВЫКЛ'}</b>",
             f"Автообновление Geo: <b>{'🟢 ВКЛ' if geo else '🟡 ВЫКЛ'}</b>",
         ]
         kb = [
@@ -1792,10 +1800,9 @@ class AngumBot:
              {"text": "🧭 DNS клиентов", "callback_data": "sbe:dns"}],
             [{"text": "🌍 Обновить Geo сейчас", "callback_data": "sbe:geou"},
              {"text": f"📆 Авто-Geo: {'Выкл' if geo else 'Вкл'}", "callback_data": f"sbe:geoa:{'off' if geo else 'on'}"}],
-            [{"text": f"🛡 Watchdog: {'Выкл' if wd else 'Вкл'}", "callback_data": f"sbe:wd:{'off' if wd else 'on'}"},
-             {"text": f"🚫 Торренты: {'Выкл' if bt else 'Вкл'}", "callback_data": f"sbe:bt:{'off' if bt else 'on'}"}],
-            [{"text": "🔁 Рестарт Sing-box", "callback_data": "sbe:rst"},
-             {"text": "⬅️ Конструктор", "callback_data": "rt:show"}],
+            [{"text": f"🚫 Торренты: {'Выкл' if bt else 'Вкл'}", "callback_data": f"sbe:bt:{'off' if bt else 'on'}"},
+             {"text": "🔁 Рестарт Sing-box", "callback_data": "sbe:rst"}],
+            [{"text": "⬅️ Конструктор", "callback_data": "rt:show"}],
         ]
         return "\n".join(lines), {"inline_keyboard": kb}
 
@@ -1905,11 +1912,12 @@ class AngumBot:
         kb = {
             "inline_keyboard": [
                 [{"text": "🩺 Здоровье и автофикс", "callback_data": "m:diag"},
-                 {"text": "💾 Бэкапы", "callback_data": "bkp:menu"}],
-                [{"text": "⬆️ Обновления компонентов", "callback_data": "upd:menu"},
-                 {"text": "📜 Логи служб", "callback_data": "log:menu"}],
-                [{"text": "🛡 Защита VPS (SSH/F2B)", "callback_data": "vps:menu"},
+                 {"text": "🐕 Watchdog", "callback_data": "wd:menu"}],
+                [{"text": "💾 Бэкапы", "callback_data": "bkp:menu"},
+                 {"text": "⬆️ Обновления", "callback_data": "upd:menu"}],
+                [{"text": "📜 Логи служб", "callback_data": "log:menu"},
                  {"text": "🔒 Анти-шеринг", "callback_data": "shr:menu"}],
+                [{"text": "🛡 Защита VPS (SSH/F2B)", "callback_data": "vps:menu"}],
                 spd_row,
                 [{"text": "📢 Написать клиентам", "callback_data": "bc:menu"},
                  {"text": "📋 Журнал аудита", "callback_data": "aud:view:20"}],
@@ -1918,6 +1926,61 @@ class AngumBot:
             ]
         }
         return txt, kb
+
+
+    def render_watchdog_menu(self, data: dict = None):
+        d = data or self.angum.api("watchdog-info")
+        if not d.get("ok"):
+            return f"❌ Ошибка: <code>{html.escape(str(d.get('error', '')))}</code>", {
+                "inline_keyboard": [[{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}]]
+            }
+        act = bool(d.get("active"))
+        wd_int = int(d.get("interval_min", 2) or 2)
+        dh_act = bool(d.get("daily_health_active"))
+        last_ts = int(d.get("last_run_ts", 0) or 0)
+        last_s = fmt_audit_ts(last_ts) if last_ts > 0 else "ещё не запускался"
+        hc_sc = d.get("last_health_score")
+        hc_str = f"{hc_sc}/100" if hc_sc is not None else "нет данных"
+        w_bad = int(d.get("warp_window_bad", 0) or 0)
+        w_len = int(d.get("warp_window_len", 0) or 0)
+        w_cd = int(d.get("warp_cooldown_rem_min", 0) or 0)
+        fails = d.get("fail_counters") or {}
+        logs = d.get("recent_logs") or []
+
+        lines = [
+            "🐕 <b>Watchdog — мониторинг и обслуживание служб</b>\n",
+            f"Статус: <b>{'🟢 АКТИВЕН' if act else '🟡 ОТКЛЮЧЕН'}</b> (интервал: <b>{wd_int} мин</b>)",
+            f"Последний прогон: <code>{html.escape(last_s)}</code>",
+            f"Суточный авточек: <b>{'🟢 ВКЛ' if dh_act else '🟡 ВЫКЛ'}</b> · оценка: <b>{html.escape(hc_str)}</b>",
+            "Уведомления в Telegram: <b>🟢 Всегда включены</b>",
+        ]
+        if d.get("warp_enabled"):
+            w_line = f"Окно WARP: <b>{w_bad}/{w_len}</b> плохих проб" if w_len > 0 else "Окно WARP: <b>чисто</b>"
+            if w_cd > 0:
+                w_line += f" (кулдаун {w_cd} мин)"
+            lines.append(w_line)
+        if fails:
+            f_str = ", ".join(f"{html.escape(str(k))}={v}" for k, v in list(fails.items())[:5])
+            lines.append(f"Счётчики сбоев: <code>{f_str}</code>")
+        else:
+            lines.append("Счётчики сбоев: <b>0 (всё в норме)</b>")
+
+        lines.append("\n<b>Последние события (Watchdog / WARP):</b>")
+        if logs:
+            lines.append("<pre>" + html.escape("\n".join(logs[-6:]))[:1200] + "</pre>")
+        else:
+            lines.append("<i>Сбоев и перезапусков не зафиксировано.</i>")
+
+        kb = [
+            [{"text": f"🐕 Watchdog: {'Выключить' if act else 'Включить'}", "callback_data": f"wd:set:{'off' if act else 'on'}"},
+             {"text": f"⏱ Интервал: {wd_int} мин", "callback_data": "wd:int"}],
+            [{"text": "▶️ Проверить сейчас", "callback_data": "wd:set:run"},
+             {"text": "🔄 Переподобрать WARP", "callback_data": "wd:set:warp-reset"}],
+            [{"text": f"🩺 Авточек 24ч: {'Выкл' if dh_act else 'Вкл'}", "callback_data": f"wd:set:{'daily-off' if dh_act else 'daily-on'}"},
+             {"text": "🔄 Обновить", "callback_data": "wd:menu"}],
+            [{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}],
+        ]
+        return "\n".join(lines), {"inline_keyboard": kb}
 
     def render_health_summary(self, data: dict):
         if not isinstance(data, dict) or not data.get("ok"):
@@ -2514,17 +2577,13 @@ class AngumBot:
 
         my_clients = self.get_clients_for_tg_user(uid)
         if my_clients:
-            if text in (self.BTN_MY_PROFILE, self.BTN_NO_CONN) and user_mid:
+            if text in (self.BTN_MY_PROFILE, self.BTN_GUIDES) and user_mid:
                 self.tg.delete_message(uid, user_mid)
             self.clear_ephemeral(uid)
             self.ensure_bottom_menu(uid, force=text.startswith("/start"))
-            if text == self.BTN_NO_CONN:
-                if len(my_clients) == 1:
-                    h_txt, h_kb = self.render_client_help_panel(my_clients[0]["name"], viewer_is_admin=False)
-                    self.tg.send_message(uid, h_txt, reply_markup=h_kb)
-                else:
-                    kb_h = [[{"text": f"🛠 {c['name']}", "callback_data": f"me:help:{c['name']}"}] for c in sorted(my_clients, key=lambda x: str(x.get("name", "")).lower())]
-                    self.tg.send_message(uid, "🛠 <b>Нет связи?</b>\nВыберите профиль для диагностики:", reply_markup={"inline_keyboard": kb_h})
+            if text == self.BTN_GUIDES:
+                g_txt, g_kb = self.render_guides_menu(back="me", is_owner=False)
+                self.tg.send_message(uid, g_txt, reply_markup=g_kb)
                 return
             txt, kb = self.render_my_profile_view(uid)
             self.tg.send_message(uid, txt, reply_markup=kb)
@@ -3739,6 +3798,34 @@ class AngumBot:
                 res = self.angum.api("xray-xmux", "toggle")
                 txt, kb = self.render_xray_menu(res if res.get("ok") else None)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "fpm":
+                d_xr = self.angum.api("xray-info")
+                cur_fp = str(d_xr.get("fp") or "chrome")
+                fps = ["chrome", "firefox", "safari", "ios", "edge", "randomized"]
+                fp_kb = []
+                row = []
+                for f_item in fps:
+                    lbl = f"✅ {f_item}" if f_item == cur_fp else f_item
+                    row.append({"text": lbl, "callback_data": f"xr:fp:{f_item}"})
+                    if len(row) == 3:
+                        fp_kb.append(row)
+                        row = []
+                if row:
+                    fp_kb.append(row)
+                fp_kb.append([{"text": "⬅️ Назад к Xray", "callback_data": "xr:menu"}])
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    f"🌐 <b>Имитация браузера TLS-рукопожатия (uTLS fp)</b>\n\n"
+                    f"Текущее значение: <b>{html.escape(cur_fp)}</b>\n"
+                    "После выбора все клиентские подписки обновятся автоматически:",
+                    reply_markup={"inline_keyboard": fp_kb},
+                )
+            elif act == "fp" and len(parts) > 2:
+                res = self.angum.api("xray-fp", parts[2])
+                self.log_audit(uid, "xray_fp", detail=parts[2])
+                txt, kb = self.render_xray_menu(res if res.get("ok") else None)
+                pref = f"🌐 Имитация TLS обновлена: <b>{html.escape(parts[2])}</b> (подписки пересобраны).\n\n" if res.get("ok") else f"❌ {html.escape(str(res.get('error', '')))}\n\n"
+                self.tg.edit_message(chat_id, msg_id, pref + txt, reply_markup=kb)
             elif act == "rot":
                 kb_rot = {
                     "inline_keyboard": [
@@ -4193,6 +4280,35 @@ class AngumBot:
             elif act == "reb":
                 self.angum.api("reboot")
                 self.tg.edit_message(chat_id, msg_id, "🔄 <b>Команда перезагрузки VPS отправлена!</b>\nСервер вернётся онлайн через 30–60 секунд.", reply_markup={"inline_keyboard": []})
+
+        elif data.startswith("wd:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else "menu"
+            if act == "menu":
+                txt, kb = self.render_watchdog_menu()
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
+            elif act == "int":
+                d_w = self.angum.api("watchdog-info")
+                cur_i = int(d_w.get("interval_min", 2) or 2)
+                row = []
+                for m_v in (1, 2, 5, 10):
+                    lbl = f"✅ {m_v} мин" if m_v == cur_i else f"{m_v} мин"
+                    row.append({"text": lbl, "callback_data": f"wd:set:interval:{m_v}"})
+                kb_i = {"inline_keyboard": [row, [{"text": "⬅️ Назад к Watchdog", "callback_data": "wd:menu"}]]}
+                self.tg.edit_message(
+                    chat_id, msg_id,
+                    f"⏱ <b>Интервал проверки Watchdog</b>\n\nТекущий: <b>{cur_i} мин</b>. Выберите новый интервал:",
+                    reply_markup=kb_i,
+                )
+            elif act == "set" and len(parts) > 2:
+                s_act = parts[2]
+                s_val = parts[3] if len(parts) > 3 else ""
+                if s_act in ("run", "warp-reset"):
+                    self.tg.edit_message(chat_id, msg_id, "⏳ <i>Выполняется проверка Watchdog...</i>")
+                res = self.angum.api("watchdog-set", s_act, *([s_val] if s_val else []), timeout=180)
+                self.log_audit(uid, f"watchdog_{s_act}", detail=s_val or "ok")
+                txt, kb = self.render_watchdog_menu(res if res.get("ok") else None)
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
 
         elif data.startswith("upd:"):
             parts = data.split(":")
@@ -4669,10 +4785,40 @@ class AngumBot:
         signal.signal(signal.SIGINT, _stop)
 
         self.tg.delete_webhook()
+        try:
+            self.tg.set_my_commands([{"command": "start", "description": "Главное меню"}])
+            self.tg.set_chat_menu_button({"type": "commands"})
+        except Exception:
+            pass
+
+        last_guides_sync = 0.0
+        guides_cache_dir = os.path.join(os.path.dirname(self.config_path) or "/opt/angum", "guides")
+        guides_stamp = os.path.join(guides_cache_dir, ".last_bg_sync")
+        if os.path.isfile(guides_stamp):
+            try:
+                last_guides_sync = float(open(guides_stamp).read().strip() or 0)
+            except Exception:
+                last_guides_sync = 0.0
+
+        def _bg_sync_guides():
+            if not sync_guides_from_github:
+                return
+            try:
+                sync_guides_from_github(guides_cache_dir)
+                os.makedirs(guides_cache_dir, exist_ok=True)
+                with open(guides_stamp, "w", encoding="utf-8") as sf:
+                    sf.write(str(int(time.time())))
+            except Exception:
+                pass
+
         offset = 0
         backoff = 2
         with ThreadPoolExecutor(max_workers=6, thread_name_prefix="angum-bot") as pool:
             while self.running:
+                now_m = time.time()
+                if sync_guides_from_github and (now_m - last_guides_sync) >= 259200:
+                    last_guides_sync = now_m
+                    pool.submit(_bg_sync_guides)
                 res = self.tg.get_updates(offset=offset, timeout=25)
                 if not res.get("ok"):
                     time.sleep(backoff)

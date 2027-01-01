@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Angum Audit Log (audit.jsonl) helper (v4.10.4)."""
+"""Angum Audit Log (audit.jsonl) helper (v4.10.5)."""
 
 from __future__ import annotations
 
