@@ -359,7 +359,7 @@ assert "Заглушка" not in o_txt and "заглуш" not in o_txt.lower(), 
 assert "IP 1:" in o_txt and "IP 2:" in o_txt and "Клиенты:" in o_txt
 o_cbs = [b["callback_data"] for row in o_kw["reply_markup"]["inline_keyboard"] for b in row]
 assert "new:start" not in o_cbs
-for must in ("cl:0", "awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "mnt:menu", "gd:menu:home", "adm:menu", "m:home"):
+for must in ("cl:0", "awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "mnt:menu", "adm:menu", "m:home"):
     assert "m:stats" not in o_cbs
     assert must in o_cbs, f"Missing Owner button {must}"
 
@@ -368,7 +368,7 @@ sent.clear()
 bot.handle_message({"chat": {"id": 222, "type": "private"}, "from": {"id": 222}, "text": "/start"})
 _, _, a_txt, a_kw = sent[-1]
 a_cbs = [b["callback_data"] for row in a_kw["reply_markup"]["inline_keyboard"] for b in row]
-assert a_cbs == ["cl:0", "gd:menu:home", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
+assert a_cbs == ["cl:0", "rst:menu", "m:home"], f"Unexpected Admin buttons: {a_cbs}"
 
 # 3. Admin blocked from Owner-only sections, allowed to Restart
 for forbidden in ("awg:menu", "nv:menu", "xr:menu", "of:menu", "rt:show", "sbe:menu", "tun:menu", "st:menu", "bkp:menu", "m:diag", "mnt:menu", "upd:menu", "log:menu", "vps:menu", "adm:menu", "cl:delallq", "spd:menu"):
@@ -776,7 +776,7 @@ assert len(admin_alerts) == 0
 assert not any("qrm" in b.get("callback_data", "") or ":conf:" in b.get("callback_data", "") for r in kb_o["inline_keyboard"] for b in r)
 card_me, kb_me = bot.render_client_card("pixel", for_client_self=True)
 me_cbs = [b["callback_data"] for r in kb_me["inline_keyboard"] for b in r]
-assert "me:links:pixel" in me_cbs and "gd:menu:me" in me_cbs
+assert "me:links:pixel" in me_cbs and "gd:menu:me" not in me_cbs
 assert not any("qrm" in c or ":conf:" in c for c in me_cbs), f"Unexpected qrm/conf in client menu: {me_cbs}"
 
 client_obj["openflux_uri"] = "openflux://test-secret-uri"

@@ -415,7 +415,7 @@ assert "XHTTP CDN - cdn.example.org" in frags
 incy_lines = base64.b64decode(open(os.path.join(td, "incy.txt")).read().strip()).decode("utf-8").splitlines()
 incy_frags = [urllib.parse.unquote(l.split("#", 1)[1]) for l in incy_lines if "#" in l]
 assert "XHTTP - api.example.org" in incy_frags
-assert "AWG - 1.2.3.4" in incy_frags
+assert "AWG - main.example.org" in incy_frags
 
 assert "karing://install-config?url=" in open(os.path.join(td, "open-karing.html"), encoding="utf-8").read()
 assert "throne://addsub/" in open(os.path.join(td, "open-throne.html"), encoding="utf-8").read()

@@ -10,8 +10,13 @@ ARCHIVE_NAME="angum-${TAG}.tar.gz"
 mkdir -p "$OUT_DIR"
 rm -f "${OUT_DIR}/${ARCHIVE_NAME}" "${OUT_DIR}/SHA256SUMS"
 
-# Preflight before packaging
+# Preflight & L1 Simulation Release Gate before packaging
 "$ROOT_DIR/scripts/preflight-check.sh" "$ROOT_DIR"
+if [ ! -f "$ROOT_DIR/scripts/angum-sim.py" ]; then
+    echo "[FAIL] Missing simulation runner: $ROOT_DIR/scripts/angum-sim.py" >&2
+    exit 1
+fi
+python3 "$ROOT_DIR/scripts/angum-sim.py" --root "$ROOT_DIR" --level l1 --skip-preflight
 
 STAGE_DIR=$(mktemp -d "/tmp/angum-release-build.XXXXXX")
 trap 'rm -rf "$STAGE_DIR"' EXIT
