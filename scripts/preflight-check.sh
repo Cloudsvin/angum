@@ -105,6 +105,37 @@ if ! grep -q 'AMNEZIA_PPA_FPR="75C9DD72C799870E310542E24166F2C257290828"' "$ROOT
     exit 1
 fi
 
+echo "[5b/6] Checking TUI menu item line widths (<= 57 chars)..."
+python3 - "$ROOT_DIR" << 'PY_TUI_W'
+import glob, os, re, sys
+root = sys.argv[1]
+ansi_re = re.compile(r"\$\{(?:RED|GREEN|YELLOW|CYAN|NC|BLUE|BOLD|GRAY|MAGENTA)\}|\\033\[[0-9;]*m")
+var_re = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*")
+files = [os.path.join(root, "angum.sh")] + sorted(glob.glob(os.path.join(root, "lib", "*.sh")))
+bad = []
+for fp in files:
+    rel = os.path.relpath(fp, root)
+    in_hd = False
+    for idx, ln in enumerate(open(fp, encoding="utf-8"), 1):
+        if "<< 'PY" in ln or "<<'PY" in ln or "<< 'GO_" in ln or "<< 'EOF" in ln:
+            in_hd = True
+        if in_hd:
+            if re.match(r"^(PY_|GO_|EOF)", ln.strip()):
+                in_hd = False
+            continue
+        m = re.match(r'^\s*echo(?:\s+-e)?\s+"([^"]+)"', ln)
+        if not m:
+            continue
+        clean = ansi_re.sub("", m.group(1)).replace("\\n", "")
+        if re.match(r'^\s*\d+\.\s+', clean):
+            vis = var_re.sub("XXXXX", clean)
+            if len(vis) > 57:
+                bad.append(f"{rel}:{idx} ({len(vis)}): {clean}")
+if bad:
+    sys.stderr.write("[FAIL] TUI menu items > 57 chars:\n  " + "\n  ".join(bad) + "\n")
+    sys.exit(1)
+PY_TUI_W
+
 echo "[6/6] Testing modular source load (ANGUM_TESTING=1)..."
 bash -c 'ANGUM_TESTING=1 source "$1" && declare -F validate_obfuscation_params _verify_amnezia_ppa_key_fpr _ensure_ufw_ssh_ports_allowed _vps_setup_ipopts_guard self_update_angum rollback_angum deploy_nginx_decoy angum_api_dispatch _angum_emit_event telegram_bot_menu install_telegram_bot ensure_client_routing_rules _awg_detect_cps_preset_name install_xray_server xray_server_menu rebuild_xray_config deploy_xray_decoys >/dev/null' _ "$ROOT_DIR/angum.sh"
 

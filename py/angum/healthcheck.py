@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Angum Unified Deep Server Healthcheck Engine (v4.10.3).
+"""Angum Unified Deep Server Healthcheck Engine (v4.10.4).
 
 Single comprehensive E2E self-check across 6 infrastructure layers with:
   - Structured JSON output + deduplicated, dependency-ordered `fix_plan`
@@ -37,6 +37,7 @@ FIX_CATALOG: dict[str, tuple[int, str, str, str]] = {
     "unit_naive":           (25, "Обновить systemd-юнит angum-naive (TimeoutStopSec)",  "seamless", "без разрыва"),
     "unit_xray":            (26, "Обновить systemd-юнит angum-xray (StartLimit=0)",     "seamless", "без разрыва"),
     "caddy_contract":       (30, "Пересобрать Caddyfile (grace_period 5s, TLS reload)", "seamless", "без разрыва"),
+    "naive_rebuild":        (32, "Пересобрать angum-naive (поддержка трекинга IP)",   "restart",  "пересборка 1–3 мин"),
     "xray_tff":             (35, "Включить trustedXForwardedFor в Xray + рестарт Xray", "restart",  "рестарт Xray"),
     "watchdog_update":      (40, "Обновить Watchdog (v3: Caddy/Xray/Nginx + WARP)",     "seamless", "без разрыва"),
     "traffic_flush_update": (45, "Обновить traffic_flush.sh (v5 + IP Xray + портал)",       "seamless", "без разрыва"),
@@ -890,6 +891,31 @@ def _check_protocols(ctx: dict, deep: bool) -> dict:
         up_ok = _port_listening(tcp_ss, 10881, "127.0.0.1")
         lb.add("naive_up", "Связка NaiveProxy -> Sing-box (:10881)", "ok" if up_ok else "fail", "порт 10881 доступен" if up_ok else "127.0.0.1:10881 не отвечает", fix_id="singbox_restart")
 
+        nv_bin = ctx.get("naive_bin", "/usr/local/bin/angum-naive")
+        if os.path.isfile(nv_bin):
+            has_ip_sym = False
+            try:
+                with open(nv_bin, "rb") as bf:
+                    raw_b = bf.read()
+                has_ip_sym = (b"touchIP" in raw_b) or (b"recentIPs" in raw_b)
+            except Exception:
+                has_ip_sym = False
+            if not has_ip_sym:
+                lb.add("naive_ip_tracking", "Трекинг IP NaiveProxy (анти-шеринг)", "warn", "устаревший бинарник angum-naive без touchIP — требуется пересборка", fix_id="naive_rebuild")
+            else:
+                nv_st_p = ctx.get("naive_stats_file", "/run/angum-naive-stats.json")
+                st_detail = "поддержка IP в бинарнике активна"
+                if os.path.isfile(nv_st_p):
+                    try:
+                        ns_d = _read_json(nv_st_p)
+                        users_d = ns_d.get("users") or {}
+                        ips_cnt = sum(1 for u, r in users_d.items() if isinstance(r, dict) and r.get("ips"))
+                        if ips_cnt > 0:
+                            st_detail = f"активен (IP фиксируются для {ips_cnt} кл.)"
+                    except Exception:
+                        pass
+                lb.add("naive_ip_tracking", "Трекинг IP NaiveProxy (анти-шеринг)", "ok", st_detail)
+
         if deep and nv_up and naive_dom and _which("curl"):
             rc, out, err = _run([
                 "curl", "-sk", "--http2",
@@ -1141,12 +1167,8 @@ def _check_subs(ctx: dict, deep: bool) -> dict:
         tid = str((m or {}).get("tg_id", "") or "").strip()
         if tid:
             tg_map.setdefault(tid, []).append(cname)
-    dup_tg = {k: v for k, v in tg_map.items() if len(v) > 1}
-    if dup_tg:
-        sample = ", ".join(f"{k}:{'/'.join(v)}" for k, v in list(dup_tg.items())[:2])
-        lb.add("tg_1to1", "Привязка Telegram 1-к-1", "warn", f"дубликаты TG ID ({sample})")
-    else:
-        lb.add("tg_1to1", "Привязка Telegram 1-к-1", "ok", f"нарушений нет (привязано: {len(tg_map)})")
+    total_bound = sum(len(v) for v in tg_map.values())
+    lb.add("tg_1to1", "Привязки Telegram", "ok", f"профилей: {total_bound} (аккаунтов: {len(tg_map)})")
 
     wg_clients: set[str] = set()
     paused_clients: set[str] = set()
@@ -1403,7 +1425,7 @@ def _build_fix_plan(layers: list[dict]) -> list[dict]:
     ]
 
 
-def run_healthcheck(mode: str = "deep", version: str = "v4.10.3") -> dict:
+def run_healthcheck(mode: str = "deep", version: str = "v4.10.4") -> dict:
     t0 = time.monotonic()
     deep = (mode != "quick")
     workdir = _env("ANGUM_WORKDIR", "/opt/angum")
@@ -1425,6 +1447,8 @@ def run_healthcheck(mode: str = "deep", version: str = "v4.10.3") -> dict:
         "naive_bin": _env("ANGUM_NAIVE_BIN", "/usr/local/bin/angum-naive"),
         "naive_svc": _env("ANGUM_NAIVE_SVC", "/etc/systemd/system/angum-naive.service"),
         "naive_admin_sock": _env("ANGUM_NAIVE_ADMIN_SOCK", "/run/angum-naive.sock"),
+        "naive_stats_file": _env("ANGUM_NAIVE_STATS_FILE", "/run/angum-naive-stats.json"),
+        "health_cache": _env("ANGUM_HEALTH_CACHE", "/run/angum-health.cache.json"),
         "cert_store": _env("ANGUM_NAIVE_CERT_STORE", "/var/lib/angum-certs"),
         "xray_conf": _env("ANGUM_XRAY_CONF", os.path.join(workdir, "xray", "config.json")),
         "xray_bin": _env("ANGUM_XRAY_BIN", os.path.join(workdir, "xray", "xray")),
@@ -1469,6 +1493,43 @@ def run_healthcheck(mode: str = "deep", version: str = "v4.10.3") -> dict:
     overall = "fail" if fail_tot > 0 else ("warn" if warn_tot > 0 else "ok")
     fix_plan = _build_fix_plan(layers)
     daily_en = _svc_active("angum-health.timer") or _svc_enabled("angum-health.timer")
+
+    # Persist lightweight per-protocol health summary for TUI & TG bot headers
+    proto_map = {"awg": {"status": "ok", "note": ""}, "naive": {"status": "ok", "note": ""}, "xray": {"status": "ok", "note": ""}, "openflux": {"status": "ok", "note": ""}}
+    def _bump_p(pk: str, st: str, note: str):
+        cur = proto_map[pk]["status"]
+        rank = {"ok": 0, "warn": 1, "fail": 2}
+        if rank.get(st, 0) > rank.get(cur, 0):
+            proto_map[pk] = {"status": st, "note": note[:60]}
+    for lyr in layers:
+        for chk in lyr.get("checks", []):
+            cid = str(chk.get("id", ""))
+            cst = str(chk.get("status", "ok"))
+            if cst not in ("warn", "fail"):
+                continue
+            cnote = str(chk.get("name", cid))
+            if cid.startswith("awg_") or cid == "dkms":
+                _bump_p("awg", cst, cnote)
+            elif cid.startswith(("naive_", "e2e_naive_", "caddy_")) or (cid.startswith("tls_") and cid == f"tls_{ctx['settings'].get('NAIVE_DOMAIN', '')}"):
+                _bump_p("naive", cst, cnote)
+            elif cid.startswith(("xray_", "e2e_xray")) or (cid.startswith("tls_") and cid == f"tls_{ctx['settings'].get('XRAY_DOMAIN', '')}"):
+                _bump_p("xray", cst, cnote)
+            elif cid.startswith("of_"):
+                _bump_p("openflux", cst, cnote)
+
+    hc_cache_p = ctx.get("health_cache", "")
+    if hc_cache_p:
+        try:
+            cache_obj = {"ts": int(time.time()), "score": score, "mode": mode, "protocols": proto_map}
+            c_dir = os.path.dirname(hc_cache_p) or "."
+            if os.path.isdir(c_dir) and os.access(c_dir, os.W_OK):
+                tmp_c = f"{hc_cache_p}.tmp.{os.getpid()}"
+                with open(tmp_c, "w", encoding="utf-8") as cf:
+                    json.dump(cache_obj, cf, ensure_ascii=False)
+                os.chmod(tmp_c, 0o600)
+                os.replace(tmp_c, hc_cache_p)
+        except Exception:
+            pass
 
     return {
         "ok": True,
@@ -1565,7 +1626,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("quick", "deep"), default="deep")
     ap.add_argument("--format", choices=("json", "text"), default="json")
     ap.add_argument("--layer", default="")
-    ap.add_argument("--version", default="v4.10.3")
+    ap.add_argument("--version", default="v4.10.4")
     ap.add_argument("--color", action="store_true")
     ap.add_argument("--width", type=int, default=0)
     args = ap.parse_args(argv)

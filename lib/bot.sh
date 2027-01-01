@@ -192,7 +192,7 @@ _bot_manage_admins_menu() {
             ((idx++))
         done < <(python3 "$bot_py" --list-admins --config "$BOT_CONF" 2>/dev/null)
         echo -e "${CYAN}=========================================================${NC}"
-        echo " 1. Добавить админа через ожидание обращения в Telegram (авто-ID)"
+        echo " 1. Добавить админа через Telegram"
         echo " 2. Добавить админа вручную по числовому Telegram ID"
         echo " 3. Удалить администратора по ID"
         echo " 0. Назад"
@@ -287,8 +287,8 @@ PY_BOT_HDR
                 0) return 0 ;;
             esac
         else
-            echo " 1. Управление администраторами (добавить / список / удалить)"
-            echo " 2. Перенастроить токен или перепривязать Владельца (Owner)"
+            echo " 1. Управление администраторами"
+            echo " 2. Перенастроить токен / Владельца"
             if systemctl is-active --quiet angum-bot.service 2>/dev/null; then
                 echo " 3. Перезапустить Telegram-бота"
                 echo " 4. Остановить Telegram-бота"

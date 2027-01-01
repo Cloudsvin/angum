@@ -686,9 +686,9 @@ assert set(layer_map.keys()) == {"system", "configs", "protocols", "tunnels", "s
 cfg_chks = {c["id"]: c for c in layer_map["configs"]["checks"]}
 assert cfg_chks["caddy_contract"]["status"] in ("warn", "fail")
 assert cfg_chks["xray_tff"]["status"] == "ok"
-# Must detect duplicate tg_id 1-to-1 violation
+# Multi-profile Telegram bindings are allowed and reported cleanly
 sub_chks = {c["id"]: c for c in layer_map["subs"]["checks"]}
-assert sub_chks["tg_1to1"]["status"] == "warn"
+assert sub_chks["tg_1to1"]["status"] == "ok" and "профилей:" in sub_chks["tg_1to1"]["detail"]
 PY_HC_API
 
     # 3. Verify text report output format
@@ -1142,4 +1142,72 @@ finally:
     srv.close()
     th.join(timeout=2)
 PY_TLS_RT
+}
+
+@test "v4.10.4: NaiveProxy GOPROXY fallback & IP-tracking check, health cache in api status, WARP message logging & TUI/Xray cleanups" {
+    # 1. Verify lib/naive.sh has GOPROXY pipe fallback, touchIP in statsConn, probe exclusion & _naive_bin_has_ip_tracking
+    grep -q 'https://proxy.golang.org|https://goproxy.io|direct' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'user == "__angum_probe__"' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'sc.us.touchIP(sc.remoteIP, now)' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q '_naive_bin_has_ip_tracking' "$ANGUM_ROOT/lib/updates.sh"
+
+    # 2. Verify healthcheck detects old angum-naive binary without touchIP (warn + naive_rebuild) vs new binary (ok)
+    #    AND writes health cache consumed by `angum api status`
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="nv.example.org"
+NAIVE_PORT="443"
+XRAY_ENABLED="on"
+XRAY_DOMAIN="xr.example.org"
+XRAY_PATH="/api/v2/sync-112233"
+SET
+    touch "$NAIVE_CADDYFILE"
+    local old_bin="$BATS_TEST_TMPDIR/angum-naive-old"
+    local new_bin="$BATS_TEST_TMPDIR/angum-naive-new"
+    local hc_cache="$BATS_TEST_TMPDIR/health.cache.json"
+    printf '#!/bin/sh\necho old_caddy\n' > "$old_bin" && chmod +x "$old_bin"
+    printf '#!/bin/sh\n# touchIP recentIPs\necho new_caddy\n' > "$new_bin" && chmod +x "$new_bin"
+
+    python3 - "$ANGUM_ROOT/py/angum/healthcheck.py" "$BATS_TEST_TMPDIR" "$SETTINGS_CONF" "$NAIVE_CADDYFILE" "$old_bin" "$new_bin" "$hc_cache" << 'PY_4104_HC'
+import json, os, subprocess, sys
+hc_py, tmpd, set_p, cad_p, old_b, new_b, hc_c = sys.argv[1:8]
+env = dict(os.environ)
+env.update({"ANGUM_WORKDIR": tmpd, "ANGUM_SETTINGS": set_p, "ANGUM_NAIVE_CADDYFILE": cad_p, "ANGUM_NAIVE_BIN": old_b, "ANGUM_HEALTH_CACHE": hc_c})
+p1 = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "quick", "--format", "json"], env=env, capture_output=True, text=True)
+assert p1.returncode == 0, p1.stderr
+d1 = json.loads(p1.stdout)
+proto1 = {c["id"]: c for c in next(l for l in d1["layers"] if l["id"] == "protocols")["checks"]}
+assert proto1["naive_ip_tracking"]["status"] == "warn" and proto1["naive_ip_tracking"]["fix_id"] == "naive_rebuild", proto1["naive_ip_tracking"]
+assert os.path.isfile(hc_c)
+cache1 = json.load(open(hc_c))
+assert cache1["protocols"]["naive"]["status"] in ("warn", "fail"), cache1
+
+env["ANGUM_NAIVE_BIN"] = new_b
+p2 = subprocess.run(["python3", "-W", "error", hc_py, "--mode", "quick", "--format", "json"], env=env, capture_output=True, text=True)
+assert p2.returncode == 0, p2.stderr
+d2 = json.loads(p2.stdout)
+proto2 = {c["id"]: c for c in next(l for l in d2["layers"] if l["id"] == "protocols")["checks"]}
+assert proto2["naive_ip_tracking"]["status"] == "ok", proto2["naive_ip_tracking"]
+PY_4104_HC
+
+    # 3. Verify `angum api status` surfaces cached protocol health (fail/warn) when service is active
+    export ANGUM_HEALTH_CACHE="$hc_cache"
+    python3 -c 'import json,sys,time; json.dump({"ts":int(time.time()),"score":85,"protocols":{"naive":{"status":"fail","note":"E2E NaiveProxy (CONNECT)"},"awg":{"status":"ok","note":""},"xray":{"status":"ok","note":""},"openflux":{"status":"ok","note":""}}}, open(sys.argv[1],"w"))' "$hc_cache"
+    systemctl() { return 0; }
+    get_real_exit_ip() { echo "1.2.3.4"; }
+    get_secondary_exit_ip() { echo ""; }
+    get_naive_cert_status() { echo "ok|60d"; }
+    run angum_api_dispatch status
+    [ "$status" -eq 0 ]
+    python3 - "$output" << 'PY_4104_ST'
+import json, sys
+d = json.loads(sys.argv[1])
+nv = d["protocols"]["naive"]
+assert nv["active"] is True and nv["health"] == "fail" and "CONNECT" in nv["health_note"], nv
+PY_4104_ST
+
+    # 4. Verify `lib/xray.sh` removed CDN guide and added confirmation prompt for path rotation
+    ! grep -q "Памятка настройки Yandex" "$ANGUM_ROOT/lib/xray.sh"
+    grep -q "Продолжить ротацию путей" "$ANGUM_ROOT/lib/xray.sh"
+    # Verify `lib/awg.sh` removed DNS line from AWG server menu
+    ! grep -q 'Клиентские DNS:' "$ANGUM_ROOT/lib/awg.sh"
 }

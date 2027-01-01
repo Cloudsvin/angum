@@ -532,9 +532,25 @@ PY_EOF
     fi
 }
 
+_warp_measure_rtt_ms() {
+    local out="" code="" t_s=""
+    out=$(curl -fsS --socks5-hostname 127.0.0.1:10882 --connect-timeout 3 --max-time 6 -o /dev/null -w '%{http_code} %{time_starttransfer}' "http://www.gstatic.com/generate_204" 2>/dev/null || true)
+    code=$(echo "$out" | awk '{print $1}')
+    t_s=$(echo "$out" | awk '{print $2}')
+    if [[ "$code" =~ ^(200|204|301|302)$ ]] && [ -n "$t_s" ]; then
+        awk -v t="$t_s" 'BEGIN { printf "%d", t * 1000 }' 2>/dev/null || echo ""
+    fi
+}
+
 install_warp_tunnel() {
     local force="${1:-0}"
     load_settings 2>/dev/null || true
+
+    local old_ep="" old_acc=""
+    if [ -s "$WARP_CONF" ]; then
+        old_ep=$(python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); print(d.get("endpoint_ip",""), d.get("endpoint_port",""), sep=":")' "$WARP_CONF" 2>/dev/null || true)
+        old_acc=$(python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); print(str(d.get("account_id",""))[:12])' "$WARP_CONF" 2>/dev/null || true)
+    fi
 
     ensure_singbox_bin "0" || return 1
     ensure_warp_config "$force" || return 1
@@ -544,29 +560,62 @@ install_warp_tunnel() {
     _auto_update_sb_mode_on_tunnel_add "warp"
     reload_active_singbox
 
-    local ep_str
+    local ep_str="" new_acc="" rtt_ms="" exit_ip_w=""
     ep_str=$(python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); print(d.get("endpoint_ip",""), d.get("endpoint_port",""), sep=":")' "$WARP_CONF" 2>/dev/null || echo "188.114.97.1:2408")
-    echo -e " ${GREEN}Туннель WARP: ${YELLOW}${ep_str}${GREEN} активирован в Sing-box!${NC}"
+    new_acc=$(python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); print(str(d.get("account_id",""))[:12])' "$WARP_CONF" 2>/dev/null || true)
+    sleep 1
+    rtt_ms=$(_warp_measure_rtt_ms)
+    exit_ip_w=$(curl -fsS --socks5-hostname 127.0.0.1:10882 --connect-timeout 3 --max-time 5 "https://api.ipify.org" 2>/dev/null || true)
+
+    local log_msg="WARP $([ "$force" = "1" ] && echo "recreate" || echo "enable"): endpoint=${old_ep:+$old_ep -> }${ep_str}${new_acc:+ acc=${new_acc}}${rtt_ms:+ rtt=${rtt_ms}ms}${exit_ip_w:+ ip=${exit_ip_w}}"
+    logger -t angum-warp "$log_msg" 2>/dev/null || true
+    echo "$log_msg" >> "$LOG_FILE" 2>/dev/null || true
+    printf '%s\n' "OK|${ep_str}|${old_ep}|${rtt_ms}|${exit_ip_w}|${new_acc}" > /run/angum-warp-last.txt 2>/dev/null || true
+
+    if [ "$force" = "1" ]; then
+        echo -e " ${GREEN}Аккаунт WARP перегенерирован!${NC}"
+    else
+        echo -e " ${GREEN}Туннель WARP активирован в Sing-box!${NC}"
+    fi
+    echo -e " Endpoint: ${YELLOW}${ep_str}${NC}${rtt_ms:+ | RTT: ${GREEN}${rtt_ms} мс${NC}}"
+    [ -n "$exit_ip_w" ] && echo -e " Выходной IP WARP: ${GREEN}${exit_ip_w}${NC}"
     return 0
 }
 
 reprobe_warp_endpoint() {
     if [ ! -s "$WARP_CONF" ]; then
-        echo -e " ${YELLOW}Профиль WARP не найден — выполняется стандартная настройка...${NC}"
+        echo -e " ${YELLOW}Профиль WARP не найден — выполняется настройка...${NC}"
         install_warp_tunnel "0"
         return $?
     fi
 
+    local old_ep=""
+    old_ep=$(python3 -c 'import sys,json; d=json.load(open(sys.argv[1])); print(d.get("endpoint_ip",""), d.get("endpoint_port",""), sep=":")' "$WARP_CONF" 2>/dev/null || true)
+
     local p_res p_err
     p_res=$(_probe_warp_endpoint "$WARP_CONF" "0" | tail -n 1)
     if [[ "$p_res" == OK\|* ]]; then
-        echo -e " ${GREEN}Подобран лучший Endpoint WARP: ${YELLOW}${p_res#OK|}${NC}"
+        local new_ep="${p_res#OK|}"
         reload_active_singbox
-        echo -e " Выходной IP: ${GREEN}$(get_real_exit_ip "1")${NC}"
+        sleep 1
+        local rtt_ms="" exit_ip_w=""
+        rtt_ms=$(_warp_measure_rtt_ms)
+        exit_ip_w=$(curl -fsS --socks5-hostname 127.0.0.1:10882 --connect-timeout 3 --max-time 5 "https://api.ipify.org" 2>/dev/null || true)
+        local log_msg="WARP reprobe OK: ${old_ep:+$old_ep -> }${new_ep}${rtt_ms:+ rtt=${rtt_ms}ms}${exit_ip_w:+ ip=${exit_ip_w}}"
+        logger -t angum-warp "$log_msg" 2>/dev/null || true
+        echo "$log_msg" >> "$LOG_FILE" 2>/dev/null || true
+        printf '%s\n' "OK|${new_ep}|${old_ep}|${rtt_ms}|${exit_ip_w}|" > /run/angum-warp-last.txt 2>/dev/null || true
+        echo -e " ${GREEN}Подобран Endpoint WARP: ${YELLOW}${new_ep}${NC}${rtt_ms:+ (${rtt_ms} мс)}"
+        [ -n "$exit_ip_w" ] && echo -e " Выходной IP WARP: ${GREEN}${exit_ip_w}${NC}"
         return 0
     else
         p_err="${p_res#FAIL|}"
-        echo -e " ${YELLOW}Не удалось найти более быстрый узел WARP${p_err:+ (${p_err})}. Текущий Endpoint сохранен.${NC}"
+        local log_msg="WARP reprobe FAIL: ${p_err:-no better endpoint} (kept ${old_ep})"
+        logger -t angum-warp "$log_msg" 2>/dev/null || true
+        echo "$log_msg" >> "$LOG_FILE" 2>/dev/null || true
+        printf '%s\n' "FAIL|${old_ep}|${old_ep}|||${p_err}" > /run/angum-warp-last.txt 2>/dev/null || true
+        echo -e " ${YELLOW}Лучший узел не найден${p_err:+ (${p_err})}.${NC}"
+        echo -e " Текущий Endpoint сохранён: ${YELLOW}${old_ep}${NC}"
         return 1
     fi
 }

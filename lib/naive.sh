@@ -345,10 +345,10 @@ configure_naive_decoy_menu() {
         echo -e " Текущий режим: ${GREEN}${d_desc}${NC}"
         echo -e " Папка статики: ${YELLOW}${NGINX_DECOY_DIR}${NC}"
         echo -e "${CYAN}=========================================================${NC}"
-        echo " 1. Встроенная заглушка релиза (с уникализацией под домен)"
-        echo " 2. Загрузить свой сайт из папки или архива (.zip/.tar.gz)"
-        echo " 3. Клонировать свой сайт из Git-репозитория (GitHub и др.)"
-        echo " 4. Проксировать любой внешний сайт по URL (Reverse Proxy)"
+        echo " 1. Встроенная заглушка релиза"
+        echo " 2. Загрузить свой сайт из папки или архива"
+        echo " 3. Клонировать сайт из Git-репозитория"
+        echo " 4. Проксировать внешний сайт по URL"
         echo " 0. Назад"
         echo -e "${CYAN}=========================================================${NC}"
         local dec_opt
@@ -648,13 +648,19 @@ EOF
     read -r -p " Нажмите Enter..."
 }
 
+_naive_bin_has_ip_tracking() {
+    [ -x "${NAIVE_BIN:-}" ] || return 1
+    grep -qaE 'touchIP|recentIPs' "$NAIVE_BIN" 2>/dev/null
+}
+
 ensure_caddy_naive_bin() {
     local force="${1:-0}"
-    if [ -x "$NAIVE_BIN" ] && [ "$force" != "1" ]; then
+    if [ -x "$NAIVE_BIN" ] && [ "$force" != "1" ] && [ "$force" != "force" ]; then
         local mods
         mods=$("$NAIVE_BIN" list-modules 2>/dev/null || true)
         if echo "$mods" | grep -q "http.handlers.forward_proxy" && \
-           echo "$mods" | grep -q "http.handlers.naive_stats"; then
+           echo "$mods" | grep -q "http.handlers.naive_stats" && \
+           _naive_bin_has_ip_tracking; then
             return 0
         fi
     fi
@@ -942,7 +948,7 @@ func (ns *NaiveStats) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 		return next.ServeHTTP(w, r)
 	}
 	user := extractProxyUser(r)
-	if user == "" {
+	if user == "" || user == "__angum_probe__" || user == "__angum_guard__" {
 		return next.ServeHTTP(w, r)
 	}
 
@@ -1040,7 +1046,7 @@ func (sw *statsResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 	sw.activate()
 	sw.hijacked.Store(true)
-	return &statsConn{Conn: conn, us: sw.us.Load()}, rw, nil
+	return &statsConn{Conn: conn, us: sw.us.Load(), remoteIP: sw.remoteIP}, rw, nil
 }
 
 type statsReadCloser struct {
@@ -1062,14 +1068,17 @@ func (sr *statsReadCloser) Read(p []byte) (int, error) {
 type statsConn struct {
 	net.Conn
 	us        *userStats
+	remoteIP  string
 	closeOnce sync.Once
 }
 
 func (sc *statsConn) Read(p []byte) (int, error) {
 	n, err := sc.Conn.Read(p)
 	if n > 0 && sc.us != nil {
+		now := time.Now().Unix()
 		sc.us.ul.Add(int64(n))
-		sc.us.lastSeen.Store(time.Now().Unix())
+		sc.us.lastSeen.Store(now)
+		sc.us.touchIP(sc.remoteIP, now)
 	}
 	return n, err
 }
@@ -1077,8 +1086,10 @@ func (sc *statsConn) Read(p []byte) (int, error) {
 func (sc *statsConn) Write(p []byte) (int, error) {
 	n, err := sc.Conn.Write(p)
 	if n > 0 && sc.us != nil {
+		now := time.Now().Unix()
 		sc.us.dl.Add(int64(n))
-		sc.us.lastSeen.Store(time.Now().Unix())
+		sc.us.lastSeen.Store(now)
+		sc.us.touchIP(sc.remoteIP, now)
 	}
 	return n, err
 }
@@ -1119,6 +1130,7 @@ var (
 )
 GO_EOF
 
+    local go_proxy_val="${GOPROXY:-https://proxy.golang.org|https://goproxy.io|direct}"
     local go_env=(
         "TMPDIR=$tmp_dir/tmp"
         "GOTMPDIR=$tmp_dir/tmp"
@@ -1126,23 +1138,44 @@ GO_EOF
         "GOMODCACHE=$tmp_dir/go/pkg/mod"
         "GOCACHE=$tmp_dir/gocache"
         "XDG_CACHE_HOME=$tmp_dir/cache"
+        "GOPROXY=$go_proxy_val"
         "GOTOOLCHAIN=auto"
         "GOGC=50"
     )
-
-    echo -e "${CYAN} [1/2]${NC} Установка сборщика xcaddy (каталог сборки: ${build_base})..."
-    if ! ( cd "$tmp_dir" && env "${go_env[@]}" go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest >> "$LOG_FILE" 2>&1 ); then
-        _cleanup_build_env "$tmp_dir" "$temp_swap"
-        echo -e "${RED} Ошибка установки xcaddy! Проверьте лог: $LOG_FILE${NC}"
-        return 1
+    local _sb_proxy_ok=0
+    if ss -tln 2>/dev/null | grep -qE '127\.0\.0\.1:10881([[:space:]]|$)'; then
+        _sb_proxy_ok=1
     fi
 
-    echo -e "${CYAN} [2/2]${NC} Компиляция Caddy с forwardproxy + naive_stats..."
-    echo -e "       (может занять 1–3 мин)..."
+    echo -e "${CYAN} [1/2]${NC} Установка xcaddy (${build_base})..."
+    if ! ( cd "$tmp_dir" && env "${go_env[@]}" go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest >> "$LOG_FILE" 2>&1 ); then
+        if [ "$_sb_proxy_ok" -eq 1 ] && ( cd "$tmp_dir" && env "${go_env[@]}" ALL_PROXY="socks5h://127.0.0.1:10881" HTTPS_PROXY="socks5h://127.0.0.1:10881" go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest >> "$LOG_FILE" 2>&1 ); then
+            go_env+=("ALL_PROXY=socks5h://127.0.0.1:10881" "HTTPS_PROXY=socks5h://127.0.0.1:10881")
+        else
+            _cleanup_build_env "$tmp_dir" "$temp_swap"
+            echo -e "${RED} Ошибка установки xcaddy! Лог: $LOG_FILE${NC}"
+            return 1
+        fi
+    fi
+
+    echo -e "${CYAN} [2/2]${NC} Компиляция Caddy + forwardproxy + naive_stats..."
+    echo -e "       (обычно занимает 1–3 мин)..."
+    local _xc_ok=0
     if ( cd "$tmp_dir" && env "${go_env[@]}" "$tmp_dir/go/bin/xcaddy" build \
         --with github.com/caddyserver/forwardproxy@caddy2=github.com/klzgrad/forwardproxy@naive \
         --with angum.local/naive_stats="$tmp_dir/naive_stats" \
         --output "${NAIVE_BIN}.tmp.$$" >> "$LOG_FILE" 2>&1 ); then
+        _xc_ok=1
+    elif [ "$_sb_proxy_ok" -eq 1 ]; then
+        echo -e " ${YELLOW}Повтор сборки через локальный Sing-box (:10881)...${NC}"
+        if ( cd "$tmp_dir" && env "${go_env[@]}" ALL_PROXY="socks5h://127.0.0.1:10881" HTTPS_PROXY="socks5h://127.0.0.1:10881" "$tmp_dir/go/bin/xcaddy" build \
+            --with github.com/caddyserver/forwardproxy@caddy2=github.com/klzgrad/forwardproxy@naive \
+            --with angum.local/naive_stats="$tmp_dir/naive_stats" \
+            --output "${NAIVE_BIN}.tmp.$$" >> "$LOG_FILE" 2>&1 ); then
+            _xc_ok=1
+        fi
+    fi
+    if [ "$_xc_ok" -eq 1 ]; then
         chmod 755 "${NAIVE_BIN}.tmp.$$"
         mv -f "${NAIVE_BIN}.tmp.$$" "$NAIVE_BIN"
         _cleanup_build_env "$tmp_dir" "$temp_swap"

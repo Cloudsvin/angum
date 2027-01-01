@@ -1931,7 +1931,7 @@ list_clients() {
             echo " 4. Обновить токен единой подписки (Karing / Throne)"
             if [ -f "$OPENFLUX_CONF" ]; then
                 if [ "$has_o" -eq 1 ]; then
-                    echo " 5. Настройки OpenFlux клиента (URL / ключ / логи / отключить)"
+                    echo " 5. Настройки OpenFlux клиента"
                 else
                     echo " 5. Подключить OpenFlux для этого клиента"
                 fi

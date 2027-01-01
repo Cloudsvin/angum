@@ -122,7 +122,7 @@ _api_cmd_status() {
         "$exit_ip" "$sec_ip" "$acc_dl" "$acc_ul" "$WG_CONF" "$CLIENTS_DIR" "$OPENFLUX_CLIENTS_DIR" \
         "${NODE_ROLE:-standalone}" "${NODE_ID:-local}" "${NODE_LABEL:-}" \
         "$has_xray" "$xray_act" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "$xray_tot" "$xray_on" "$xray_p" \
-        "${XRAY_CONF:-}" "$WORKDIR/client_traffic.json" "/run/angum-naive-stats.json" << 'PY_API_ST'
+        "${XRAY_CONF:-}" "$WORKDIR/client_traffic.json" "/run/angum-naive-stats.json" "${ANGUM_HEALTH_CACHE:-/run/angum-health.cache.json}" << 'PY_API_ST'
 import sys, os, re, json, time
 
 (ver, host, up_s, reb, disk_mb,
@@ -133,7 +133,31 @@ import sys, os, re, json, time
  exit_ip, sec_ip, dl_b, ul_b, wg_conf_p, clients_dir, of_dir,
  node_role, node_id, node_label,
  has_xr, xr_act, xr_dom, xr_cdn, xr_mode, xr_xmux, xr_tot, xr_on, xr_p,
- xray_conf_p, tr_db_p, nv_stats_p) = sys.argv[1:53]
+ xray_conf_p, tr_db_p, nv_stats_p, hc_cache_p) = sys.argv[1:54]
+
+hc_protos = {}
+if hc_cache_p and os.path.isfile(hc_cache_p):
+    try:
+        hc_c = json.load(open(hc_cache_p, "r", encoding="utf-8"))
+        if (time.time() - int(hc_c.get("ts", 0) or 0)) <= 86400:
+            hc_protos = hc_c.get("protocols") or {}
+    except Exception:
+        hc_protos = {}
+
+def proto_diag_status(key, installed, active):
+    if not installed:
+        return "none", ""
+    if not active:
+        return "down", "остановлен"
+    c_rec = hc_protos.get(key) if isinstance(hc_protos, dict) else None
+    if isinstance(c_rec, dict) and c_rec.get("status") in ("fail", "warn"):
+        return c_rec["status"], str(c_rec.get("note", "") or "")
+    return "ok", ""
+
+awg_h, awg_hn = proto_diag_status("awg", has_awg == "1", awg_act == "1")
+nv_h, nv_hn = proto_diag_status("naive", has_nv == "1", nv_act == "1")
+xr_h, xr_hn = proto_diag_status("xray", has_xr == "1", xr_act == "1")
+of_h, of_hn = proto_diag_status("openflux", has_of == "1", of_en == "on" and int(of_run or 0) > 0)
 
 def clean(s):
     s = s or ""
@@ -279,7 +303,9 @@ res = {
             "port": int(srv_port or 0),
             "clients_total": int(awg_tot or 0),
             "clients_online": int(awg_on or 0),
-            "clients_paused": int(awg_p or 0)
+            "clients_paused": int(awg_p or 0),
+            "health": awg_h,
+            "health_note": awg_hn
         },
         "naive": {
             "installed": (has_nv == "1"),
@@ -290,7 +316,9 @@ res = {
             "cert_code": cert_code,
             "cert_message": clean(cert_msg),
             "clients_total": nv_tot,
-            "clients_paused": nv_p
+            "clients_paused": nv_p,
+            "health": nv_h,
+            "health_note": nv_hn
         },
         "xray": {
             "installed": has_xr == "1",
@@ -301,7 +329,9 @@ res = {
             "xmux": (xr_xmux.lower() not in ("off", "0", "false", "no")),
             "clients_total": int(xr_tot or 0),
             "clients_online": int(xr_on or 0),
-            "clients_paused": int(xr_p or 0)
+            "clients_paused": int(xr_p or 0),
+            "health": xr_h,
+            "health_note": xr_hn
         },
         "openflux": {
             "installed": (has_of == "1"),
@@ -310,7 +340,9 @@ res = {
             "running_channels": int(of_run or 0),
             "clients_total": int(of_tot or 0),
             "clients_online": int(of_on or 0),
-            "clients_paused": int(of_p or 0)
+            "clients_paused": int(of_p or 0),
+            "health": of_h,
+            "health_note": of_hn
         },
         "singbox": {
             "active": (sb_act == "1"),
@@ -1208,7 +1240,7 @@ _api_cmd_naive_restart() {
 
 _api_cmd_naive_rebuild() {
     [ -f "$NAIVE_CADDYFILE" ] || { _api_json_err "NaiveProxy не установлен"; return 1; }
-    ensure_caddy_naive_bin "force" >/dev/null 2>&1 || { _api_json_err "Ошибка сборки бинарника angum-naive"; return 1; }
+    ensure_caddy_naive_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка сборки бинарника angum-naive"; return 1; }
     systemctl restart angum-naive.service >/dev/null 2>&1 || true
     _api_cmd_naive_info
 }
@@ -1838,15 +1870,52 @@ _api_cmd_tunnel_psiphon() {
 _api_cmd_tunnel_warp() {
     local act="${1:-on}"
     load_settings 2>/dev/null || true
+    rm -f /run/angum-warp-last.txt 2>/dev/null || true
+    local _w_msg=""
     case "$act" in
-        on)       install_warp_tunnel "0" >/dev/null 2>&1 || { _api_json_err "Не удалось активировать WARP"; return 1; } ;;
-        recreate) install_warp_tunnel "1" >/dev/null 2>&1 || { _api_json_err "Не удалось перегенерировать аккаунт WARP"; return 1; } ;;
-        off)      stop_single_tunnel "warp" >/dev/null 2>&1 || true ;;
-        reprobe)  reprobe_warp_endpoint >/dev/null 2>&1 || true ;;
-        *)        _api_json_err "allowed: on, recreate, off, reprobe"; return 1 ;;
+        on)
+            install_warp_tunnel "0" >/dev/null 2>&1 || { _api_json_err "Не удалось активировать WARP"; return 1; }
+            _w_msg="WARP активирован"
+            ;;
+        recreate)
+            install_warp_tunnel "1" >/dev/null 2>&1 || { _api_json_err "Не удалось перегенерировать аккаунт WARP"; return 1; }
+            _w_msg="Аккаунт WARP перегенерирован"
+            ;;
+        off)
+            stop_single_tunnel "warp" >/dev/null 2>&1 || true
+            logger -t angum-warp "WARP disabled via API" 2>/dev/null || true
+            _w_msg="WARP отключён"
+            ;;
+        reprobe)
+            if reprobe_warp_endpoint >/dev/null 2>&1; then
+                _w_msg="Подобран лучший Endpoint WARP"
+            else
+                _w_msg="Более быстрый узел не найден, текущий Endpoint сохранён"
+            fi
+            ;;
+        *) _api_json_err "allowed: on, recreate, off, reprobe"; return 1 ;;
     esac
+    if [ -s /run/angum-warp-last.txt ]; then
+        local _st="" _nep="" _oep="" _rtt="" _wip="" _acc=""
+        IFS='|' read -r _st _nep _oep _rtt _wip _acc < /run/angum-warp-last.txt
+        if [ "$_st" = "OK" ] && [ -n "$_nep" ]; then
+            local _ep_part="$_nep"
+            [ -n "$_oep" ] && [ "$_oep" != "$_nep" ] && _ep_part="${_oep} → ${_nep}"
+            _w_msg="${_w_msg}: ${_ep_part}${_rtt:+ (${_rtt} мс)}${_wip:+ · IP ${_wip}}"
+        elif [ "$_st" = "FAIL" ] && [ -n "$_acc" ]; then
+            _w_msg="${_w_msg} (${_acc})"
+        fi
+    fi
     invalidate_exit_ip_cache
-    _api_cmd_routing_status
+    local _rt_json=""
+    _rt_json=$(_api_cmd_routing_status) || return 1
+    python3 - "$_rt_json" "$_w_msg" << 'PY_TW_MSG'
+import json, sys
+d = json.loads(sys.argv[1])
+if sys.argv[2]:
+    d["warp_message"] = sys.argv[2]
+print(json.dumps(d, ensure_ascii=False))
+PY_TW_MSG
 }
 
 _api_cmd_tunnel_wg() {
@@ -2293,7 +2362,14 @@ _api_cmd_updates_run() {
             msg="AWG 3.1 обновлён"
             ;;
         naive)
-            ensure_caddy_naive_bin "1" >/dev/null 2>&1 || { _api_json_err "Ошибка обновления NaiveProxy"; return 1; }
+            if ! ensure_caddy_naive_bin "1" >/dev/null 2>&1; then
+                local _nv_err=""
+                if [ -f "$LOG_FILE" ]; then
+                    _nv_err=$(tail -n 30 "$LOG_FILE" 2>/dev/null | grep -iE '403 Forbidden|no space left|signal: killed|FATAL|error|ошибка' | tail -n 1 | cut -c1-120 || true)
+                fi
+                _api_json_err "Ошибка сборки NaiveProxy${_nv_err:+: ${_nv_err}}"
+                return 1
+            fi
             [ -f "$NAIVE_CADDYFILE" ] && rebuild_naive_caddyfile >/dev/null 2>&1 || true
             systemctl is-active --quiet angum-naive.service && systemctl restart angum-naive.service >/dev/null 2>&1 || true
             msg="NaiveProxy обновлён"

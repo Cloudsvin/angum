@@ -524,7 +524,7 @@ handle_cli_args() {
                 rebuild_naive_caddyfile >/dev/null 2>&1 || true
                 if [ -x "$NAIVE_BIN" ] && "$NAIVE_BIN" validate --config "$NAIVE_CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
                     systemctl restart angum-naive.service >/dev/null 2>&1 || reload_or_restart_naive >/dev/null 2>&1 || true
-                    echo "[OK] Caddyfile обновлён (grace_period 5s, TLS + CONNECT :443)"
+                    echo "[OK] Caddyfile обновлён (TLS + CONNECT :443)"
                 elif [ -f "$_pu_cbak" ]; then
                     cp -f "$_pu_cbak" "$NAIVE_CADDYFILE" 2>/dev/null || true
                     echo "[WARN] Caddyfile не прошёл валидацию — откат"
@@ -540,7 +540,7 @@ handle_cli_args() {
                     if systemctl is-active --quiet angum-xray.service 2>/dev/null; then
                         systemctl restart angum-xray.service >/dev/null 2>&1 || true
                     fi
-                    echo "[OK] Xray обновлён (trustedXForwardedFor: X-Real-IP, без blackhole)"
+                    echo "[OK] Xray обновлён (X-Real-IP, без blackhole)"
                 elif [ -f "$_pu_xbak" ]; then
                     cp -f "$_pu_xbak" "$XRAY_CONF" 2>/dev/null || true
                     echo "[WARN] Xray config не прошёл тест — откат"

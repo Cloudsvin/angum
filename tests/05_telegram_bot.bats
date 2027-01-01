@@ -393,7 +393,7 @@ edited.clear()
 bot.handle_callback({"id": "cb_rt", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 10}, "data": "rt:show"})
 rt_txt, rt_kb = edited[-1][2], edited[-1][3]["reply_markup"]["inline_keyboard"]
 assert "Конструктор маршрутизации Sing-box" in rt_txt
-assert len(rt_kb) == 10 and all(len(row) == 3 for row in rt_kb[:9]) and len(rt_kb[9]) == 1, f"Expected 9x3 + 1 grid, got {[len(r) for r in rt_kb]}"
+assert len(rt_kb) == 9 and all(len(row) == 3 for row in rt_kb), f"Expected 9x3 grid without inline Home button, got {[len(r) for r in rt_kb]}"
 
 # Row 0: blue noop headers
 assert [b["text"] for b in rt_kb[0]] == ["Канал", "Основной IP", "IP Сайтов"]
@@ -409,7 +409,6 @@ assert [b["text"] for b in rt_kb[7]] == ["🔄 Обновить", "🔧 Тунн
 assert rt_kb[7][2].get("style") == "success"
 assert [b["text"] for b in rt_kb[8]] == ["↩️ Сброс", "🎯 Сайты", "🛠 Настройки"]
 assert rt_kb[8][2]["callback_data"] == "sbe:menu"
-assert [b["text"] for b in rt_kb[9]] == ["🏠 Меню"]
 
 # Test noop does not edit message
 edited_before = len(edited)
@@ -588,8 +587,9 @@ state["installed"] = True
 txt1, _ = bot.render_main_panel(111)
 assert "Xray XHTTP:" in txt1 and "(+CDN)" in txt1
 
-bot.handle_callback({"id": "c1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "xr:guide"})
-assert any("Yandex / Selectel CDN" in t and "KeySecret999" in t for _, _, t, _ in edited)
+bot.handle_callback({"id": "c1", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 1}, "data": "xr:rot"})
+assert any("Ротация секретных путей" in t and "не смогут подключиться" in t for _, _, t, _ in edited)
+assert any(b.get("callback_data") == "xr:rot_do" for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r)
 
 links_txt, links_kb = bot.render_client_links_panel("ivan")
 links_cbs = [b.get("callback_data", "") for r in links_kb["inline_keyboard"] for b in r]
@@ -1028,21 +1028,20 @@ _, cl_kb_onl = bot.render_clients_page(111, 0, "onl")
 onl_names = [b["callback_data"].split(":")[2] for r in cl_kb_onl["inline_keyboard"] for b in r if b.get("callback_data", "").startswith("c:v:")]
 assert onl_names == ["admin_vpn", "zoe_online"], f"Bad online filter: {onl_names}"
 
-# 5. Strict 1-to-1 Telegram binding + onboarding hint + Unbind with optional pause
+# 5. Multi-profile Telegram binding + persistent bottom menu + Unbind with optional pause
 sent.clear()
 assert bot.handle_invite_token(555, {"first_name": "Alice"}, "INV_A") is True
 assert clients_state["alice"]["tg_id"] == "555"
 assert any("Ссылки и подписки" in t and "Инструкции" in t for cid, t, _ in sent if cid == 555)
 sent.clear()
 assert bot.handle_invite_token(555, {"first_name": "Alice"}, "INV_B") is True
-assert clients_state["bob"]["tg_id"] == ""
-assert any("только к одному VPN-профилю" in t for cid, t, _ in sent if cid == 555)
+assert clients_state["bob"]["tg_id"] == "555"
 _, kb_a2 = bot.render_client_card("alice", viewer_is_owner=True)
 assert any(b.get("callback_data") == "c:unbindq:alice" for r in kb_a2["inline_keyboard"] for b in r)
 bot.handle_callback({"id": "cb_ub", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 2}, "data": "c:unbind:alice:1"})
 assert clients_state["alice"]["tg_id"] == "" and "alice" in paused_log
 
-# 6. Admin (222) binds personal VPN -> gets 👤 Мой VPN in main menu + ⬅️ Админ-панель in personal card
+# 6. Admin (222) binds personal profile -> gets 👤 Мой профиль in main menu & persistent bottom bar
 assert bot.handle_invite_token(222, {"first_name": "Admin"}, "INV_ADM") is True
 assert clients_state["admin_vpn"]["tg_id"] == "222"
 _, adm_kb = bot.render_main_panel(222)
@@ -1051,7 +1050,7 @@ assert "me:home" in adm_cbs and "m:stats" not in adm_cbs
 edited.clear()
 bot.handle_callback({"id": "cb_me", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 3}, "data": "me:home"})
 me_adm_cbs = [b.get("callback_data", "") for r in edited[-1][3]["reply_markup"]["inline_keyboard"] for b in r]
-assert "m:home" in me_adm_cbs and "me:links:admin_vpn" in me_adm_cbs
+assert "me:links:admin_vpn" in me_adm_cbs and "me:help:admin_vpn" in me_adm_cbs
 
 # 7. Full key reissue flow (confirmation -> execute)
 bot.handle_callback({"id": "cb_rq", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 4}, "data": "c:reissueq:alice"})
@@ -1377,4 +1376,102 @@ try:
 finally:
     mod.TelegramAPI.send_message = orig_sm
 PY_TEST_V4101
+}
+
+@test "v4.10.4 bot: persistent bottom menu (Owner/Admin/Client), multi-profile Мой профиль, Нет связи?, diagnostic header, no inline Меню, no AWG DNS, WARP result & Xray rot confirm" {
+    python3 - "$ANGUM_ROOT/py/tg_bot.py" "$BATS_TEST_TMPDIR" << 'PY_BOT_4104'
+import importlib.util, json, os, sys
+
+bot_py, tmpd = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg_p = os.path.join(tmpd, "bot.json")
+with open(cfg_p, "w") as f:
+    json.dump({"token": "123:TEST", "owner_id": 111, "admins": [111], "admin_meta": {"111": {"role": "owner"}}, "invites": {}}, f)
+
+bot = mod.AngumBot(cfg_p, angum_bin="/bin/true")
+sent, edited, deleted = [], [], []
+bot.tg.send_message = lambda cid, txt, reply_markup=None, parse_mode="HTML": (sent.append((cid, txt, reply_markup)), {"ok": True, "result": {"message_id": len(sent)}})[1]
+bot.tg.edit_message = lambda cid, mid, txt, reply_markup=None, parse_mode="HTML": (edited.append((cid, mid, txt, reply_markup)), {"ok": True})[1]
+bot.tg.delete_message = lambda cid, mid: (deleted.append((cid, mid)), {"ok": True})[1]
+bot.tg.answer_callback = lambda *a, **kw: {"ok": True}
+
+def fake_api(cmd, *args, timeout=60):
+    if cmd == "status":
+        return {
+            "ok": True, "version": "v4.10.4", "exit_ip": "1.2.3.4", "sites_exit_ip": "",
+            "traffic_month": {"dl_bytes": 100, "ul_bytes": 50, "total_bytes": 150},
+            "clients_unique_total": 2, "clients_unique_online": 1,
+            "protocols": {
+                "awg": {"installed": True, "active": True, "health": "ok", "health_note": ""},
+                "naive": {"installed": True, "active": True, "health": "fail", "health_note": "E2E NaiveProxy (CONNECT)"},
+                "xray": {"installed": True, "active": True, "health": "warn", "health_note": "Xray trustedXForwardedFor"},
+                "openflux": {"installed": False},
+            },
+        }
+    if cmd == "clients":
+        return {"ok": True, "clients": [
+            {"name": "p1", "tg_id": "777", "online": True, "paused": False},
+            {"name": "p2", "tg_id": "777", "online": False, "paused": True},
+        ]}
+    if cmd == "client-info":
+        nm = args[0]
+        return {"ok": True, "client": {"name": nm, "tg_id": "777", "online": nm == "p1", "paused": nm == "p2", "last_seen": 1, "limit_gb": 0, "expire_date": "", "traffic": {}, "protocols": {"awg": True}}}
+    if cmd == "awg-info":
+        return {"ok": True, "installed": True, "active": True, "endpoint": "1.2.3.4", "port": 51820, "subnet": "10.90", "dns": "1.1.1.1", "s1": 1, "s2": 2, "s3": 3, "s4": 4, "jc": 4, "jmin": 8, "jmax": 80, "udp_gro": False}
+    if cmd == "xray-info":
+        return {"ok": True, "installed": True, "active": True, "version": "26.12.22", "domain": "xr.ex.org", "path": "/api/v2/sync-1", "cdn_domain": "", "cdn_path": "", "origin_key": "", "mode": "packet-up", "xmux": True, "clients_total": 2, "clients_online": 1, "clients_paused": 0}
+    if cmd == "xray-rotate-paths":
+        return {"ok": True, "installed": True, "active": True, "version": "26.12.22", "domain": "xr.ex.org", "path": "/api/v2/sync-2", "cdn_domain": "", "cdn_path": "", "origin_key": "", "mode": "packet-up", "xmux": True, "clients_total": 2, "clients_online": 1, "clients_paused": 0}
+    if cmd == "tunnel-warp":
+        return {"ok": True, "warp_message": "Подобран лучший Endpoint WARP: 162.159.192.1:2408 (45 мс)", "tunnels": {"warp": {"active": True}}}
+    if cmd == "routing-status":
+        return {"ok": True, "tunnels": {"warp": {"active": True}}}
+    if cmd == "healthcheck":
+        return {"ok": True, "layers": []}
+    return {"ok": True}
+
+bot.angum.api = fake_api
+
+# 1. Diagnostic-grade header status in main panel
+txt_m, kb_m = bot.render_main_panel(111)
+assert "🔴 Сбой (E2E NaiveProxy (CONNECT))" in txt_m, txt_m
+assert "🟡 Внимание (Xray trustedXForwardedFor)" in txt_m, txt_m
+
+# 2. Persistent bottom keyboard for Owner on /start, and tapping 🏠 Главное меню deletes user message
+sent.clear(); deleted.clear()
+bot.handle_message({"message_id": 10, "chat": {"type": "private", "id": 111}, "from": {"id": 111}, "text": "/start"})
+assert any(rm and rm.get("is_persistent") and rm.get("keyboard") == [[{"text": "🏠 Главное меню"}, {"text": "👤 Мой профиль"}]] for _, _, rm in sent)
+bot.handle_message({"message_id": 11, "chat": {"type": "private", "id": 111}, "from": {"id": 111}, "text": "🏠 Главное меню"})
+assert (111, 11) in deleted
+
+# 3. Client (777) with TWO profiles gets persistent bottom bar (👤 Мой профиль + 🛠 Нет связи?)
+#    and tapping 👤 Мой профиль lists both profiles, selecting one shows ⬅️ Все мои профили & 🛠 Нет связи?
+sent.clear(); deleted.clear()
+bot.handle_message({"message_id": 20, "chat": {"type": "private", "id": 777}, "from": {"id": 777}, "text": "👤 Мой профиль"})
+assert (777, 20) in deleted
+assert any(rm and rm.get("is_persistent") and rm.get("keyboard") == [[{"text": "👤 Мой профиль"}, {"text": "🛠 Нет связи?"}]] for _, _, rm in sent)
+last_kb = sent[-1][2]["inline_keyboard"]
+cbs = [b["callback_data"] for r in last_kb for b in r]
+assert "me:v:p1" in cbs and "me:v:p2" in cbs, cbs
+
+edited.clear()
+bot.handle_callback({"id": "c_p1", "from": {"id": 777}, "message": {"chat": {"id": 777}, "message_id": 5}, "data": "me:v:p1"})
+p1_btns = [(b["text"], b["callback_data"]) for r in edited[-1][3]["inline_keyboard"] for b in r]
+assert ("🛠 Нет связи?", "me:help:p1") in p1_btns
+assert ("⬅️ Все мои профили", "me:home") in p1_btns
+
+# 4. No 🧭 DNS in AWG menu & no 🏠 Меню button
+awg_t, awg_kb = bot.render_awg_menu()
+assert "DNS:" not in awg_t
+awg_cbs = [b["callback_data"] for r in awg_kb["inline_keyboard"] for b in r]
+assert "awg:dns" not in awg_cbs and "m:home" not in awg_cbs
+
+# 5. WARP reprobe displays warp_message at the top of tunnels menu
+edited.clear()
+bot.handle_callback({"id": "c_w", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 6}, "data": "tun:warpa:reprobe"})
+assert "162.159.192.1:2408 (45 мс)" in edited[-1][2], edited[-1][2]
+PY_BOT_4104
 }

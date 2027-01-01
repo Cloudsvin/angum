@@ -279,8 +279,8 @@ external_resources_menu() {
                 fi
                 if [ -x "$NAIVE_BIN" ] || [ -f "$NAIVE_CADDYFILE" ]; then
                     if [ "$rem_naive" = "недоступен" ] && [ -x "$NAIVE_BIN" ]; then
-                        echo -e " ${YELLOW}[WARN]${NC} NaiveProxy: нет связи с GitHub, обновление пропущено."
-                    elif [ "$loc_naive" != "$rem_naive" ] || [ ! -x "$NAIVE_BIN" ]; then
+                        echo -e " ${YELLOW}[WARN]${NC} NaiveProxy: нет связи с GitHub."
+                    elif [ "$loc_naive" != "$rem_naive" ] || [ ! -x "$NAIVE_BIN" ] || ! _naive_bin_has_ip_tracking; then
                         if ensure_caddy_naive_bin "1"; then
                             rebuild_naive_caddyfile
                             systemctl is-active --quiet angum-naive.service && systemctl restart angum-naive.service
@@ -291,7 +291,7 @@ external_resources_menu() {
                 fi
                 if [ -x "$XRAY_BIN" ] || [ -f "$XRAY_CONF" ]; then
                     if [ "$rem_xray" = "недоступен" ] && [ -x "$XRAY_BIN" ]; then
-                        echo -e " ${YELLOW}[WARN]${NC} Xray-core: нет связи с GitHub, обновление пропущено."
+                        echo -e " ${YELLOW}[WARN]${NC} Xray-core: нет связи с GitHub."
                     elif [ "$loc_xray" != "$rem_xray" ] || [ ! -x "$XRAY_BIN" ]; then
                         if ensure_xray_bin "1" && [ -f "$XRAY_CONF" ]; then
                             rebuild_xray_config >/dev/null 2>&1 || true
@@ -303,7 +303,7 @@ external_resources_menu() {
                 fi
                 if [ -x "$OPENFLUX_BIN" ] || [ -f "$OPENFLUX_CONF" ]; then
                     if [ "$rem_of" = "недоступен" ] && [ -x "$OPENFLUX_BIN" ]; then
-                        echo -e " ${YELLOW}[WARN]${NC} OpenFlux: нет связи с GitHub, обновление пропущено."
+                        echo -e " ${YELLOW}[WARN]${NC} OpenFlux: нет связи с GitHub."
                     elif [ "$loc_of" != "$rem_of" ] || [ ! -x "$OPENFLUX_BIN" ]; then
                         if ensure_openflux_bin "1" && [ -f "$OPENFLUX_CONF" ]; then
                             rebuild_openflux_template
@@ -326,7 +326,7 @@ external_resources_menu() {
                 fi
                 if [ -x "$OPERA_BIN" ] || [ -f "$OPERA_CONF" ]; then
                     if [ "$rem_opera" = "недоступен" ] && [ -x "$OPERA_BIN" ]; then
-                        echo -e " ${YELLOW}[WARN]${NC} Opera Proxy: нет связи с GitHub, обновление пропущено."
+                        echo -e " ${YELLOW}[WARN]${NC} Opera Proxy: нет связи с GitHub."
                     elif [ "$loc_opera" != "$rem_opera" ] || [ ! -x "$OPERA_BIN" ]; then
                         if download_opera_proxy_bin "1" && systemctl is-active --quiet angum-opera.service; then
                             apply_opera_config
@@ -340,7 +340,7 @@ external_resources_menu() {
                 fi
                 if [ -x "$PSIPHON_BIN" ] || [ -f "$PSIPHON_CONF" ]; then
                     if [ "$rem_psi" = "недоступен" ] && [ -x "$PSIPHON_BIN" ]; then
-                        echo -e " ${YELLOW}[WARN]${NC} Psiphon Tunnel Core: нет связи с GitHub, обновление пропущено."
+                        echo -e " ${YELLOW}[WARN]${NC} Psiphon: нет связи с GitHub."
                     elif [ "$loc_psi" != "$rem_psi" ] || [ ! -x "$PSIPHON_BIN" ]; then
                         update_psiphon_resources
                     else
@@ -348,7 +348,7 @@ external_resources_menu() {
                     fi
                 fi
                 if [ "$rem_sb" = "недоступен" ] && [ -x "$SINGBOX_BIN" ]; then
-                    echo -e " ${YELLOW}[WARN]${NC} Sing-box: нет связи с GitHub, обновление пропущено."
+                    echo -e " ${YELLOW}[WARN]${NC} Sing-box: нет связи с GitHub."
                 elif [ "$loc_sb" != "$rem_sb" ] || [ ! -x "$SINGBOX_BIN" ]; then
                     if ensure_singbox_bin "1"; then
                         ensure_sb_geo_resources "1"
@@ -361,7 +361,7 @@ external_resources_menu() {
                 fi
                 if [ -x "$WARPSCOUT_BIN" ] || [ -s "$WARP_CONF" ]; then
                     if [ "$rem_ws" = "недоступен" ] && [ -x "$WARPSCOUT_BIN" ]; then
-                        echo -e " ${YELLOW}[WARN]${NC} warpscout: нет связи с GitHub, обновление пропущено."
+                        echo -e " ${YELLOW}[WARN]${NC} warpscout: нет связи с GitHub."
                     elif [ "$loc_ws" != "$rem_ws" ] || [ ! -x "$WARPSCOUT_BIN" ]; then
                         ensure_warpscout_bin "1"
                     else

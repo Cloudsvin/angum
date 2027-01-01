@@ -929,21 +929,20 @@ xray_server_menu() {
         echo -e " Выход трафика:   ${GREEN}Sing-box (127.0.0.1:10881)${NC}"
         echo -e " Клиенты Xray:    Всего: ${YELLOW}${xr_tot}${NC} | Онлайн: ${GREEN}${xr_on}${NC} | Пауза: ${YELLOW}${xr_p}${NC}"
         echo -e "${CYAN}=========================================================${NC}"
-        echo " 1. Изменить основной субдомен (Direct)"
-        echo " 2. Настроить / отключить CDN-субдомен (Yandex / Selectel CDN)"
-        echo " 3. Настроить защитный заголовок X-Origin-Key (для CDN)"
-        echo " 4. Памятка настройки Yandex / Selectel CDN"
-        echo " 5. Переключить режим Direct (packet-up / auto / stream-up)"
-        echo " 6. Включить / отключить xmux"
-        echo " 7. Ротировать секретные пути XHTTP (обновит подписки)"
-        echo " 8. Перегенерировать заглушки субдоменов XHTTP"
-        echo " 9. Перезапустить Xray (и синхронизировать клиентов)"
-        echo " 10. Обновить бинарник Xray-core"
-        echo -e " 11. ${RED}Удалить Xray (XHTTP)${NC}"
+        echo " 1. Изменить основной субдомен"
+        echo " 2. Настроить / отключить CDN-субдомен"
+        echo " 3. Настроить защитный заголовок X-Origin-Key"
+        echo " 4. Переключить режим Direct"
+        echo " 5. Включить / отключить xmux"
+        echo " 6. Ротация секретных путей XHTTP"
+        echo " 7. Перегенерировать заглушки субдоменов"
+        echo " 8. Перезапустить Xray и синхронизировать клиентов"
+        echo " 9. Обновить бинарник Xray-core"
+        echo -e " 10. ${RED}Удалить Xray${NC}"
         echo " 0. Назад в главное меню"
         echo -e "${CYAN}=========================================================${NC}"
         local ch
-        read -r -p " Выберите действие (0-11): " ch
+        read -r -p " Выберите действие (0-10): " ch
         case "$ch" in
             1)
                 local nd
@@ -963,7 +962,7 @@ xray_server_menu() {
             2)
                 local cd
                 echo -e " Текущий CDN-субдомен: ${YELLOW}${XRAY_CDN_DOMAIN:-не задан}${NC}"
-                read -r -p " Введите CDN-субдомен (или 'off' для отключения, 0 - отмена): " cd
+                read -r -p " CDN-субдомен ('off' - откл., 0 - отмена): " cd
                 cd=$(echo "$cd" | tr -d ' \t\r\n"'\''')
                 if [ -n "$cd" ] && [ "$cd" != "0" ]; then
                     if _core_set_xray_cdn_domain "$cd"; then
@@ -976,88 +975,82 @@ xray_server_menu() {
                 ;;
             3)
                 echo " 1. Сгенерировать случайный X-Origin-Key"
-                echo " 2. Отключить проверку X-Origin-Key"
-                echo " 0. Отмена"
+                echo " 2. Ввести ключ вручную"
+                echo " 3. Отключить проверку X-Origin-Key"
                 local ok_ch
-                read -r -p " Выбор (0-2): " ok_ch
+                read -r -p " Выбор (1-3, Enter - отмена): " ok_ch
                 case "$ok_ch" in
-                    1) _core_set_xray_origin_key "gen" && echo -e " ${GREEN}Ключ X-Origin-Key: ${YELLOW}${XRAY_ORIGIN_KEY}${NC}" ;;
-                    2) _core_set_xray_origin_key "off" && echo -e " ${YELLOW}Проверка X-Origin-Key отключена.${NC}" ;;
+                    1) _core_set_xray_origin_key "gen" && echo -e " ${GREEN}Ключ: ${XRAY_ORIGIN_KEY}${NC}" ;;
+                    2)
+                        local mk
+                        read -r -p " Введите ключ (6-64 симв. [a-zA-Z0-9_-]): " mk
+                        _core_set_xray_origin_key "$mk" && echo -e " ${GREEN}Ключ установлен!${NC}" || echo -e " ${RED}Некорректный ключ!${NC}"
+                        ;;
+                    3) _core_set_xray_origin_key "off" && echo -e " ${YELLOW}Проверка X-Origin-Key отключена.${NC}" ;;
                 esac
-                read -r -p " Нажмите Enter..."
+                [ -n "$ok_ch" ] && read -r -p " Нажмите Enter..."
                 ;;
             4)
-                echo -e "\n${CYAN}=== Памятка настройки Yandex Cloud CDN / Selectel CDN ===${NC}"
-                echo -e " 1. Источник (Origin):     ${GREEN}https://${XRAY_DOMAIN}:443${NC}"
-                echo -e " 2. CDN-домен (CNAME):     ${GREEN}${XRAY_CDN_DOMAIN:-<укажите в п.2>}${NC}"
-                echo -e " 3. Заголовок Host к orig: ${GREEN}${XRAY_CDN_DOMAIN:-${XRAY_DOMAIN}}${NC}"
-                echo -e " 4. Путь правила (Path):   ${GREEN}${XRAY_CDN_PATH:-/api/v2/edge-*}/*${NC}"
-                echo -e " 5. Кэширование на пути:   ${YELLOW}ОТКЛЮЧИТЬ (Cache TTL = 0, no-store)${NC}"
-                echo -e " 6. Сжатие gzip/brotli:    ${YELLOW}ОТКЛЮЧИТЬ на пути туннеля${NC}"
-                if [ -n "${XRAY_ORIGIN_KEY:-}" ]; then
-                    echo -e " 7. Заголовок к источнику: ${GREEN}X-Origin-Key: ${XRAY_ORIGIN_KEY}${NC}"
-                else
-                    echo -e " 7. Защита от прямого скана: включите X-Origin-Key (п.3)"
-                fi
-                echo -e "${CYAN}=========================================================${NC}"
-                read -r -p " Нажмите Enter..."
-                ;;
-            5)
-                echo " 1. packet-up (максимально бронебойный, по умолчанию)"
-                echo " 2. auto (автовыбор Xray)"
-                echo " 3. stream-up (потоковый)"
-                local m_ch
-                read -r -p " Выбор (1-3): " m_ch
-                case "$m_ch" in
+                echo " 1. packet-up (стабильнее на DPI)"
+                echo " 2. auto"
+                echo " 3. stream-up"
+                local md_ch
+                read -r -p " Режим Direct (1-3): " md_ch
+                case "$md_ch" in
                     1) XRAY_MODE="packet-up" ;;
                     2) XRAY_MODE="auto" ;;
                     3) XRAY_MODE="stream-up" ;;
-                    *) continue ;;
+                    *) md_ch="" ;;
                 esac
-                save_settings
-                rebuild_client_subscriptions >/dev/null 2>&1 || true
-                echo -e " ${GREEN}Режим Direct: ${XRAY_MODE}. Подписки обновлены.${NC}"
-                sleep 1
+                if [ -n "$md_ch" ]; then
+                    save_settings
+                    rebuild_client_subscriptions >/dev/null 2>&1 || true
+                    echo -e " ${GREEN}Режим Direct: ${XRAY_MODE}. Подписки обновлены.${NC}"
+                    sleep 1
+                fi
                 ;;
-            6)
+            5)
                 if [ "${XRAY_XMUX:-on}" = "on" ]; then XRAY_XMUX="off"; else XRAY_XMUX="on"; fi
                 save_settings
                 rebuild_client_subscriptions >/dev/null 2>&1 || true
                 echo -e " ${GREEN}xmux: ${XRAY_XMUX}. Подписки обновлены.${NC}"
                 sleep 1
                 ;;
-            7)
-                _core_rotate_xray_paths && echo -e " ${GREEN}Пути обновлены: Direct=${XRAY_PATH}${XRAY_CDN_PATH:+ | CDN=${XRAY_CDN_PATH}}${NC}"
+            6)
+                echo -e "\n ${YELLOW}Внимание: ротация секретных путей XHTTP!${NC}"
+                echo " Все единые подписки обновятся автоматически,"
+                echo " но клиенты по старым/прямым ссылкам потеряют"
+                echo " связь до обновления подписки в приложении."
+                local rot_ans
+                read -r -p " Продолжить ротацию путей? (y/N): " rot_ans
+                if [[ "$rot_ans" =~ ^[yYдД]$ ]]; then
+                    _core_rotate_xray_paths && echo -e " ${GREEN}Пути обновлены: ${XRAY_PATH}${NC}"
+                else
+                    echo -e " ${YELLOW}Ротация отменена.${NC}"
+                fi
                 read -r -p " Нажмите Enter..."
                 ;;
-            8)
+            7)
                 deploy_xray_decoys
                 deploy_nginx_decoy "preserve" >/dev/null 2>&1 || true
-                echo -e " ${GREEN}Заглушки субдоменов XHTTP перегенерированы!${NC}"
+                echo -e " ${GREEN}Заглушки субдоменов обновлены!${NC}"
+                sleep 1
+                ;;
+            8)
+                rebuild_xray_config
+                rebuild_naive_caddyfile >/dev/null 2>&1 || true
+                reload_or_restart_naive
+                systemctl restart angum-xray.service 2>/dev/null || true
+                echo -e " ${GREEN}Xray и Caddy перезапущены.${NC}"
                 sleep 1
                 ;;
             9)
-                if rebuild_xray_config && _xray_restart_and_verify; then
-                    echo -e " ${GREEN}Xray перезапущен!${NC}"
-                else
-                    echo -e " ${RED}Ошибка запуска Xray! Проверьте journalctl -u angum-xray -n 30${NC}"
-                fi
-                sleep 1
-                ;;
-            10)
-                if ensure_xray_bin "1" && [ -f "$XRAY_CONF" ] && rebuild_xray_config; then
-                    _xray_restart_and_verify || echo -e " ${RED}Ошибка запуска Xray после обновления!${NC}"
-                fi
+                ensure_xray_bin "1" && systemctl is-active --quiet angum-xray.service && systemctl restart angum-xray.service
                 read -r -p " Нажмите Enter..."
                 ;;
-            11)
-                local del_c
-                read -r -p " Удалить Xray (XHTTP)? NaiveProxy и AWG останутся нетронутыми (y/N): " del_c
-                if [[ "$del_c" =~ ^[yY]$ ]]; then
-                    _core_uninstall_xray && echo -e " ${GREEN}Xray (XHTTP) удалён.${NC}"
-                    read -r -p " Нажмите Enter..."
-                    return
-                fi
+            10)
+                uninstall_xray_server
+                [ ! -f "$XRAY_CONF" ] && return
                 ;;
             0) return ;;
         esac

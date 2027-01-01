@@ -1732,18 +1732,17 @@ awg_server_menu() {
         echo -e " Статус AWG:           $svc_st"
         echo -e " Endpoint:             ${YELLOW}${SERVER_IP}:${SERVER_PORT}${NC}"
         echo -e " Внутренняя подсеть:   ${CYAN}${VPN_SUBNET}.0.0/16${NC}"
-        echo -e " Клиентские DNS:       ${CYAN}${CLIENT_DNS}${NC}"
         echo -e " UDP GRO Forwarding:   ${CYAN}${AWG_UDP_GRO:-off}${NC}"
         echo -e "${CYAN}=========================================================${NC}"
-        echo " 1. Настройки обфускации, таймингов и сигнатур (I1-I5)"
+        echo " 1. Обфускация, тайминги и сигнатуры"
         echo " 2. Изменить UDP-порт сервера"
-        echo " 3. Изменить домен или IP-адрес подключения (Endpoint)"
+        echo " 3. Изменить домен или IP подключения"
         echo " 4. Перезапустить протокол AmneziaWG"
         echo " 5. Остановить / Запустить протокол AmneziaWG"
         echo " 6. Обновить модуль ядра и утилиты AWG 3.1"
-        echo " 7. Переключить UDP GRO Forwarding (сейчас: ${AWG_UDP_GRO:-off})"
+        echo " 7. UDP GRO Forwarding: ${AWG_UDP_GRO:-off}"
         if [ -f "$NAIVE_CADDYFILE" ]; then
-            echo -e " 8. ${RED}Удалить AmneziaWG 3.1 (оставить только NaiveProxy)${NC}"
+            echo -e " 8. ${RED}Удалить AmneziaWG 3.1${NC}"
         else
             echo -e " 8. ${RED}Удалить AmneziaWG 3.1${NC}"
         fi
