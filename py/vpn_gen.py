@@ -65,7 +65,7 @@ def render_client_conf(cfg, client_ip, client_priv, srv_pub, client_psk="", allo
     ]
     return "\n".join(lines) + "\n"
 
-def parse_and_generate_link(config_text, client_name="Client"):
+def parse_and_generate_link(config_text, client_name="Client", label=""):
     config = configparser.ConfigParser(inline_comment_prefixes=('#', ';'), strict=False)
     config.optionxform = str
     config.read_string(config_text)
@@ -142,7 +142,13 @@ def parse_and_generate_link(config_text, client_name="Client"):
     }
 
     last_config_dict = {k: v for k, v in last_config_dict.items() if v != ""}
-    desc = f"AWG - {host}" if host else f"AWG - {client_name}"
+    eff_lbl = (label or "").strip()
+    if not eff_lbl and client_name and str(client_name).strip() != "Client":
+        eff_lbl = str(client_name).strip()
+    if eff_lbl:
+        desc = eff_lbl if eff_lbl.upper().startswith("AWG") else f"AWG - {eff_lbl}"
+    else:
+        desc = f"AWG - {host}" if host else "AWG - Client"
 
     amnezia_json = {
         "containers": [{
@@ -184,6 +190,7 @@ if __name__ == "__main__":
         sys.exit(0)
     filepath = sys.argv[1]
     c_name = os.path.splitext(os.path.basename(filepath))[0]
+    cli_lbl = sys.argv[2].strip() if len(sys.argv) > 2 else ""
     with open(filepath, 'r', encoding='utf-8') as f:
         raw_config = f.read()
-    print(parse_and_generate_link(raw_config, c_name))
+    print(parse_and_generate_link(raw_config, client_name="Client", label=cli_lbl))

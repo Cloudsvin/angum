@@ -736,7 +736,7 @@ SET
 
     run angum_api_dispatch client-info "alice"
     [ "$status" -eq 0 ]
-    python3 -c 'import json,sys,urllib.parse; d=json.loads(sys.argv[1]); u=d["client"]["naive_uri"]; assert urllib.parse.unquote(u.split("#",1)[1]) == "Naive - Finland", u' "$output"
+    python3 -c 'import json,sys,urllib.parse; d=json.loads(sys.argv[1]); u=d["client"]["naive_uri"]; assert urllib.parse.unquote(u.split("#",1)[1]) == "Naive - Finland - main.example.org", u' "$output"
 
     run angum_api_dispatch offsite-backup-key show
     [ "$status" -eq 0 ]
@@ -1282,4 +1282,109 @@ spec.loader.exec_module(m)
 u = m.make_xray_vless_uri("alice", "11111111-2222-4333-8444-555555555555", "xr.example.org", 443, "/p", fp="firefox")
 assert "fp=firefox" in u, u
 PY_SUB_FP
+}
+
+@test "v4.10.6: traffic_flush v7 defines paused_clients, watchdog v5 probes external gstatic, singbox rejects 198.18.0.0/15, and --post-update syncs singbox" {
+    grep -q 'traffic_flush_v7_paused_fix' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'paused_clients = awg_paused_set' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'watchdog_v5_ext_warp' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'https://www.gstatic.com/generate_204' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q '"198.18.0.0/15"' "$ANGUM_ROOT/lib/singbox.sh"
+    grep -q 'watchdog_v6_full_guard' "$ANGUM_ROOT/lib/cli.sh"
+    grep -q 'singbox.json обновлён (diff + check)' "$ANGUM_ROOT/lib/cli.sh"
+
+    local sb_tmp="$BATS_TEST_TMPDIR/sb-4106.json"
+    generate_singbox_config "$sb_tmp"
+    python3 - "$sb_tmp" << 'PY_SB_4106'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+rules = cfg["route"]["rules"]
+assert any(r.get("action") == "reject" and "198.18.0.0/15" in (r.get("ip_cidr") or []) for r in rules), rules[:6]
+PY_SB_4106
+}
+
+@test "v4.10.7: simulation fixes — no max_size on @xray_direct, CDN CF-Connecting-IP, TCP-only UDP reject, IPv6/CGNAT reject, dns-warp, OpenFlux dns-direct, XRAY_FP in client-info, IPv4-mapped regex, Watchdog v6 AWG/Bot & mangle MSS" {
+    # 1. Caddyfile: no request_body max_size on @xray_direct, @naive_connect present, max_size kept on CDN
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="angum.top"
+NAIVE_PORT="443"
+XRAY_DOMAIN="a.angum.top"
+XRAY_PATH="/api/v2/x1"
+XRAY_CDN_DOMAIN="cdn.angum.top"
+XRAY_CDN_PATH="/api/v2/c1"
+XRAY_ORIGIN_KEY="Key123"
+XRAY_FP="firefox"
+SERVER_COUNTRY="Latvia"
+WARP_ENABLED="on"
+SB_MAIN_POOL="psiphon,opera"
+SB_SITES_POOL="opera"
+SB_SITES_PRESETS="youtube"
+OPENFLUX_ENABLED="on"
+OPENFLUX_ROUTE_MODE="skuid"
+OPENFLUX_TRANSPORT="yandex"
+SET
+    printf '{"schema":1,"clients":{"alice":{"sub_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","xray_uuid":"11111111-1111-1111-1111-111111111111"}}}\n' > "$CLIENT_META"
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+    rebuild_xray_config
+    rebuild_naive_caddyfile
+
+    python3 - "$NAIVE_CADDYFILE" "$XRAY_CONF" << 'PY_4107_CX'
+import json, re, sys
+cf = open(sys.argv[1], encoding="utf-8").read()
+xc = json.load(open(sys.argv[2], encoding="utf-8"))
+
+assert not re.search(r"handle\s+@xray_direct\s*\{\s*request_body", cf, re.S), "max_size still on @xray_direct!"
+assert cf.count("max_size 2MB") == 2, cf.count("max_size 2MB")
+assert "@naive_connect" in cf and "method CONNECT" in cf
+
+inbs = {i["tag"]: i for i in xc["inbounds"]}
+assert inbs["vless-xhttp-direct"]["streamSettings"]["sockopt"]["trustedXForwardedFor"] == ["X-Real-IP"]
+assert inbs["vless-xhttp-cdn"]["streamSettings"]["sockopt"]["trustedXForwardedFor"] == ["CF-Connecting-IP", "X-Real-IP"]
+PY_4107_CX
+
+    # 2. client-info API propagates XRAY_FP=firefox
+    run angum_api_dispatch client-info "alice"
+    [ "$status" -eq 0 ]
+    python3 - "$output" << 'PY_4107_FP'
+import json, sys
+d = json.loads(sys.argv[1])
+assert "fp=firefox" in d["client"]["xray_direct_uri"], d["client"]["xray_direct_uri"]
+assert "fp=firefox" in d["client"]["xray_cdn_uri"], d["client"]["xray_cdn_uri"]
+PY_4107_FP
+
+    # 3. Watchdog v6, traffic_flush v8 & render_wg mangle_postrouting markers
+    grep -q 'watchdog_v6_full_guard' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'awg-quick@wg0' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'angum-bot.service' "$ANGUM_ROOT/lib/watchdog.sh"
+    grep -q 'traffic_flush_v8_ipv4mapped' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'ipv4_mapped' "$ANGUM_ROOT/lib/clients.sh"
+    grep -q 'mangle_postrouting' "$ANGUM_ROOT/lib/tunnels.sh"
+}
+
+@test "v4.10.8: GOMEMLIMIT adaptive sizing, Xray policy timeouts/bufferSize, lock-free naive_stats, strict sites-domain-add & client-info" {
+    [ "$(ANGUM_MOCK_RAM_MB=1024 _angum_go_memlimit singbox)" = "256MiB" ]
+    [ "$(ANGUM_MOCK_RAM_MB=1024 _angum_go_memlimit naive)" = "128MiB" ]
+    [ "$(ANGUM_MOCK_RAM_MB=2048 _angum_go_memlimit singbox)" = "384MiB" ]
+    [ "$(ANGUM_MOCK_RAM_MB=4096 _angum_go_memlimit singbox)" = "512MiB" ]
+
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="angum.top"
+XRAY_DOMAIN="a.angum.top"
+XRAY_PATH="/api/v2/x1"
+SET
+    printf '{"schema":1,"clients":{"alice":{"sub_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","xray_uuid":"11111111-1111-1111-1111-111111111111"}}}\n' > "$CLIENT_META"
+    rebuild_xray_config
+    python3 - "$XRAY_CONF" << 'PY_4108_XR'
+import json, sys
+p0 = json.load(open(sys.argv[1]))["policy"]["levels"]["0"]
+assert p0["connIdle"] == 180 and p0["bufferSize"] == 4 and p0["handshake"] == 4, p0
+PY_4108_XR
+
+    run angum_api_dispatch sites-domain-add "bad domain.com"
+    [ "$status" -ne 0 ]
+    run angum_api_dispatch client-info ""
+    [ "$status" -ne 0 ]
+
+    grep -q 'var cachedNow atomic.Int64' "$ANGUM_ROOT/lib/naive.sh"
+    grep -q 'len(us.ips) >= 64' "$ANGUM_ROOT/lib/naive.sh"
 }

@@ -328,14 +328,46 @@ write_atomic() {
 
 _is_safe_tar_archive() {
     local archive="$1"
+    local mode="${2:-default}" # default | strict (strict forbids all symlinks & caps size at 128 MiB)
     [ -f "$archive" ] || return 1
-    local listing
-    listing=$(tar -tzf "$archive" 2>/dev/null) || return 1
-    [ -z "$listing" ] && return 1
-    if echo "$listing" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
-        return 1
-    fi
-    return 0
+    python3 - "$archive" "$mode" << 'PY_SAFE_TAR' 2>/dev/null
+import os, sys, tarfile
+
+archive_p, mode = sys.argv[1], sys.argv[2]
+max_files = 10000
+max_bytes = (128 * 1024 * 1024) if mode == "strict" else (512 * 1024 * 1024)
+allowed_backup_symlinks = {
+    "etc/wireguard/extwg1.conf": "/etc/amnezia/amneziawg/extwg1.conf",
+    "etc/wireguard/extwg2.conf": "/etc/amnezia/amneziawg/extwg2.conf",
+}
+
+try:
+    with tarfile.open(archive_p, "r:*") as tf:
+        members = tf.getmembers()
+        if not members or len(members) > max_files:
+            sys.exit(1)
+        total_sz = 0
+        for m in members:
+            name = (m.name or "").replace("\\", "/")
+            if not name or name.startswith("/"):
+                sys.exit(1)
+            parts = [p for p in name.split("/") if p]
+            if ".." in parts:
+                sys.exit(1)
+            if m.isdev() or m.ischr() or m.isblk() or m.isfifo() or m.islnk():
+                sys.exit(1)
+            if m.issym():
+                if mode == "strict":
+                    sys.exit(1)
+                norm_n = name.lstrip("./")
+                if allowed_backup_symlinks.get(norm_n) != (m.linkname or ""):
+                    sys.exit(1)
+            total_sz += max(0, int(m.size or 0))
+            if total_sz > max_bytes:
+                sys.exit(1)
+except Exception:
+    sys.exit(1)
+PY_SAFE_TAR
 }
 
 _write_cache_atomic() {
@@ -362,7 +394,48 @@ rand_range() {
     fi
 }
 
+_angum_ram_mb() {
+    if [[ "${ANGUM_MOCK_RAM_MB:-}" =~ ^[0-9]+$ ]]; then
+        echo "$ANGUM_MOCK_RAM_MB"
+        return 0
+    fi
+    local kb
+    kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 1048576)
+    [[ "$kb" =~ ^[0-9]+$ ]] || kb=1048576
+    echo $(( kb / 1024 ))
+}
+
+_angum_go_memlimit() {
+    local svc="${1:-singbox}"
+    local ram_mb
+    ram_mb=$(_angum_ram_mb)
+    case "$svc" in
+        singbox)
+            if (( ram_mb <= 1536 )); then echo "256MiB"
+            elif (( ram_mb <= 3072 )); then echo "384MiB"
+            else echo "512MiB"
+            fi
+            ;;
+        naive|xray|*)
+            if (( ram_mb <= 1536 )); then echo "128MiB"
+            elif (( ram_mb <= 3072 )); then echo "192MiB"
+            else echo "256MiB"
+            fi
+            ;;
+    esac
+}
+
 apply_sysctl_tuning() {
+    local ram_mb buf_max
+    ram_mb=$(_angum_ram_mb)
+    if (( ram_mb <= 1200 )); then
+        buf_max=4194304
+    elif (( ram_mb <= 2500 )); then
+        buf_max=8388608
+    else
+        buf_max=16777216
+    fi
+
     write_atomic /etc/sysctl.d/99-angum.conf 644 <<EOF
 net.ipv4.ip_forward = 1
 net.ipv6.conf.all.disable_ipv6 = 1
@@ -382,12 +455,12 @@ net.ipv4.tcp_keepalive_time = 300
 net.ipv4.tcp_keepalive_intvl = 30
 net.ipv4.tcp_keepalive_probes = 5
 net.ipv4.tcp_window_scaling = 1
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
+net.core.rmem_max = ${buf_max}
+net.core.wmem_max = ${buf_max}
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
-net.ipv4.tcp_rmem = 4096 131072 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_rmem = 4096 131072 ${buf_max}
+net.ipv4.tcp_wmem = 4096 65536 ${buf_max}
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 net.core.netdev_max_backlog = 16384
@@ -1071,7 +1144,7 @@ self_update_angum() {
         fi
     fi
 
-    if ! _is_safe_tar_archive "${tmp_upd_dir}/${archive_name}"; then
+    if ! _is_safe_tar_archive "${tmp_upd_dir}/${archive_name}" "strict"; then
         echo -e " ${RED}[SECURITY] Архив поврежден или содержит небезопасные пути (Path Traversal)!${NC}"
         rm -rf "$tmp_upd_dir"
         return 1

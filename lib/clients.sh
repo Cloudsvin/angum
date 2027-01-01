@@ -77,7 +77,7 @@ setup_traffic_accounting() {
 
     if [ "$force" != "1" ] && [ -x "$WORKDIR/traffic_flush.sh" ] && \
        grep -q "sharing_guard_v5" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
-       grep -q "traffic_flush_v6_portal_fix" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
+       grep -q "traffic_flush_v8_ipv4mapped" "$WORKDIR/traffic_flush.sh" 2>/dev/null && \
        [ -f /etc/systemd/system/angum-traffic.timer ]; then
         return 0
     fi
@@ -86,7 +86,7 @@ setup_traffic_accounting() {
 
     write_atomic "$WORKDIR/traffic_flush.sh" 700 << 'EOF'
 #!/bin/bash
-# traffic_flush_v6_portal_fix
+# traffic_flush_v6_portal_fix traffic_flush_v7_paused_fix traffic_flush_v8_ipv4mapped
 TRAFFIC_LOCK="/run/angum-traffic.lock"
 exec 202>"$TRAFFIC_LOCK"
 flock -w 10 202 || exit 0
@@ -184,6 +184,8 @@ def record_public_ip(c_rec, raw_ip, ts_val=None):
         return
     try:
         ip_obj = ipaddress.ip_address(ip_s)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
         if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
             return
         norm_ip = str(ip_obj)
@@ -198,6 +200,7 @@ def record_public_ip(c_rec, raw_ip, ts_val=None):
         rips[norm_ip] = t_use
 
 pub_to_client = {}
+awg_paused_set = set()
 if os.path.exists(wg_conf):
     cur_c = None
     with open(wg_conf, "r", encoding="utf-8", errors="ignore") as f:
@@ -205,10 +208,14 @@ if os.path.exists(wg_conf):
             s = line.strip()
             if s.startswith("# Client:"):
                 raw = s.split(":", 1)[1].strip()
+                is_p = False
                 if raw.endswith("[PAUSED]"):
                     raw = raw[:-8].strip()
+                    is_p = True
                 if raw:
                     cur_c = raw
+                    if is_p:
+                        awg_paused_set.add(cur_c)
                     ensure_client(cur_c)
             elif "PublicKey" in s and "=" in s and cur_c:
                 pk = s.split("=", 1)[1].strip()
@@ -216,6 +223,7 @@ if os.path.exists(wg_conf):
                 cur_c = None
 
 valid_naive_users = set()
+naive_paused_set = set()
 if os.path.exists(naive_users):
     with open(naive_users, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
@@ -223,11 +231,28 @@ if os.path.exists(naive_users):
             if not s or ":" not in s:
                 continue
             u = s.split(":", 1)[0]
+            is_p = False
             if u.startswith("#PAUSED#"):
                 u = u[8:]
+                is_p = True
             if u and not u.startswith("#"):
                 valid_naive_users.add(u)
+                if is_p:
+                    naive_paused_set.add(u)
                 ensure_client(u)
+
+of_paused_set = set()
+if of_clients_dir and os.path.isdir(of_clients_dir):
+    for _of_e in os.listdir(of_clients_dir):
+        _of_cf = os.path.join(of_clients_dir, _of_e, "client.conf")
+        if os.path.isfile(_of_cf):
+            try:
+                if "OPENFLUX_PAUSED=1" in open(_of_cf, "r", encoding="utf-8", errors="ignore").read():
+                    of_paused_set.add(_of_e)
+            except Exception:
+                pass
+
+paused_clients = awg_paused_set | naive_paused_set | of_paused_set
 
 if os.path.exists("/sys/class/net/wg0"):
     try:
@@ -463,7 +488,7 @@ if os.path.isfile(xray_access_log):
                 xf.readline()
             tail_lines = xf.read().decode("utf-8", errors="ignore").splitlines()
         for xln in tail_lines:
-            m_ac = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[[0-9a-fA-F:]+\]|\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]+?)(?::\d+)?\s.*?email:\s*(\S+)", xln)
+            m_ac = re.search(r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).*?from (?:tcp:|udp:)?(\[[0-9a-fA-F:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]+?)(?::\d+)?\s.*?email:\s*(\S+)", xln)
             if not m_ac:
                 continue
             ts_str, raw_ip, u_em = m_ac.group(1), m_ac.group(2), m_ac.group(3)
@@ -475,8 +500,11 @@ if os.path.isfile(xray_access_log):
                 record_public_ip(ensure_client(u_em), raw_ip, line_ts)
         if st_sz > 2097152:
             keep = tail_lines[-1000:]
-            with open(xray_access_log, "w", encoding="utf-8") as xf_w:
-                xf_w.write("\n".join(keep) + ("\n" if keep else ""))
+            payload_b = ("\n".join(keep) + ("\n" if keep else "")).encode("utf-8")
+            with open(xray_access_log, "r+b") as xf_w:
+                xf_w.seek(0)
+                xf_w.write(payload_b)
+                xf_w.truncate()
     except Exception:
         pass
 
@@ -641,6 +669,12 @@ if actions:
         os.chmod(actions_path, 0o600)
     except Exception:
         pass
+
+for _act_k, _act_cn, _act_rsn in actions:
+    if _act_k == "pause":
+        paused_clients.add(_act_cn)
+    elif _act_k == "unpause":
+        paused_clients.discard(_act_cn)
 
 # Live web-portal status.json update (atomic, no Nginx reload needed)
 if os.path.isdir("/var/lib/angum-subs") and isinstance(m_clients, dict):
@@ -1552,7 +1586,15 @@ display_unified_client_card() {
     if [ -f "$WG_CONF" ] && [ -f "$CLIENT_CONF" ]; then
         has_awg=1
         if [ -f "$WORKDIR/vpn_gen.py" ]; then
-            if ! AWG_LINK=$(python3 "$WORKDIR/vpn_gen.py" "$CLIENT_CONF" 2>/dev/null) || [ -z "$AWG_LINK" ]; then
+            local _awg_lbl=""
+        if [ -n "${SERVER_COUNTRY:-}" ] && [ -n "${NAIVE_DOMAIN:-}" ]; then
+            _awg_lbl="${SERVER_COUNTRY} - ${NAIVE_DOMAIN}"
+        elif [ -n "${SERVER_COUNTRY:-}" ]; then
+            _awg_lbl="${SERVER_COUNTRY}"
+        elif [ -n "${NAIVE_DOMAIN:-}" ]; then
+            _awg_lbl="${NAIVE_DOMAIN}"
+        fi
+        if ! AWG_LINK=$(python3 "$WORKDIR/vpn_gen.py" "$CLIENT_CONF" "$_awg_lbl" 2>/dev/null) || [ -z "$AWG_LINK" ]; then
                 AWG_LINK="amneziawg://$(base64 -w 0 < "$CLIENT_CONF")"
             fi
         else

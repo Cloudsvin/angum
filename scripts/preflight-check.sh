@@ -9,6 +9,38 @@ for f in "$ROOT_DIR/angum.sh" "$ROOT_DIR/install.sh" "$ROOT_DIR"/lib/*.sh "$ROOT
     [ -f "$f" ] || continue
     bash -n "$f"
 done
+python3 - "$ROOT_DIR/angum.sh" "$ROOT_DIR/install.sh" << 'PY_TOP_LOCAL'
+import os, re, sys
+errs = []
+for fp in sys.argv[1:]:
+    if not os.path.isfile(fp):
+        continue
+    depth = 0
+    in_hd = None
+    for idx, ln in enumerate(open(fp, encoding="utf-8"), 1):
+        st = ln.strip()
+        if in_hd:
+            if st == in_hd:
+                in_hd = None
+            continue
+        m_hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", ln)
+        if m_hd and not st.startswith("#"):
+            in_hd = m_hd.group(1)
+        if st.startswith("#") or not st:
+            continue
+        if re.match(r"^(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\)\s*\{", st):
+            depth += 1
+            continue
+        if depth > 0:
+            if st == "}":
+                depth = max(0, depth - 1)
+            continue
+        if re.match(r"^local\b", st):
+            errs.append(f"{os.path.basename(fp)}:{idx}: top-level 'local' outside function: {st}")
+if errs:
+    sys.stderr.write("[FAIL] Top-level 'local' usage detected:\n  " + "\n  ".join(errs) + "\n")
+    sys.exit(1)
+PY_TOP_LOCAL
 
 echo "[2/6] Checking standalone Python modules (py/*.py, py/angum/*.py)..."
 for pyf in "$ROOT_DIR"/py/*.py "$ROOT_DIR"/py/angum/*.py; do

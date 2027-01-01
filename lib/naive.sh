@@ -383,7 +383,7 @@ configure_naive_decoy_menu() {
                         continue
                     fi
                 elif [[ "$src_path" == *.tar.gz || "$src_path" == *.tgz ]]; then
-                    if ! _is_safe_tar_archive "$src_path"; then
+                    if ! _is_safe_tar_archive "$src_path" "strict"; then
                         rm -rf "$tmp_decoy"
                         echo -e " ${RED}Ошибка: Небезопасный (Path Traversal) или поврежденный TAR-архив!${NC}"
                         sleep 2
@@ -397,13 +397,26 @@ configure_naive_decoy_menu() {
                     fi
                 elif [[ "$src_path" == *.zip ]]; then
                     if ! python3 - "$src_path" "$tmp_decoy" << 'PY_ZIP' 2>/dev/null
-import zipfile, sys, os
+import zipfile, sys, os, stat
 dst = os.path.realpath(sys.argv[2])
+max_files, max_bytes = 5000, 100 * 1024 * 1024
 with zipfile.ZipFile(sys.argv[1], "r") as z:
-    for m in z.infolist():
-        target = os.path.realpath(os.path.join(dst, m.filename))
+    infos = z.infolist()
+    if not infos or len(infos) > max_files:
+        raise RuntimeError("Unsafe zip member count")
+    tot = 0
+    for m in infos:
+        if stat.S_ISLNK((m.external_attr >> 16) & 0o170000):
+            raise RuntimeError("Zip symlink forbidden")
+        fn = m.filename.replace("\\", "/")
+        if fn.startswith("/") or ".." in fn.split("/"):
+            raise RuntimeError("Unsafe zip path")
+        target = os.path.realpath(os.path.join(dst, fn))
         if target != dst and not target.startswith(dst + os.sep):
             raise RuntimeError("Unsafe zip path")
+        tot += max(0, int(m.file_size or 0))
+        if tot > max_bytes:
+            raise RuntimeError("Zip bomb size limit exceeded")
     z.extractall(dst)
 PY_ZIP
                     then
@@ -602,6 +615,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 User=root
+Environment=GOMEMLIMIT=$(_angum_go_memlimit naive)
 ExecStart=$NAIVE_BIN run --config $NAIVE_CADDYFILE --adapter caddyfile
 ExecStopPost=-/bin/bash -c '[ -x /opt/angum/traffic_flush.sh ] && /opt/angum/traffic_flush.sh >/dev/null 2>&1 || true'
 TimeoutStopSec=10
@@ -723,7 +737,10 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
+var cachedNow atomic.Int64
+
 func init() {
+	cachedNow.Store(time.Now().Unix())
 	caddy.RegisterModule(NaiveStats{})
 	httpcaddyfile.RegisterHandlerDirective("naive_stats", parseCaddyfile)
 }
@@ -744,6 +761,17 @@ func (us *userStats) touchIP(ip string, now int64) {
 	us.ipMu.Lock()
 	if us.ips == nil {
 		us.ips = make(map[string]int64)
+	}
+	if _, exists := us.ips[ip]; !exists && len(us.ips) >= 64 {
+		for k, ts := range us.ips {
+			if now-ts > 150 {
+				delete(us.ips, k)
+			}
+		}
+		if len(us.ips) >= 64 {
+			us.ipMu.Unlock()
+			return
+		}
 	}
 	us.ips[ip] = now
 	us.ipMu.Unlock()
@@ -898,12 +926,18 @@ func (ns *NaiveStats) Provision(ctx caddy.Context) error {
 	stopCh := ns.stopCh
 	target := ns.StatsFile
 
+	cachedNow.Store(time.Now().Unix())
 	go func() {
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
+		secTick := time.NewTicker(1 * time.Second)
+		dumpTick := time.NewTicker(3 * time.Second)
+		defer secTick.Stop()
+		defer dumpTick.Stop()
 		for {
 			select {
-			case <-ticker.C:
+			case t := <-secTick.C:
+				cachedNow.Store(t.Unix())
+			case <-dumpTick.C:
+				cachedNow.Store(time.Now().Unix())
 				globalStore.dump(target)
 			case <-stopCh:
 				return
@@ -973,6 +1007,7 @@ type statsResponseWriter struct {
 	user         string
 	remoteIP     string
 	us           atomic.Pointer[userStats]
+	lastTouch    atomic.Int64
 	activateOnce sync.Once
 	wroteHeader  bool
 	hijacked     atomic.Bool
@@ -981,10 +1016,14 @@ type statsResponseWriter struct {
 func (sw *statsResponseWriter) activate() {
 	sw.activateOnce.Do(func() {
 		us := globalStore.getOrCreate(sw.user)
-		now := time.Now().Unix()
+		now := cachedNow.Load()
+		if now == 0 {
+			now = time.Now().Unix()
+		}
 		us.active.Add(1)
 		us.lastSeen.Store(now)
 		us.touchIP(sw.remoteIP, now)
+		sw.lastTouch.Store(now)
 		globalStore.hasActivity.Store(true)
 		sw.us.Store(us)
 	})
@@ -996,7 +1035,7 @@ func (sw *statsResponseWriter) finish() {
 	}
 	if us := sw.us.Load(); us != nil {
 		us.active.Add(-1)
-		us.lastSeen.Store(time.Now().Unix())
+		us.lastSeen.Store(cachedNow.Load())
 	}
 }
 
@@ -1010,6 +1049,15 @@ func (sw *statsResponseWriter) WriteHeader(code int) {
 	sw.ResponseWriter.WriteHeader(code)
 }
 
+func (sw *statsResponseWriter) maybeTouch(us *userStats) {
+	now := cachedNow.Load()
+	prev := sw.lastTouch.Load()
+	if now-prev >= 2 && sw.lastTouch.CompareAndSwap(prev, now) {
+		us.lastSeen.Store(now)
+		us.touchIP(sw.remoteIP, now)
+	}
+}
+
 func (sw *statsResponseWriter) Write(p []byte) (int, error) {
 	if !sw.wroteHeader {
 		sw.wroteHeader = true
@@ -1018,10 +1066,8 @@ func (sw *statsResponseWriter) Write(p []byte) (int, error) {
 	n, err := sw.ResponseWriter.Write(p)
 	if n > 0 {
 		if us := sw.us.Load(); us != nil {
-			now := time.Now().Unix()
 			us.dl.Add(int64(n))
-			us.lastSeen.Store(now)
-			us.touchIP(sw.remoteIP, now)
+			sw.maybeTouch(us)
 		}
 	}
 	return n, err
@@ -1059,7 +1105,7 @@ func (sr *statsReadCloser) Read(p []byte) (int, error) {
 	if n > 0 {
 		if us := sr.sw.us.Load(); us != nil {
 			us.ul.Add(int64(n))
-			us.lastSeen.Store(time.Now().Unix())
+			sr.sw.maybeTouch(us)
 		}
 	}
 	return n, err
@@ -1069,16 +1115,24 @@ type statsConn struct {
 	net.Conn
 	us        *userStats
 	remoteIP  string
+	lastTouch atomic.Int64
 	closeOnce sync.Once
+}
+
+func (sc *statsConn) maybeTouch() {
+	now := cachedNow.Load()
+	prev := sc.lastTouch.Load()
+	if now-prev >= 2 && sc.lastTouch.CompareAndSwap(prev, now) {
+		sc.us.lastSeen.Store(now)
+		sc.us.touchIP(sc.remoteIP, now)
+	}
 }
 
 func (sc *statsConn) Read(p []byte) (int, error) {
 	n, err := sc.Conn.Read(p)
 	if n > 0 && sc.us != nil {
-		now := time.Now().Unix()
 		sc.us.ul.Add(int64(n))
-		sc.us.lastSeen.Store(now)
-		sc.us.touchIP(sc.remoteIP, now)
+		sc.maybeTouch()
 	}
 	return n, err
 }
@@ -1086,10 +1140,8 @@ func (sc *statsConn) Read(p []byte) (int, error) {
 func (sc *statsConn) Write(p []byte) (int, error) {
 	n, err := sc.Conn.Write(p)
 	if n > 0 && sc.us != nil {
-		now := time.Now().Unix()
 		sc.us.dl.Add(int64(n))
-		sc.us.lastSeen.Store(now)
-		sc.us.touchIP(sc.remoteIP, now)
+		sc.maybeTouch()
 	}
 	return n, err
 }
@@ -1098,7 +1150,7 @@ func (sc *statsConn) Close() error {
 	sc.closeOnce.Do(func() {
 		if sc.us != nil {
 			sc.us.active.Add(-1)
-			sc.us.lastSeen.Store(time.Now().Unix())
+			sc.us.lastSeen.Store(cachedNow.Load())
 		}
 	})
 	return sc.Conn.Close()
@@ -1352,13 +1404,16 @@ ${XRAY_DOMAIN}:443 {
     tls {
         protocols tls1.2 tls1.3
     }
+    @naive_connect {
+        method CONNECT
+    }
+    handle @naive_connect {
+        import angum_naive_route
+    }
     @xray_direct {
         path ${_x_path} ${_x_path}/*
     }
     handle @xray_direct {
-        request_body {
-            max_size 2MB
-        }
         reverse_proxy h2c://127.0.0.1:${XRAY_DIRECT_PORT:-10443} {
             flush_interval -1
             header_up X-Real-IP {remote_host}

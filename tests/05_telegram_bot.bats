@@ -1443,7 +1443,7 @@ assert "🟡 Внимание (Xray trustedXForwardedFor)" in txt_m, txt_m
 # 2. Persistent bottom keyboard for Owner on /start, and tapping 🏠 Главное меню deletes user message
 sent.clear(); deleted.clear()
 bot.handle_message({"message_id": 10, "chat": {"type": "private", "id": 111}, "from": {"id": 111}, "text": "/start"})
-assert any(rm and rm.get("is_persistent") and rm.get("keyboard") == [[{"text": "🏠 Главное меню"}, {"text": "👤 Мой профиль"}]] for _, _, rm in sent)
+assert any(rm and rm.get("is_persistent") and rm.get("keyboard") == [[{"text": "🏠 Главное меню"}, {"text": "📖 Инструкции"}]] for _, _, rm in sent)
 bot.handle_message({"message_id": 11, "chat": {"type": "private", "id": 111}, "from": {"id": 111}, "text": "🏠 Главное меню"})
 assert (111, 11) in deleted
 
@@ -1589,4 +1589,173 @@ assert ("watchdog-set", ("interval", "5")) in api_calls
 # 5. TelegramAPI exposes set_my_commands & set_chat_menu_button for /start Menu button
 assert hasattr(bot.tg, "set_my_commands") and hasattr(bot.tg, "set_chat_menu_button")
 PY_BOT_4105
+}
+
+@test "v4.10.6 bot: Owner/Admin bottom Инструкции, no duplicate inline Инструкции, Logs & Audit moved to Watchdog, and Client<->Owner contextual chat with screenshots & swipe-reply" {
+    python3 - "$ANGUM_ROOT/py/tg_bot.py" "$BATS_TEST_TMPDIR" << 'PY_BOT_4106'
+import importlib.util, json, os, sys
+
+bot_py, tmpd = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+os.environ["ANGUM_AUDIT_LOG"] = os.path.join(tmpd, "audit.jsonl")
+cfg_p = os.path.join(tmpd, "bot.json")
+with open(cfg_p, "w") as f:
+    json.dump({
+        "token": "123:TEST", "owner_id": 111, "admins": [111, 222],
+        "admin_meta": {"111": {"role": "owner", "name": "Boss"}, "222": {"role": "admin", "name": "Mod"}},
+        "invites": {},
+    }, f)
+
+bot = mod.AngumBot(cfg_p, angum_bin="/bin/true")
+sent, photos, edited, deleted = [], [], [], []
+def _fake_send(cid, txt, reply_markup=None, parse_mode="HTML"):
+    mid = 100 + len(sent) + len(photos)
+    sent.append((cid, txt, reply_markup, mid))
+    return {"ok": True, "result": {"message_id": mid}}
+def _fake_photo(cid, file_id, caption="", reply_markup=None):
+    mid = 100 + len(sent) + len(photos)
+    photos.append((cid, file_id, caption, reply_markup, mid))
+    return {"ok": True, "result": {"message_id": mid}}
+
+bot.tg.send_message = _fake_send
+bot.tg.send_photo_id = _fake_photo
+bot.tg.edit_message = lambda cid, mid, txt, reply_markup=None, parse_mode="HTML": (edited.append((cid, mid, txt, reply_markup)), {"ok": True})[1]
+bot.tg.delete_message = lambda cid, mid: (deleted.append((cid, mid)), {"ok": True})[1]
+bot.tg.answer_callback = lambda *a, **kw: {"ok": True}
+
+def fake_api(cmd, *args, timeout=60):
+    if cmd == "clients":
+        return {"ok": True, "clients": [
+            {"name": "alice", "tg_id": "777", "online": True, "paused": False},
+            {"name": "boss_vpn", "tg_id": "111", "online": True, "paused": False},
+            {"name": "mod_vpn", "tg_id": "222", "online": False, "paused": False},
+        ]}
+    if cmd == "client-info":
+        nm = args[0]
+        return {"ok": True, "client": {
+            "name": nm, "tg_id": "777" if nm == "alice" else "111",
+            "online": True, "paused": False, "last_seen": 1,
+            "limit_gb": 100, "expire_date": "2027-05-01",
+            "traffic": {"total_bytes": 10737418240, "dl_bytes": 8589934592, "ul_bytes": 2147483648},
+            "protocols": {"awg": True, "naive": True},
+        }}
+    if cmd == "watchdog-info":
+        return {"ok": True, "active": True, "interval_min": 2, "daily_health_active": True, "last_run_ts": 1798731635, "warp_enabled": False, "fail_counters": {}, "recent_logs": []}
+    return {"ok": True}
+
+bot.angum.api = fake_api
+
+assert bot.bottom_reply_kb(111)["keyboard"] == [[{"text": "🏠 Главное меню"}, {"text": "📖 Инструкции"}]]
+assert bot.bottom_reply_kb(222)["keyboard"] == [[{"text": "🏠 Главное меню"}, {"text": "📖 Инструкции"}]]
+assert bot.bottom_reply_kb(777)["keyboard"] == [[{"text": "👤 Мой профиль"}, {"text": "📖 Инструкции"}]]
+
+sent.clear(); deleted.clear()
+bot.handle_message({"message_id": 15, "chat": {"type": "private", "id": 111}, "from": {"id": 111}, "text": "📖 Инструкции"})
+assert (111, 15) in deleted and "Инструкции по подключению" in sent[-1][1]
+
+for uid_t in (111, 222):
+    mkb = bot.main_menu_kb(uid_t)
+    assert not any("gd:menu" in b.get("callback_data", "") for r in mkb["inline_keyboard"] for b in r)
+_, card_kb = bot.render_client_card("alice", for_client_self=True, viewer_is_admin=False)
+card_cbs = [b["callback_data"] for r in card_kb["inline_keyboard"] for b in r]
+assert not any("gd:menu" in c for c in card_cbs), card_cbs
+assert "me:msg:alice" in card_cbs, card_cbs
+
+_, mnt_kb = bot.render_maintenance_menu()
+mnt_cbs = [b["callback_data"] for r in mnt_kb["inline_keyboard"] for b in r]
+assert "log:menu" not in mnt_cbs and "aud:view:20" not in mnt_cbs and "wd:menu" in mnt_cbs
+
+_, wd_kb = bot.render_watchdog_menu()
+wd_cbs = [b["callback_data"] for r in wd_kb["inline_keyboard"] for b in r]
+assert "log:menu" in wd_cbs and "aud:view:20" in wd_cbs
+
+edited.clear()
+bot.handle_callback({"id": "c_log", "from": {"id": 111}, "message": {"chat": {"id": 111}, "message_id": 5}, "data": "log:menu"})
+assert any(b["callback_data"] == "wd:menu" for r in edited[-1][3]["inline_keyboard"] for b in r)
+_, aud_kb = bot.render_audit_log_menu()
+assert any(b["callback_data"] == "wd:menu" for r in aud_kb["inline_keyboard"] for b in r)
+
+sent.clear(); photos.clear()
+bot.handle_callback({"id": "c_msg", "from": {"id": 777}, "message": {"chat": {"id": 777}, "message_id": 20}, "data": "me:msg:alice"})
+assert 777 in bot.states and bot.states[777]["step"] == "client_chat_msg"
+
+bot.handle_message({
+    "message_id": 21, "chat": {"type": "private", "id": 777},
+    "from": {"id": 777, "username": "alice_tg", "first_name": "Alice"},
+    "photo": [{"file_id": "small_1"}, {"file_id": "big_photo_999"}],
+    "caption": "YouTube не грузится на Naive",
+})
+assert len(photos) == 1
+p_cid, p_fid, p_cap, p_kb, owner_mid = photos[0]
+assert p_cid == 111 and p_fid == "big_photo_999"
+assert "alice" in p_cap and "@alice_tg" in p_cap and "100 GiB" in p_cap and "YouTube не грузится на Naive" in p_cap
+p_cbs = [b["callback_data"] for r in p_kb["inline_keyboard"] for b in r]
+assert "chat:reply:777:alice" in p_cbs and "c:v:alice" in p_cbs
+assert owner_mid in bot.reply_map and bot.reply_map[owner_mid]["tg_id"] == 777
+
+sent.clear()
+bot.handle_message({
+    "message_id": 30, "chat": {"type": "private", "id": 111},
+    "from": {"id": 111},
+    "reply_to_message": {"message_id": owner_mid},
+    "text": "Попробуйте переключиться на XHTTP",
+})
+cli_msgs = [x for x in sent if x[0] == 777]
+assert cli_msgs and "Попробуйте переключиться на XHTTP" in cli_msgs[0][1]
+cli_reply_cbs = [b["callback_data"] for r in cli_msgs[0][2]["inline_keyboard"] for b in r]
+assert "me:msg:alice" in cli_reply_cbs
+
+ans = []
+bot.tg.answer_callback = lambda cid, t="", show_alert=False: (ans.append((t, show_alert)), {"ok": True})[1]
+bot.handle_callback({"id": "c_forbid", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 9}, "data": "chat:reply:777:alice"})
+assert ans and ans[-1][1] is True
+PY_BOT_4106
+}
+
+@test "v4.10.8 bot: Watchdog wd: Owner-only ACL, streaming download_file size cap & runtime cache TTL pruning" {
+    python3 - "$ANGUM_ROOT/py/tg_bot.py" "$BATS_TEST_TMPDIR" << 'PY_BOT_4108'
+import importlib.util, json, os, sys, time
+
+bot_py, tmpd = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("tg_bot", bot_py)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cfg_p = os.path.join(tmpd, "bot.json")
+with open(cfg_p, "w") as f:
+    json.dump({
+        "token": "123:TEST", "owner_id": 111, "admins": [111, 222],
+        "admin_meta": {"111": {"role": "owner"}, "222": {"role": "admin"}},
+        "invites": {},
+    }, f)
+
+bot = mod.AngumBot(cfg_p, angum_bin="/bin/true")
+api_hits, alerts = [], []
+bot.tg.answer_callback = lambda cid, t="", show_alert=False: (alerts.append((t, show_alert)), {"ok": True})[1]
+bot.angum.api = lambda cmd, *a, **kw: (api_hits.append((cmd, a)), {"ok": True})[1]
+
+bot.handle_callback({"id": "c1", "from": {"id": 222}, "message": {"chat": {"id": 222}, "message_id": 1}, "data": "wd:set:off"})
+assert not api_hits, f"ACL bypass! Admin executed: {api_hits}"
+assert alerts and alerts[-1][1] is True and "Owner" in alerts[-1][0]
+
+bot.tg.call = lambda m, p=None, timeout=15: {"ok": True, "result": {"file_path": "docs/huge.zip", "file_size": 50 * 1024 * 1024}}
+dst = os.path.join(tmpd, "huge.zip")
+assert bot.tg.download_file("fid_huge", dst, max_bytes=25 * 1024 * 1024) is False
+assert not os.path.exists(dst)
+
+now_i = int(time.time())
+for i in range(600):
+    bot.chat_cooldowns[i] = now_i - (90000 if i < 200 else 10)
+    bot.states[i] = {"step": "x"}
+    bot.bottom_kb_sent.add((i, False))
+for i in range(600, 1200):
+    bot.bottom_kb_sent.add((i, False))
+bot._prune_runtime_caches(now_i)
+assert len(bot.chat_cooldowns) == 400 and 0 not in bot.chat_cooldowns
+assert len(bot.states) == 200
+assert len(bot.bottom_kb_sent) == 0
+PY_BOT_4108
 }

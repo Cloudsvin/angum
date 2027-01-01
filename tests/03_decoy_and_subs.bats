@@ -493,13 +493,13 @@ subs_d, inc_p = sys.argv[1:3]
 a_dir = os.path.join(subs_d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 sub_lines = base64.b64decode(open(os.path.join(a_dir, "sub.txt")).read().strip()).decode().splitlines()
 frags = [urllib.parse.unquote(u.split("#", 1)[1]) for u in sub_lines if "#" in u]
-assert "Naive - Finland" in frags, f"Missing Naive - Finland in {frags}"
-assert "XHTTP - Finland" in frags, f"Missing XHTTP - Finland in {frags}"
-assert "XHTTP CDN - Finland" in frags, f"Missing XHTTP CDN - Finland in {frags}"
+assert "Naive - Finland - main.example.org" in frags, f"Missing Naive tag in {frags}"
+assert "XHTTP - Finland - api.example.org" in frags, f"Missing XHTTP tag in {frags}"
+assert "XHTTP CDN - Finland - cdn.example.org" in frags, f"Missing XHTTP CDN tag in {frags}"
 
 incy_lines = base64.b64decode(open(os.path.join(a_dir, "incy.txt")).read().strip()).decode().splitlines()
 incy_frags = [urllib.parse.unquote(u.split("#", 1)[1]) for u in incy_lines if "#" in u]
-assert "AWG - Finland" in incy_frags, f"Missing AWG - Finland in {incy_frags}"
+assert "AWG - Finland - main.example.org" in incy_frags, f"Missing AWG tag in {incy_frags}"
 
 st_a = json.load(open(os.path.join(a_dir, "status.json")))
 assert st_a["client"] == "alice" and st_a["paused"] is False and st_a["server_country"] == "Finland" and st_a["limit_gb"] == 100
@@ -517,4 +517,60 @@ assert "location = /s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/portal" in inc_txt
 assert "location = /s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/status.json" in inc_txt
 assert "location = /s/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb {" not in inc_txt
 PY_SUB_V410
+}
+
+@test "v4.10.6: Country+Domain tags (including AWG vpn:// description), duplicate server numbering & Announce/isp-* subscription headers" {
+    cat << 'SET' > "$SETTINGS_CONF"
+NAIVE_DOMAIN="angum.top"
+NAIVE_PORT="443"
+XRAY_DOMAIN="a.angum.top"
+XRAY_PATH="/api/v2/x1"
+SERVER_COUNTRY="Latvia"
+SERVER_COUNTRY_CODE="LV"
+SET
+    touch "$NGINX_DECOY_CONF"
+    printf '{"bot_username":"angum_test_bot"}\n' > "$BOT_CONF"
+    printf "alice:Pass123456\n" > "$NAIVE_USERS"
+    printf "# Client: alice\n[Peer]\nPublicKey = AAA\nAllowedIPs = 10.90.0.2/32\n" > "$WG_CONF"
+    printf "[Interface]\nPrivateKey = AAAA\nAddress = 10.90.0.2/32\nMTU = 1280\n[Peer]\nPublicKey = BBBB\nEndpoint = 217.60.2.5:21316\nAllowedIPs = 0.0.0.0/0\n" > "$CLIENTS_DIR/alice.conf"
+    printf '{"schema":1,"clients":{"alice":{"sub_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","xray_uuid":"11111111-1111-1111-1111-111111111111"}}}\n' > "$CLIENT_META"
+    touch "$XRAY_CONF"
+    rebuild_xray_config
+
+    run rebuild_client_subscriptions
+    [ "$status" -eq 0 ]
+
+    python3 - "$ANGUM_ROOT/py" "$SUBS_DIR" "$NGINX_SUBS_INC" << 'PY_V4106_SUBS'
+import base64, json, os, sys, urllib.parse, zlib
+sys.path.insert(0, sys.argv[1])
+subs_d, inc_p = sys.argv[2:4]
+from angum.subs import format_node_tag, build_incy_sub_lines
+
+a_dir = os.path.join(subs_d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+sub_lines = base64.b64decode(open(os.path.join(a_dir, "sub.txt")).read().strip()).decode().splitlines()
+frags = [urllib.parse.unquote(u.split("#", 1)[1]) for u in sub_lines if "#" in u]
+assert "Naive - Latvia - angum.top" in frags, frags
+assert "XHTTP - Latvia - a.angum.top" in frags, frags
+
+vpn_u = [u for u in sub_lines if u.startswith("vpn://")][0]
+raw_b = base64.urlsafe_b64decode(vpn_u[6:] + "===")
+awg_j = json.loads(zlib.decompress(raw_b[4:]).decode("utf-8"))
+assert awg_j["description"] == "AWG - Latvia - angum.top", awg_j["description"]
+
+raw_cfg = "[Interface]\nPrivateKey = AAAA\n[Peer]\nPublicKey = BBBB\nEndpoint = 9.9.9.9:51820\n"
+incy_dups = build_incy_sub_lines("alice", [
+    {"country_label": "", "naive_domain": "", "xray_domain": "", "awg_conf_raw": raw_cfg, "awg_parsed": {"endpoint": "9.9.9.9"}},
+    {"country_label": "", "naive_domain": "", "xray_domain": "", "awg_conf_raw": raw_cfg, "awg_parsed": {"endpoint": "9.9.9.9"}},
+])
+dup_frags = [urllib.parse.unquote(u.split("#", 1)[1]) for u in incy_dups]
+assert dup_frags == ["AWG - 9.9.9.9", "AWG - 9.9.9.9 - 2"], dup_frags
+
+inc = open(inc_p, encoding="utf-8").read()
+exp_ann = base64.b64encode("Профиль: alice".encode("utf-8")).decode("ascii")
+assert f'add_header Announce "base64:{exp_ann}" always;' in inc, inc
+assert 'add_header Announce-Url "https://angum.top/s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/portal" always;' in inc
+assert 'add_header isp-name "Angum%20-%20alice" always;' in inc
+assert 'add_header isp-url "https://angum.top/s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/portal" always;' in inc
+assert 'add_header isp-faq "https://t.me/angum_test_bot" always;' in inc
+PY_V4106_SUBS
 }

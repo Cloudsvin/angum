@@ -251,7 +251,10 @@ for c_name in all_names:
             cf.write(conf_text)
         os.chmod(stage_c_path, 0o600)
         try:
-            awg_link = parse_and_generate_link(conf_text, c_name)
+            _b_c = (cfg.get("SERVER_COUNTRY") or "").strip()
+            _b_d = (cfg.get("NAIVE_DOMAIN") or "").strip()
+            _b_lbl = f"{_b_c} - {_b_d}" if (_b_c and _b_d) else (_b_c or _b_d)
+            awg_link = parse_and_generate_link(conf_text, client_name="Client", label=_b_lbl)
             if awg_link:
                 summary_lines.append(f"  AWG 3.1 (vpn://): {awg_link}")
         except Exception:

@@ -363,8 +363,9 @@ for c in sorted(present):
         continue
     active_clients.append({"id": uid, "email": c, "level": 0})
 
-def make_xhttp_inbound(tag: str, port: int, path: str, clients_list: list) -> dict:
+def make_xhttp_inbound(tag: str, port: int, path: str, clients_list: list, trust_cf: bool = False) -> dict:
     p = path if path.startswith("/") else "/" + path
+    tff_hdrs = ["CF-Connecting-IP", "X-Real-IP"] if trust_cf else ["X-Real-IP"]
     return {
         "tag": tag,
         "listen": "127.0.0.1",
@@ -378,7 +379,7 @@ def make_xhttp_inbound(tag: str, port: int, path: str, clients_list: list) -> di
             "network": "xhttp",
             "security": "none",
             "sockopt": {
-                "trustedXForwardedFor": ["X-Real-IP"],
+                "trustedXForwardedFor": tff_hdrs,
             },
             "xhttpSettings": {
                 "path": p,
@@ -407,7 +408,7 @@ inbounds = [
     make_xhttp_inbound("vless-xhttp-direct", int(d_port), x_path, active_clients),
 ]
 if c_dom and c_path:
-    inbounds.append(make_xhttp_inbound("vless-xhttp-cdn", int(c_port), c_path, active_clients))
+    inbounds.append(make_xhttp_inbound("vless-xhttp-cdn", int(c_port), c_path, active_clients, trust_cf=True))
 
 cfg = {
     "log": {"loglevel": "warning", "access": "/run/angum-xray-access.log"},
@@ -419,6 +420,11 @@ cfg = {
     "policy": {
         "levels": {
             "0": {
+                "handshake": 4,
+                "connIdle": 180,
+                "uplinkOnly": 2,
+                "downlinkOnly": 5,
+                "bufferSize": 4,
                 "statsUserUplink": True,
                 "statsUserDownlink": True,
             }
@@ -501,7 +507,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=GOMEMLIMIT=128MiB
+Environment=GOMEMLIMIT=$(_angum_go_memlimit xray)
 ExecStart=${XRAY_BIN} run -c ${XRAY_CONF}
 ExecStopPost=-/bin/bash -c '[ -x /opt/angum/traffic_flush.sh ] && /opt/angum/traffic_flush.sh >/dev/null 2>&1 || true'
 Restart=always

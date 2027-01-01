@@ -19,7 +19,7 @@ setup_ext_watchdog() {
     ensure_wg_render_helper
     cat << 'EOF' > "$WATCHDOG_SCRIPT"
 #!/bin/bash
-# watchdog_v2_entrypoints watchdog_v3_warp_reprobe watchdog_v4_sliding_warp
+# watchdog_v2_entrypoints watchdog_v3_warp_reprobe watchdog_v4_sliding_warp watchdog_v5_ext_warp watchdog_v6_full_guard
 WD_LOCK_FILE="/run/angum-watchdog.lock"
 INSTALLER_LOCK="/run/angum-installer.lock"
 CONF_DIR="/etc/amnezia/amneziawg"
@@ -129,7 +129,7 @@ check_proxy_alive() {
 check_warp_rtt_ms() {
     local attempt out code ms
     for attempt in 1 2; do
-        out=$(LC_ALL=C curl -s --socks5 127.0.0.1:10882 --connect-timeout 6 --max-time 9 -o /dev/null -w "%{http_code} %{time_starttransfer}" "http://1.1.1.1/cdn-cgi/trace" 2>/dev/null || true)
+        out=$(LC_ALL=C curl -s --socks5-hostname 127.0.0.1:10882 --connect-timeout 6 --max-time 9 -o /dev/null -w "%{http_code} %{time_starttransfer}" "https://www.gstatic.com/generate_204" 2>/dev/null || true)
         code=$(echo "$out" | awk '{print $1}')
         if [[ "$code" =~ ^[0-9]+$ ]] && (( code >= 200 && code < 400 )); then
             ms=$(echo "$out" | LC_ALL=C awk '{printf "%.0f", $2 * 1000}')
@@ -266,7 +266,33 @@ notify_service_restart() {
     fi
 }
 
-# 0. Проверка входных служб (angum-naive/Caddy :443, nginx, angum-xray)
+# 0. Проверка входных служб (awg-quick@wg0, angum-naive/Caddy :443, nginx, angum-xray, angum-bot)
+if systemctl is-enabled --quiet awg-quick@wg0 2>/dev/null && [ -f "$CONF_DIR/wg0.conf" ]; then
+    if ! systemctl is-active --quiet awg-quick@wg0 || ! ip link show wg0 >/dev/null 2>&1 || \
+       ! nft list table ip angum-wg-wg0 >/dev/null 2>&1; then
+        logger -t angum-watchdog "Entry-point awg-quick@wg0 or Kill Switch angum-wg-wg0 is down, restarting..."
+        systemctl reset-failed awg-quick@wg0 2>/dev/null || true
+        systemctl restart awg-quick@wg0 2>/dev/null || true
+        sleep 2
+        if systemctl is-active --quiet awg-quick@wg0 && ip link show wg0 >/dev/null 2>&1 && nft list table ip angum-wg-wg0 >/dev/null 2>&1; then
+            notify_service_restart "awg-quick@wg0" "restarted_ok"
+        else
+            notify_service_restart "awg-quick@wg0" "restart_failed"
+        fi
+    fi
+fi
+
+if systemctl is-enabled --quiet angum-bot.service 2>/dev/null && [ -f /opt/angum/bot.json ]; then
+    if ! systemctl is-active --quiet angum-bot.service; then
+        logger -t angum-watchdog "Telegram bot angum-bot.service is down, restarting..."
+        systemctl reset-failed angum-bot.service 2>/dev/null || true
+        systemctl restart angum-bot.service 2>/dev/null || true
+        sleep 2
+        if systemctl is-active --quiet angum-bot.service; then
+            notify_service_restart "angum-bot" "restarted_ok"
+        fi
+    fi
+fi
 if systemctl is-enabled --quiet angum-naive.service 2>/dev/null && [ -f /etc/angum-naive/Caddyfile ]; then
     if ! systemctl is-active --quiet angum-naive.service || ! ss -tln 2>/dev/null | grep -qE ":443([[:space:]]|$)"; then
         logger -t angum-watchdog "Entry-point angum-naive.service (Caddy :443) is down, restarting..."
@@ -642,11 +668,13 @@ watchdog_menu() {
         echo " 4. Переподобрать WARP (сбросить кулдаун)"
         echo " 5. Суточный авточек здоровья: вкл / выкл"
         echo " 6. Показать полный журнал Watchdog (30 строк)"
+        echo " 7. Логи установки и служб"
+        echo " 8. Журнал аудита действий"
         echo " 0. Назад в обслуживание"
         echo -e "${CYAN}=========================================================${NC}"
 
         local w_opt
-        read -r -p " Выберите действие (0-6): " w_opt
+        read -r -p " Выберите действие (0-8): " w_opt
         case "${w_opt:-0}" in
             1)
                 if systemctl is-active --quiet angum-watchdog.timer 2>/dev/null; then
@@ -710,6 +738,8 @@ watchdog_menu() {
                 echo ""
                 read -r -p " Нажмите Enter..."
                 ;;
+            7) view_logs ;;
+            8) view_audit_log ;;
             0) return ;;
         esac
     done

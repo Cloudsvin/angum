@@ -912,9 +912,11 @@ EOF
 Description=AmneziaWG Central sing-box Router (Client -> sing-box -> Tunnels/Direct)
 After=network-online.target awg-quick@extwg1.service awg-quick@extwg2.service angum-opera.service angum-psiphon.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+Environment=GOMEMLIMIT=$(_angum_go_memlimit singbox)
 LimitNOFILE=1048576
 ExecStart=$SINGBOX_BIN run -c $SINGBOX_CONF
 ExecStartPost=$SINGBOX_UP
@@ -1136,11 +1138,13 @@ wg_tags = {"extwg1-out", "extwg2-out"}
 udp_tags = {"extwg1-out", "extwg2-out", "warp-out"}
 
 def calc_udp_route(pool_tags, auto_tag, is_multi):
-    if not is_multi or not any(t in tcp_only for t in pool_tags):
+    if not pool_tags or not any(t in tcp_only for t in pool_tags):
         return None, []
-    if not any(t in udp_tags for t in pool_tags):
+    u_members = [t for t in pool_tags if t in udp_tags or t == "direct-out"]
+    if not u_members:
+        return "__REJECT__", []
+    if not is_multi:
         return None, []
-    u_members = [t for t in pool_tags if t in udp_tags]
     if len(u_members) == 1:
         return u_members[0], []
     return auto_tag, u_members
@@ -1295,6 +1299,7 @@ PY_EOF
 }
 
 generate_singbox_config() {
+    local target_conf="${1:-$SINGBOX_CONF}"
     load_settings 2>/dev/null || true
     ensure_sb_domains_file
     ensure_sb_geo_resources "0" >/dev/null 2>&1 || true
@@ -1319,7 +1324,7 @@ generate_singbox_config() {
         of_skuid=1
     fi
 
-    python3 - "$SINGBOX_CONF" "$has_opera" "$has_psiphon" "$has_warp" "$has_extwg1" "$has_extwg2" \
+    python3 - "$target_conf" "$has_opera" "$has_psiphon" "$has_warp" "$has_extwg1" "$has_extwg2" \
         "$opera_type" "${SB_MAIN_POOL:-}" "${SB_SITES_POOL:-}" \
         "${SB_TUN_STACK:-system}" "${TORRENT_BLOCK:-on}" \
         "${SB_SITES_PRESETS:-google,youtube,ai,apple,spotify,telegram,geoblock}" \
@@ -1465,11 +1470,13 @@ wg_tags = {"extwg1-out", "extwg2-out"}
 udp_tags = {"extwg1-out", "extwg2-out", "warp-out"}
 
 def calc_udp_route(pool_tags, auto_tag, is_multi):
-    if not is_multi or not any(t in tcp_only for t in pool_tags):
+    if not pool_tags or not any(t in tcp_only for t in pool_tags):
         return None, []
-    if not any(t in udp_tags for t in pool_tags):
+    u_members = [t for t in pool_tags if t in udp_tags or t == "direct-out"]
+    if not u_members:
+        return "__REJECT__", []
+    if not is_multi:
         return None, []
-    u_members = [t for t in pool_tags if t in udp_tags]
     if len(u_members) == 1:
         return u_members[0], []
     return auto_tag, u_members
@@ -1550,6 +1557,9 @@ if has_extwg1 == "1":
 if has_extwg2 == "1":
     dns_servers.append(make_dns_server("dns-extwg2", "extwg2-out"))
     extwg2_obj["domain_resolver"] = {"server": "dns-extwg2", "strategy": "ipv4_only"}
+if has_warp == "1":
+    dns_servers.append(make_dns_server("dns-warp", "warp-out"))
+    dns_rules.append({"inbound": ["warp-probe-in"], "server": "dns-warp"})
 
 all_srs_defs = {}
 available_srs = set()
@@ -1610,6 +1620,8 @@ TELEGRAM_CIDRS = [
 rules = [
     {"action": "sniff", "timeout": "300ms"},
     {"ip_is_private": True, "action": "reject"},
+    {"ip_cidr": ["198.18.0.0/15", "100.64.0.0/10"], "action": "reject"},
+    {"ip_version": 6, "action": "reject"},
     {"domain": ["localhost"], "domain_suffix": [".local", ".localhost"], "action": "reject"}
 ]
 
@@ -1671,6 +1683,18 @@ else:
                         pass
         if of_doms:
             sub_clean = vpn_subnet if re.match(r"^\d{1,3}\.\d{1,3}$", vpn_subnet or "") else "10.90"
+            if not any(s.get("tag") == "dns-direct" for s in dns_servers):
+                dns_servers.append(make_dns_server("dns-direct", "direct-out"))
+            dns_rules.append({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {"inbound": ["tun-in"]},
+                    {"source_ip_cidr": [f"{sub_clean}.0.0/16"], "invert": True},
+                    {"domain_suffix": sorted(of_doms)},
+                ],
+                "server": "dns-direct",
+            })
             rules.append({
                 "type": "logical",
                 "mode": "and",
@@ -1713,7 +1737,11 @@ else:
         if pr_doms:
             dns_rules.append({"domain_suffix": sorted(pr_doms), "server": "dns-sites"})
 
-        if sites_udp_target:
+        if sites_udp_target == "__REJECT__":
+            if pr_srs:    rules.append({"rule_set": pr_srs, "network": ["udp"], "action": "reject"})
+            if pr_doms:   rules.append({"domain_suffix": sorted(pr_doms), "network": ["udp"], "action": "reject"})
+            if use_tg_ip: rules.append({"ip_cidr": TELEGRAM_CIDRS, "network": ["udp"], "action": "reject"})
+        elif sites_udp_target:
             if pr_srs:    rules.append({"rule_set": pr_srs, "network": ["udp"], "outbound": sites_udp_target})
             if pr_doms:   rules.append({"domain_suffix": sorted(pr_doms), "network": ["udp"], "outbound": sites_udp_target})
             if use_tg_ip: rules.append({"ip_cidr": TELEGRAM_CIDRS, "network": ["udp"], "outbound": sites_udp_target})
@@ -1722,7 +1750,9 @@ else:
         if pr_doms:   rules.append({"domain_suffix": sorted(pr_doms), "outbound": "sites-select"})
         if use_tg_ip: rules.append({"ip_cidr": TELEGRAM_CIDRS, "outbound": "sites-select"})
 
-    if main_udp_target:
+    if main_udp_target == "__REJECT__":
+        rules.append({"network": ["udp"], "action": "reject"})
+    elif main_udp_target:
         rules.append({"network": ["udp"], "outbound": main_udp_target})
 
     final_tag = "main-select"
@@ -1774,7 +1804,7 @@ except Exception:
     raise
 PY_EOF
 
-    chmod 600 "$SINGBOX_CONF"
+    chmod 600 "$target_conf"
 }
 
 configure_singbox_timings() {

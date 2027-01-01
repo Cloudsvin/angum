@@ -86,34 +86,32 @@ maintenance_menu() {
         echo " 1. Полная диагностика сервера и автоисправление"
         echo " 2. Резервное копирование и восстановление (Бэкап)"
         echo " 3. Обновление компонентов"
-        echo " 4. Просмотр логов установки и работы"
         if [ ! -f "$WG_CONF" ]; then
-            echo -e " 5. ${GREEN}Доустановить второй протокол AmneziaWG 3.1${NC}"
+            echo -e " 4. ${GREEN}Доустановить второй протокол AmneziaWG 3.1${NC}"
         elif [ ! -f "$NAIVE_CADDYFILE" ]; then
-            echo -e " 5. ${GREEN}Доустановить второй протокол NaiveProxy (TCP:443)${NC}"
+            echo -e " 4. ${GREEN}Доустановить второй протокол NaiveProxy (TCP:443)${NC}"
         else
-            echo " 5. Перезапустить все службы VPN и маршрутизации"
+            echo " 4. Перезапустить все службы VPN и маршрутизации"
         fi
         if [ ! -f "$OPENFLUX_CONF" ]; then
-            echo -e " 6. ${GREEN}Установить протокол OpenFlux (обход белых списков)${NC}"
+            echo -e " 5. ${GREEN}Установить протокол OpenFlux (обход белых списков)${NC}"
         else
-            echo " 6. Настройки и управление OpenFlux"
+            echo " 5. Настройки и управление OpenFlux"
         fi
-        echo " 7. Watchdog: мониторинг и обслуживание служб"
-        echo " 8. Telegram-бот управления"
-        echo " 9. Защита SSH и харденинг сервера"
-        echo " 10. Перезагрузить сервер VPS"
-        echo -e " 11. ${RED}Полное удаление сервера и всех клиентов${NC}"
+        echo " 6. Watchdog: мониторинг, логи и аудит"
+        echo " 7. Telegram-бот управления"
+        echo " 8. Защита SSH и харденинг сервера"
+        echo " 9. Перезагрузить сервер VPS"
+        echo -e " 10. ${RED}Полное удаление сервера и всех клиентов${NC}"
         echo " 0. Назад в главное меню"
         echo -e "${CYAN}=========================================================${NC}"
         local m_opt
-        read -r -p " Выберите действие (0-11): " m_opt
+        read -r -p " Выберите действие (0-10): " m_opt
         case "${m_opt:-0}" in
             1) run_health_menu ;;
             2) backup_menu ;;
             3) external_resources_menu ;;
-            4) view_logs ;;
-            5)
+            4)
                 if [ ! -f "$WG_CONF" ]; then
                     install_server_awg
                 elif [ ! -f "$NAIVE_CADDYFILE" ]; then
@@ -122,7 +120,7 @@ maintenance_menu() {
                     warn_if_ssh_over_vpn
                     [ -f "$WG_CONF" ] && systemctl restart awg-quick@wg0 2>/dev/null || true
                     [ -f "$NAIVE_CADDYFILE" ] && systemctl restart angum-naive.service 2>/dev/null || true
-        [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service 2>/dev/null || true
+                    [ -f "$XRAY_CONF" ] && systemctl restart angum-xray.service 2>/dev/null || true
                     reload_active_singbox >/dev/null 2>&1 || true
                     if [ -f "$OPENFLUX_CONF" ] && [ "${OPENFLUX_ENABLED:-off}" = "on" ]; then
                         local _c_of
@@ -136,18 +134,18 @@ maintenance_menu() {
                     sleep 1
                 fi
                 ;;
-            6)
+            5)
                 if [ ! -f "$OPENFLUX_CONF" ]; then
                     install_openflux_server
                 else
                     openflux_server_menu
                 fi
                 ;;
-            7) watchdog_menu ;;
-            8) telegram_bot_menu ;;
-            9) ssh_hardening_menu ;;
-            10) reboot_vps_server ;;
-            11)
+            6) watchdog_menu ;;
+            7) telegram_bot_menu ;;
+            8) ssh_hardening_menu ;;
+            9) reboot_vps_server ;;
+            10)
                 uninstall
                 if [ ! -f "$WG_CONF" ] && [ ! -f "$NAIVE_CADDYFILE" ] && [ ! -f "$OPENFLUX_CONF" ]; then
                     return
@@ -347,6 +345,34 @@ force_cleanup_tails() {
     read -r -p " Нажмите Enter, чтобы продолжить..."
 }
 
+view_audit_log() {
+    clear
+    echo -e "${CYAN}=========================================================${NC}"
+    echo -e " Журнал аудита действий (последние 30 записей)"
+    echo -e "${CYAN}=========================================================${NC}"
+    python3 "${ANGUM_ROOT}/py/angum/audit.py" --read 30 2>/dev/null | python3 -c '
+import json, sys, datetime
+try:
+    items = json.load(sys.stdin)
+except Exception:
+    items = []
+if not items:
+    print(" Записей аудита пока нет.")
+    sys.exit(0)
+for e in items:
+    ts = int(e.get("ts", 0) or 0)
+    dt = datetime.datetime.fromtimestamp(ts).strftime("%d.%m %H:%M") if ts else "--.-- --:--"
+    role = e.get("actor_role", "")
+    name = e.get("actor_name", "")
+    act = e.get("action", "")
+    tgt = f" [{e.get('target')}]" if e.get("target") else ""
+    det = f" — {e.get('detail')}" if e.get("detail") else ""
+    print(f" {dt} ({role}) {name}: {act}{tgt}{det}")
+' || echo " Журнал аудита недоступен."
+    echo -e "${CYAN}=========================================================${NC}"
+    read -r -p " Нажмите Enter для возврата..."
+}
+
 view_logs() {
     while true; do
         clear
@@ -494,8 +520,11 @@ handle_cli_args() {
             if [ -f /etc/systemd/system/angum-traffic.timer ]; then
                 setup_traffic_accounting >/dev/null 2>&1 && echo "[OK] traffic_flush.sh обновлён" || true
             fi
-            if [ -f "$WATCHDOG_TMR" ] && ! grep -q "watchdog_v3_warp_reprobe" "$WATCHDOG_SCRIPT" 2>/dev/null; then
-                setup_ext_watchdog >/dev/null 2>&1 && echo "[OK] watchdog.sh обновлён (v3)" || true
+            if [ -f "$WORKDIR/render_wg.sh" ] && ! grep -q "mangle_postrouting" "$WORKDIR/render_wg.sh" 2>/dev/null; then
+                ensure_wg_render_helper >/dev/null 2>&1 && echo "[OK] render_wg.sh обновлён (mangle MSS)" || true
+            fi
+            if [ -f "$WATCHDOG_TMR" ] && ! grep -q "watchdog_v6_full_guard" "$WATCHDOG_SCRIPT" 2>/dev/null; then
+                setup_ext_watchdog >/dev/null 2>&1 && echo "[OK] watchdog.sh обновлён (v6)" || true
             fi
             if [ ! -f "$HEALTH_TMR" ]; then
                 setup_health_autocheck >/dev/null 2>&1 && echo "[OK] суточный авточек включён" || true
@@ -510,17 +539,43 @@ handle_cli_args() {
                     sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$NAIVE_SVC" 2>/dev/null || true
                     _nv_u_chg=1
                 fi
+                if ! grep -q "^Environment=GOMEMLIMIT=" "$NAIVE_SVC" 2>/dev/null; then
+                    local _nv_gml
+                    _nv_gml=$(_angum_go_memlimit naive)
+                    sed -i "/^ExecStart=/i Environment=GOMEMLIMIT=${_nv_gml}" "$NAIVE_SVC" 2>/dev/null || true
+                    _nv_u_chg=1
+                fi
                 if [ "$_nv_u_chg" -eq 1 ]; then
                     systemctl daemon-reload >/dev/null 2>&1 || true
-                    echo "[OK] юнит angum-naive.service обновлён"
+                    echo "[OK] юнит angum-naive.service обновлён (GOMEMLIMIT)"
                 fi
+            fi
+            if [ -f "$SINGBOX_SVC" ]; then
+                local _sb_u_chg=0
+                if ! grep -q "^StartLimitIntervalSec=" "$SINGBOX_SVC" 2>/dev/null; then
+                    sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$SINGBOX_SVC" 2>/dev/null || true
+                    _sb_u_chg=1
+                fi
+                if ! grep -q "^Environment=GOMEMLIMIT=" "$SINGBOX_SVC" 2>/dev/null; then
+                    local _sb_gml
+                    _sb_gml=$(_angum_go_memlimit singbox)
+                    sed -i "/^ExecStart=/i Environment=GOMEMLIMIT=${_sb_gml}" "$SINGBOX_SVC" 2>/dev/null || true
+                    _sb_u_chg=1
+                fi
+                if [ "$_sb_u_chg" -eq 1 ]; then
+                    systemctl daemon-reload >/dev/null 2>&1 || true
+                    echo "[OK] юнит angum-singbox.service обновлён (GOMEMLIMIT)"
+                fi
+            fi
+            if [ -f /etc/sysctl.d/99-angum.conf ] && (( $(_angum_ram_mb) <= 2500 )) && grep -q "16777216" /etc/sysctl.d/99-angum.conf 2>/dev/null; then
+                apply_sysctl_tuning >/dev/null 2>&1 && echo "[OK] sysctl буферы адаптированы под RAM" || true
             fi
             if [ -f "$XRAY_SVC" ] && ! grep -q "^StartLimitIntervalSec=" "$XRAY_SVC" 2>/dev/null; then
                 sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$XRAY_SVC" 2>/dev/null || true
                 systemctl daemon-reload >/dev/null 2>&1 || true
                 echo "[OK] юнит angum-xray.service обновлён"
             fi
-            if [ -f "$NAIVE_CADDYFILE" ] && { ! grep -q "grace_period 5s" "$NAIVE_CADDYFILE" 2>/dev/null || grep -qE "^:443,[[:space:]]*${NAIVE_DOMAIN:-__none__}:443" "$NAIVE_CADDYFILE" 2>/dev/null || ! grep -q "^(angum_naive_route)" "$NAIVE_CADDYFILE" 2>/dev/null; }; then
+            if [ -f "$NAIVE_CADDYFILE" ] && { ! grep -q "grace_period 5s" "$NAIVE_CADDYFILE" 2>/dev/null || grep -qE "^:443,[[:space:]]*${NAIVE_DOMAIN:-__none__}:443" "$NAIVE_CADDYFILE" 2>/dev/null || ! grep -q "^(angum_naive_route)" "$NAIVE_CADDYFILE" 2>/dev/null || grep -A3 "handle @xray_direct" "$NAIVE_CADDYFILE" 2>/dev/null | grep -q "max_size" || { grep -q "@xray_direct" "$NAIVE_CADDYFILE" 2>/dev/null && ! grep -q "@naive_connect" "$NAIVE_CADDYFILE" 2>/dev/null; }; }; then
                 local _pu_cbak="${SESSION_TMP:-/tmp}/Caddyfile.pu.$$"
                 cp -f "$NAIVE_CADDYFILE" "$_pu_cbak" 2>/dev/null || true
                 rebuild_naive_caddyfile >/dev/null 2>&1 || true
@@ -533,7 +588,7 @@ handle_cli_args() {
                 fi
                 rm -f "$_pu_cbak"
             fi
-            if [ -f "$XRAY_CONF" ] && { ! grep -q '"X-Real-IP"' "$XRAY_CONF" 2>/dev/null || grep -q '"blackhole"' "$XRAY_CONF" 2>/dev/null; }; then
+            if [ -f "$XRAY_CONF" ] && { ! grep -q '"X-Real-IP"' "$XRAY_CONF" 2>/dev/null || grep -q '"blackhole"' "$XRAY_CONF" 2>/dev/null || { grep -q '"vless-xhttp-cdn"' "$XRAY_CONF" 2>/dev/null && ! grep -q '"CF-Connecting-IP"' "$XRAY_CONF" 2>/dev/null; } || ! grep -q '"connIdle"' "$XRAY_CONF" 2>/dev/null; }; then
                 local _pu_xbak="${SESSION_TMP:-/tmp}/xray.pu.$$"
                 cp -f "$XRAY_CONF" "$_pu_xbak" 2>/dev/null || true
                 rebuild_xray_config >/dev/null 2>&1 || true
@@ -550,6 +605,24 @@ handle_cli_args() {
                 rm -f "$_pu_xbak"
             fi
             ensure_server_country "0" >/dev/null 2>&1 || true
+            if [ -f "$SINGBOX_CONF" ] && [ -x "$SINGBOX_BIN" ]; then
+                local _pu_sb_tmp="${SESSION_TMP:-/tmp}/singbox.pu.$$.json"
+                if generate_singbox_config "$_pu_sb_tmp" >/dev/null 2>&1 && [ -s "$_pu_sb_tmp" ]; then
+                    if ! cmp -s "$_pu_sb_tmp" "$SINGBOX_CONF" 2>/dev/null; then
+                        if "$SINGBOX_BIN" check -c "$_pu_sb_tmp" >/dev/null 2>&1; then
+                            chmod 600 "$_pu_sb_tmp"
+                            mv -f "$_pu_sb_tmp" "$SINGBOX_CONF"
+                            if systemctl is-active --quiet angum-singbox.service 2>/dev/null; then
+                                systemctl restart angum-singbox.service >/dev/null 2>&1 || true
+                            fi
+                            echo "[OK] singbox.json обновлён (diff + check)"
+                        else
+                            echo "[WARN] новый singbox.json не прошёл проверку — оставлен прежний"
+                        fi
+                    fi
+                fi
+                rm -f "$_pu_sb_tmp"
+            fi
             if [ -f "$NAIVE_CADDYFILE" ]; then
                 rebuild_client_subscriptions >/dev/null 2>&1 && echo "[OK] подписки и rate-limit обновлены" || true
                 if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
@@ -559,6 +632,27 @@ handle_cli_args() {
                         systemctl restart nginx.service >/dev/null 2>&1 || true
                     fi
                 fi
+            fi
+            if declare -F run_targeted_autofix >/dev/null 2>&1; then
+                local _pu_hc_json _pu_fid _pu_imp _pu_ttl
+                _pu_hc_json=$(run_health_check_py "quick" "json" 2>/dev/null || echo '{}')
+                while IFS='|' read -r _pu_fid _pu_imp _pu_ttl; do
+                    [ -z "$_pu_fid" ] && continue
+                    [ "$_pu_imp" = "seamless" ] || continue
+                    case "$_pu_fid" in
+                        naive_rebuild|warp_reprobe|subs_rebuild|caddy_contract|watchdog_update|traffic_flush_update) continue ;;
+                    esac
+                    _apply_single_fix_id "$_pu_fid" >/dev/null 2>&1 && echo "[OK] auto-fix: ${_pu_ttl}" || true
+                done < <(python3 - "$_pu_hc_json" << 'PY_PU_FIX' 2>/dev/null || true
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    d = {}
+for s in d.get("fix_plan", []):
+    print(f"{s.get('id','')}|{s.get('impact','')}|{s.get('title','')}")
+PY_PU_FIX
+                )
             fi
             exit 0
             ;;

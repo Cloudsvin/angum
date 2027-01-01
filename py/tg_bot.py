@@ -440,22 +440,47 @@ class TelegramAPI:
             fields["reply_markup"] = reply_markup
         return self.call_multipart("sendPhoto", fields, "photo", filename, png_bytes, content_type="image/png")
 
-    def download_file(self, file_id: str, dst_path: str, timeout: int = 60) -> bool:
+    def send_photo_id(self, chat_id: int, file_id: str, caption: str = "", reply_markup: dict = None) -> dict:
+        params = {"chat_id": chat_id, "photo": file_id, "parse_mode": "HTML"}
+        if caption:
+            params["caption"] = caption[:1024]
+        if reply_markup:
+            params["reply_markup"] = reply_markup
+        res = self.call("sendPhoto", params, timeout=25)
+        if not res.get("ok") and reply_markup and "style" in json.dumps(reply_markup):
+            params["reply_markup"] = self._strip_button_styles(reply_markup)
+            res = self.call("sendPhoto", params, timeout=25)
+        return res
+
+    def download_file(self, file_id: str, dst_path: str, timeout: int = 60, max_bytes: int = 26214400) -> bool:
         info = self.call("getFile", {"file_id": file_id}, timeout=15)
         if not info.get("ok"):
             return False
-        fpath = (info.get("result") or {}).get("file_path", "")
-        if not fpath:
+        res = info.get("result") or {}
+        fpath = res.get("file_path", "")
+        fsize = int(res.get("file_size", 0) or 0)
+        if not fpath or (max_bytes > 0 and fsize > max_bytes):
             return False
         url = f"{self.api_root}/file/bot{self.token}/{fpath}"
+        written = 0
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                data = resp.read()
-            with open(dst_path, "wb") as wf:
-                wf.write(data)
+            with urllib.request.urlopen(url, timeout=timeout) as resp, open(dst_path, "wb") as wf:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if max_bytes > 0 and written > max_bytes:
+                        raise ValueError("file exceeds max_bytes limit")
+                    wf.write(chunk)
             os.chmod(dst_path, 0o600)
             return True
         except Exception:
+            try:
+                if os.path.exists(dst_path):
+                    os.unlink(dst_path)
+            except OSError:
+                pass
             return False
 
 
@@ -852,6 +877,8 @@ class AngumBot:
         self.health_cache = {}    # uid -> last healthcheck dict
         self.bc_drafts = {}       # uid -> {"target": str, "text": str, "targets": list}
         self.report_cooldowns = {}  # uid -> last support report ts
+        self.chat_cooldowns = {}    # uid -> last client->owner chat msg ts
+        self.reply_map = {}         # owner_msg_id -> {"tg_id": int, "client": str}
         self.bottom_kb_sent = set()  # (uid, is_admin) pairs that already got persistent ReplyKeyboard
         self.running = True
 
@@ -935,6 +962,32 @@ class AngumBot:
             except Exception:
                 pass
 
+    def _prune_runtime_caches(self, now_ts: int = None) -> None:
+        now_i = int(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            for cd_map in (self.chat_cooldowns, self.report_cooldowns):
+                stale = [k for k, ts in cd_map.items() if (now_i - int(ts or 0)) > 86400]
+                for k in stale:
+                    cd_map.pop(k, None)
+                while len(cd_map) > 500:
+                    cd_map.pop(next(iter(cd_map)), None)
+            for d_map, cap in (
+                (self.states, 200),
+                (self.rt_drafts, 200),
+                (self.bc_drafts, 200),
+                (self.health_cache, 200),
+                (self.reply_map, 200),
+            ):
+                while len(d_map) > cap:
+                    d_map.pop(next(iter(d_map)), None)
+            while len(self.ephemeral_msgs) > 200:
+                self.ephemeral_msgs.pop(next(iter(self.ephemeral_msgs)), None)
+            for cid_k, mids in list(self.ephemeral_msgs.items()):
+                if len(mids) > 20:
+                    self.ephemeral_msgs[cid_k] = mids[-20:]
+            if len(self.bottom_kb_sent) > 1000:
+                self.bottom_kb_sent.clear()
+
     def get_clients_for_tg_user(self, uid: int) -> list:
         res = self.angum.api("clients")
         if not res.get("ok"):
@@ -956,7 +1009,7 @@ class AngumBot:
 
     def bottom_reply_kb(self, uid: int) -> dict:
         if self.is_admin(uid):
-            rows = [[{"text": self.BTN_MAIN_MENU}, {"text": self.BTN_MY_PROFILE}]]
+            rows = [[{"text": self.BTN_MAIN_MENU}, {"text": self.BTN_GUIDES}]]
         else:
             rows = [[{"text": self.BTN_MY_PROFILE}, {"text": self.BTN_GUIDES}]]
         return {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
@@ -999,7 +1052,8 @@ class AngumBot:
             else:
                 ico = "⚪"
             kb.append([{"text": f"{ico} {cn}", "callback_data": f"me:v:{cn}"}])
-        kb.append([{"text": "📖 Инструкции", "callback_data": "gd:menu:me"}])
+        if not is_adm_v:
+            kb.append([{"text": "💬 Написать админу", "callback_data": "me:msg:_auto"}])
         return "\n".join(lines), {"inline_keyboard": kb}
 
     def main_menu_kb(self, uid: int, status_data: dict = None) -> dict:
@@ -1025,9 +1079,8 @@ class AngumBot:
             rows.extend([
                 [{"text": "🔀 Маршрутизация (Sing-box)", "callback_data": "rt:show"}],
                 [{"text": "🛠 Обслуживание", "callback_data": "mnt:menu"},
-                 {"text": "📖 Инструкции", "callback_data": "gd:menu:home"}],
-                [{"text": "👑 Админы", "callback_data": "adm:menu"},
-                 {"text": "🔄 Обновить", "callback_data": "m:home"}],
+                 {"text": "👑 Админы", "callback_data": "adm:menu"}],
+                [{"text": "🔄 Обновить", "callback_data": "m:home"}],
             ])
         else:
             top_row = [{"text": "👥 Клиенты", "callback_data": "cl:0"}]
@@ -1035,9 +1088,8 @@ class AngumBot:
                 top_row.append({"text": "👤 Мой профиль", "callback_data": "me:home"})
             rows = [
                 top_row,
-                [{"text": "📖 Инструкции", "callback_data": "gd:menu:home"},
-                 {"text": "🔁 Рестарт", "callback_data": "rst:menu"}],
-                [{"text": "🔄 Обновить", "callback_data": "m:home"}],
+                [{"text": "🔁 Рестарт", "callback_data": "rst:menu"},
+                 {"text": "🔄 Обновить", "callback_data": "m:home"}],
             ]
         return {"inline_keyboard": rows}
 
@@ -1245,11 +1297,13 @@ class AngumBot:
                 lines.append(f"Привязан TG ID: <code>{html.escape(str(c['tg_id']))}</code>")
 
         if for_client_self:
+            help_row = [{"text": "🛠 Нет связи?", "callback_data": f"me:help:{name}"}]
+            if not viewer_is_admin:
+                help_row.append({"text": "💬 Написать админу", "callback_data": f"me:msg:{name}"})
             kb = [
                 [{"text": "🔗 Ссылки и подписки", "callback_data": f"me:links:{name}"}],
-                [{"text": "🛠 Нет связи?", "callback_data": f"me:help:{name}"}],
-                [{"text": "📖 Инструкции", "callback_data": "gd:menu:me"},
-                 {"text": "🔄 Обновить", "callback_data": f"me:v:{name}"}],
+                help_row,
+                [{"text": "🔄 Обновить", "callback_data": f"me:v:{name}"}],
             ]
             if total_my_profiles > 1:
                 kb.append([{"text": "⬅️ Все мои профили", "callback_data": "me:home"}])
@@ -1341,6 +1395,8 @@ class AngumBot:
             [{"text": lbl, "callback_data": f"gd:show:{key}:{back}"}]
             for key, lbl, _ in GUIDE_PLATFORMS
         ]
+        if back == "me" and not is_owner:
+            kb.append([{"text": "💬 Написать админу", "callback_data": "me:msg:_auto"}])
         back_cb = "me:home" if back == "me" else "m:home"
         kb.append([{"text": "⬅️ Назад", "callback_data": back_cb}])
         return "\n".join(lines), {"inline_keyboard": kb}
@@ -1915,12 +1971,10 @@ class AngumBot:
                  {"text": "🐕 Watchdog", "callback_data": "wd:menu"}],
                 [{"text": "💾 Бэкапы", "callback_data": "bkp:menu"},
                  {"text": "⬆️ Обновления", "callback_data": "upd:menu"}],
-                [{"text": "📜 Логи служб", "callback_data": "log:menu"},
-                 {"text": "🔒 Анти-шеринг", "callback_data": "shr:menu"}],
-                [{"text": "🛡 Защита VPS (SSH/F2B)", "callback_data": "vps:menu"}],
+                [{"text": "🔒 Анти-шеринг", "callback_data": "shr:menu"},
+                 {"text": "🛡 Защита VPS (SSH/F2B)", "callback_data": "vps:menu"}],
                 spd_row,
-                [{"text": "📢 Написать клиентам", "callback_data": "bc:menu"},
-                 {"text": "📋 Журнал аудита", "callback_data": "aud:view:20"}],
+                [{"text": "📢 Написать клиентам", "callback_data": "bc:menu"}],
                 [{"text": "🔁 Рестарт служб", "callback_data": "rst:menu"},
                  {"text": "🔄 Reboot VPS", "callback_data": "mnt:rebq"}],
             ]
@@ -1978,6 +2032,8 @@ class AngumBot:
              {"text": "🔄 Переподобрать WARP", "callback_data": "wd:set:warp-reset"}],
             [{"text": f"🩺 Авточек 24ч: {'Выкл' if dh_act else 'Вкл'}", "callback_data": f"wd:set:{'daily-off' if dh_act else 'daily-on'}"},
              {"text": "🔄 Обновить", "callback_data": "wd:menu"}],
+            [{"text": "📜 Логи служб", "callback_data": "log:menu"},
+             {"text": "📋 Журнал аудита", "callback_data": "aud:view:20"}],
             [{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}],
         ]
         return "\n".join(lines), {"inline_keyboard": kb}
@@ -2089,8 +2145,10 @@ class AngumBot:
             )
             kb = [
                 [{"text": "📨 Сообщить администратору", "callback_data": f"me:report:{name}"}],
-                [{"text": "⬅️ К профилю", "callback_data": f"me:v:{name}"}],
             ]
+            if not viewer_is_admin:
+                kb.append([{"text": "💬 Написать админу", "callback_data": f"me:msg:{name}"}])
+            kb.append([{"text": "⬅️ К профилю", "callback_data": f"me:v:{name}"}])
             return txt, {"inline_keyboard": kb}
 
         hc = self.angum.api("healthcheck", "quick", timeout=25)
@@ -2122,8 +2180,10 @@ class AngumBot:
         kb = [
             [{"text": "🔗 Ссылки и подписки", "callback_data": f"me:links:{name}"}],
             [{"text": "📨 Сообщить администратору", "callback_data": f"me:report:{name}"}],
-            [{"text": "⬅️ К профилю", "callback_data": f"me:v:{name}"}],
         ]
+        if not viewer_is_admin:
+            kb.append([{"text": "💬 Написать админу", "callback_data": f"me:msg:{name}"}])
+        kb.append([{"text": "⬅️ К профилю", "callback_data": f"me:v:{name}"}])
         return txt, {"inline_keyboard": kb}
 
     def render_offsite_backup_menu(self):
@@ -2226,7 +2286,7 @@ class AngumBot:
         kb = {
             "inline_keyboard": [
                 [{"text": "🔄 Обновить", "callback_data": f"aud:view:{limit}"},
-                 {"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}],
+                 {"text": "⬅️ Watchdog", "callback_data": "wd:menu"}],
             ]
         }
         return txt, kb
@@ -2500,6 +2560,94 @@ class AngumBot:
 
     # ---------- Update Dispatch ----------
 
+    def _remember_owner_reply(self, owner_msg_id: int, target_uid: int, client_name: str) -> None:
+        if not owner_msg_id:
+            return
+        with self._lock:
+            self.reply_map[int(owner_msg_id)] = {"tg_id": int(target_uid), "client": str(client_name)}
+            while len(self.reply_map) > 200:
+                oldest = next(iter(self.reply_map))
+                self.reply_map.pop(oldest, None)
+
+    def _send_support_to_owner(self, uid: int, sender: dict, c_name: str, text: str, photo_file_id: str = "") -> tuple:
+        now_ts = int(time.time())
+        with self._lock:
+            last_t = int(self.chat_cooldowns.get(uid, 0) or 0)
+            owner_id = int(self.cfg.get("owner_id", 0) or 0)
+        if (now_ts - last_t) < 15:
+            return False, max(1, 15 - (now_ts - last_t))
+        if not owner_id:
+            return False, -1
+        with self._lock:
+            self.chat_cooldowns[uid] = now_ts
+
+        ci_r = self.angum.api("client-info", c_name)
+        c_obj = ci_r.get("client", {}) if ci_r.get("ok") else {}
+        st_s = "⏸ Пауза" if c_obj.get("paused") else ("🟢 Онлайн" if c_obj.get("online") else "✅ Включён")
+        tr = c_obj.get("traffic") or {}
+        tot_b = int(tr.get("total_bytes", 0) or 0)
+        lim_gb = float(c_obj.get("limit_gb", 0) or 0)
+        tr_s = f"{fmt_bytes(tot_b)} / {lim_gb:g} GiB" if lim_gb > 0 else fmt_bytes(tot_b)
+        exp_d = str(c_obj.get("expire_date", "") or "").strip()
+        exp_s = f" · До: <code>{html.escape(exp_d)}</code>" if exp_d else ""
+
+        uname = str(sender.get("username") or "").strip()
+        fname = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x).strip()
+        who = f"@{uname}" if uname else (fname or f"User {uid}")
+        body_part = f"\n\n{html.escape(text)}" if text else ""
+        hdr = (
+            f"📩 <b>Сообщение от <code>{html.escape(c_name)}</code></b> ({html.escape(who)} · <code>{uid}</code>)\n"
+            f"Статус: {st_s} · Трафик: <b>{tr_s}</b>{exp_s}"
+            f"{body_part}\n\n"
+            f"<i>Ответьте кнопкой ниже или свайпом (Reply) на это сообщение.</i>"
+        )
+        kb = {
+            "inline_keyboard": [
+                [{"text": "↩️ Ответить", "callback_data": f"chat:reply:{uid}:{c_name}"},
+                 {"text": "👤 Профиль", "callback_data": f"c:v:{c_name}"}],
+                [{"text": "🗑 Удалить", "callback_data": "ep:del"}],
+            ]
+        }
+        if photo_file_id:
+            resp = self.tg.send_photo_id(owner_id, photo_file_id, caption=hdr[:1024], reply_markup=kb)
+        else:
+            resp = self.tg.send_message(owner_id, hdr[:4000], reply_markup=kb)
+        if isinstance(resp, dict) and resp.get("ok"):
+            mid = (resp.get("result") or {}).get("message_id")
+            if mid:
+                self._remember_owner_reply(int(mid), uid, c_name)
+            self.log_audit(uid, "client_msg_owner", target=c_name, detail="photo" if photo_file_id else "text")
+            return True, 0
+        return False, -2
+
+    def _send_owner_reply_to_client(self, owner_uid: int, target_uid: int, c_name: str, text: str, photo_file_id: str = "") -> bool:
+        cli_kb = {
+            "inline_keyboard": [
+                [{"text": "↩️ Ответить админу", "callback_data": f"me:msg:{c_name}"},
+                 {"text": "🗑 Удалить", "callback_data": "ep:del"}],
+            ]
+        }
+        body = f"💬 <b>Ответ администратора:</b>\n\n{html.escape(text)}" if text else "💬 <b>Ответ администратора:</b>"
+        if photo_file_id:
+            r = self.tg.send_photo_id(target_uid, photo_file_id, caption=body[:1024], reply_markup=cli_kb)
+        else:
+            r = self.tg.send_message(target_uid, body[:4000], reply_markup=cli_kb)
+        ok = bool(isinstance(r, dict) and r.get("ok"))
+        self.log_audit(owner_uid, "owner_msg_client", target=c_name, detail=("ok" if ok else "fail"))
+        if ok:
+            self.tg.send_message(
+                owner_uid,
+                f"✅ Ответ отправлен клиенту <code>{html.escape(c_name)}</code>.",
+                reply_markup={"inline_keyboard": [[{"text": "👤 Профиль", "callback_data": f"c:v:{c_name}"}, {"text": "🗑 Удалить", "callback_data": "ep:del"}]]},
+            )
+        else:
+            self.tg.send_message(
+                owner_uid,
+                f"❌ Не удалось доставить ответ клиенту <code>{html.escape(c_name)}</code> (возможно, бот заблокирован).",
+                reply_markup=self.ephemeral_kb(),
+            )
+        return ok
+
     def handle_update(self, upd: dict) -> None:
         self.reload_config()
         if "message" in upd:
@@ -2539,6 +2687,16 @@ class AngumBot:
                 txt, kb = self.render_main_panel(uid)
                 self.tg.send_message(uid, txt, reply_markup=kb)
                 return
+            if text == self.BTN_GUIDES:
+                if user_mid:
+                    self.tg.delete_message(uid, user_mid)
+                with self._lock:
+                    self.states.pop(uid, None)
+                self.clear_ephemeral(uid)
+                self.ensure_bottom_menu(uid)
+                g_txt, g_kb = self.render_guides_menu(back="home", is_owner=self.is_owner(uid))
+                self.tg.send_message(uid, g_txt, reply_markup=g_kb)
+                return
             if text == self.BTN_MY_PROFILE:
                 if user_mid:
                     self.tg.delete_message(uid, user_mid)
@@ -2569,6 +2727,17 @@ class AngumBot:
             if has_state:
                 self.handle_admin_state_input(uid, msg, text)
                 return
+            if self.is_owner(uid) and isinstance(msg.get("reply_to_message"), dict):
+                r_mid = int(msg["reply_to_message"].get("message_id", 0) or 0)
+                with self._lock:
+                    r_tgt = self.reply_map.get(r_mid)
+                if r_tgt:
+                    photos = msg.get("photo") or []
+                    p_id = str(photos[-1].get("file_id", "") or "") if photos else ""
+                    body = (msg.get("text") or msg.get("caption") or "").strip()
+                    if body or p_id:
+                        self._send_owner_reply_to_client(uid, r_tgt["tg_id"], r_tgt["client"], body, p_id)
+                        return
             self.clear_ephemeral(uid)
             self.ensure_bottom_menu(uid)
             txt, kb = self.render_main_panel(uid)
@@ -2579,12 +2748,61 @@ class AngumBot:
         if my_clients:
             if text in (self.BTN_MY_PROFILE, self.BTN_GUIDES) and user_mid:
                 self.tg.delete_message(uid, user_mid)
+            if text in (self.BTN_MY_PROFILE, self.BTN_GUIDES, "/start", "/cancel"):
+                with self._lock:
+                    had_st = self.states.pop(uid, None)
+                self.clear_ephemeral(uid)
+                self.ensure_bottom_menu(uid, force=text.startswith("/start"))
+                if text == self.BTN_GUIDES:
+                    g_txt, g_kb = self.render_guides_menu(back="me", is_owner=False)
+                    self.tg.send_message(uid, g_txt, reply_markup=g_kb)
+                    return
+                txt, kb = self.render_my_profile_view(uid)
+                prefix = "Отправка отменена.\n\n" if (text == "/cancel" and had_st) else ""
+                self.tg.send_message(uid, prefix + txt, reply_markup=kb)
+                return
+
+            with self._lock:
+                c_st = self.states.get(uid)
+            if c_st and c_st.get("step") == "client_chat_msg":
+                c_name = str((c_st.get("data") or {}).get("client") or my_clients[0]["name"])
+                photos = msg.get("photo") or []
+                p_id = str(photos[-1].get("file_id", "") or "") if photos else ""
+                body = (msg.get("text") or msg.get("caption") or "").strip()
+                if not body and not p_id:
+                    self.tg.send_message(
+                        uid,
+                        "❌ Отправьте текстовое сообщение или фото/скриншот (или нажмите /cancel).",
+                        reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": f"me:msg_cancel:{c_name}"}]]},
+                    )
+                    return
+                with self._lock:
+                    self.states.pop(uid, None)
+                ok_s, wait_s = self._send_support_to_owner(uid, sender, c_name, body, p_id)
+                if ok_s:
+                    self.tg.send_message(
+                        uid,
+                        "✅ <b>Сообщение отправлено администратору!</b>\nКогда он ответит, вы получите сообщение прямо здесь.",
+                        reply_markup={"inline_keyboard": [[{"text": "⬅️ К профилю", "callback_data": f"me:v:{c_name}"}]]},
+                    )
+                elif wait_s > 0:
+                    with self._lock:
+                        self.states[uid] = c_st
+                    self.tg.send_message(
+                        uid,
+                        f"⏳ Подождите ~{wait_s} сек перед отправкой следующего сообщения.",
+                        reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": f"me:msg_cancel:{c_name}"}]]},
+                    )
+                else:
+                    self.tg.send_message(
+                        uid,
+                        "⚠️ Не удалось отправить сообщение администратору. Попробуйте позже.",
+                        reply_markup={"inline_keyboard": [[{"text": "⬅️ К профилю", "callback_data": f"me:v:{c_name}"}]]},
+                    )
+                return
+
             self.clear_ephemeral(uid)
             self.ensure_bottom_menu(uid, force=text.startswith("/start"))
-            if text == self.BTN_GUIDES:
-                g_txt, g_kb = self.render_guides_menu(back="me", is_owner=False)
-                self.tg.send_message(uid, g_txt, reply_markup=g_kb)
-                return
             txt, kb = self.render_my_profile_view(uid)
             self.tg.send_message(uid, txt, reply_markup=kb)
             return
@@ -2901,6 +3119,20 @@ class AngumBot:
             self.tg.send_message(uid, f"✅ Тайминги Sing-box обновлены!\n\n{txt}", reply_markup=kb)
             return
 
+        if step == "owner_chat_reply":
+            if not is_own:
+                return
+            photos = msg.get("photo") or []
+            p_id = str(photos[-1].get("file_id", "") or "") if photos else ""
+            body = (msg.get("text") or msg.get("caption") or "").strip()
+            if not body and not p_id:
+                with self._lock:
+                    self.states[uid] = st
+                self.tg.send_message(uid, "❌ Отправьте текст или фото/скриншот с подписью (или /cancel):")
+                return
+            self._send_owner_reply_to_client(uid, int(data["target_uid"]), str(data["client"]), body, p_id)
+            return
+
         if step == "bc_compose":
             msg_txt = text.strip()
             if not msg_txt:
@@ -3089,10 +3321,14 @@ class AngumBot:
             is_adm_v = self.is_admin(uid)
             if act == "home":
                 self.tg.answer_callback(cb_id)
+                with self._lock:
+                    self.states.pop(uid, None)
                 self.clear_ephemeral(chat_id)
                 txt, kb = self.render_my_profile_view(uid)
                 self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
                 return
+            if act == "msg" and c_name == "_auto" and my_clients:
+                c_name = sorted(my_clients)[0]
             if c_name not in my_clients:
                 self.tg.answer_callback(cb_id, "⛔ Нет доступа к этому профилю", show_alert=True)
                 return
@@ -3114,6 +3350,22 @@ class AngumBot:
                 self.tg.edit_message(chat_id, msg_id, "🛠 <i>Проверяю статус вашего профиля и сервера...</i>")
                 h_txt, h_kb = self.render_client_help_panel(c_name, viewer_is_admin=is_adm_v)
                 self.tg.edit_message(chat_id, msg_id, h_txt, reply_markup=h_kb)
+            elif act == "msg":
+                self.clear_ephemeral(chat_id)
+                with self._lock:
+                    self.states[uid] = {"step": "client_chat_msg", "data": {"client": c_name}}
+                self.tg.send_message(
+                    chat_id,
+                    f"💬 <b>Написать администратору</b> (профиль <code>{html.escape(c_name)}</code>)\n\n"
+                    f"Отправьте текстовое сообщение или фото/скриншот с подписью.\n"
+                    f"<i>Для отмены нажмите кнопку ниже или отправьте /cancel:</i>",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": f"me:msg_cancel:{c_name}"}]]},
+                )
+            elif act == "msg_cancel":
+                with self._lock:
+                    self.states.pop(uid, None)
+                txt, kb = self.render_client_card(c_name, for_client_self=True, viewer_is_admin=is_adm_v, total_my_profiles=len(my_clients))
+                self.tg.edit_message(chat_id, msg_id, txt, reply_markup=kb)
             elif act == "report":
                 now_ts = int(time.time())
                 with self._lock:
@@ -3156,6 +3408,7 @@ class AngumBot:
                     if isinstance(r_rep, dict) and r_rep.get("ok"):
                         mid = (r_rep.get("result") or {}).get("message_id")
                         if mid:
+                            self._remember_owner_reply(int(mid), uid, c_name)
                             _append_persisted_ephemeral(owner_id, int(mid))
                 self.log_audit(uid, "client_support_report", target=c_name, detail=f"health={h_sc}/100")
                 self.tg.edit_message(
@@ -3170,7 +3423,7 @@ class AngumBot:
             return
 
         is_own = self.is_owner(uid)
-        owner_only_prefixes = ("awg:", "nv:", "xr:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:", "shr:", "spd:", "hl:", "bc:", "aud:")
+        owner_only_prefixes = ("awg:", "nv:", "xr:", "of:", "cof:", "rt:", "sbe:", "tun:", "st:", "bkp:", "adm:", "mnt:", "upd:", "log:", "vps:", "shr:", "spd:", "hl:", "bc:", "aud:", "chat:", "wd:")
         if data in ("m:diag", "m:diagfix", "cl:delallq", "cl:delall") or data.startswith(owner_only_prefixes):
             if not is_own:
                 self.tg.answer_callback(cb_id, "⛔ Доступно только Владельцу (Owner)", show_alert=True)
@@ -4346,7 +4599,7 @@ class AngumBot:
                         [{"text": "Sing-box", "callback_data": "log:singbox"},
                          {"text": "Watchdog", "callback_data": "log:watchdog"}],
                         [{"text": "Telegram-бот", "callback_data": "log:bot"}],
-                        [{"text": "⬅️ Обслуживание", "callback_data": "mnt:menu"}],
+                        [{"text": "⬅️ Watchdog", "callback_data": "wd:menu"}],
                     ]
                 }
                 self.tg.edit_message(chat_id, msg_id, "📜 <b>Просмотр логов служб</b>\nВыберите источник:", reply_markup=kb)
@@ -4518,12 +4771,15 @@ class AngumBot:
                 txt, kb = self.render_broadcast_menu()
                 self.tg.edit_message(chat_id, msg_id, "⚠️ Черновик сообщения истёк.\n\n" + txt, reply_markup=kb)
                 return
-            del_kb = {"inline_keyboard": [[{"text": "🗑 Удалить", "callback_data": "ep:del"}]]}
             body = f"📢 <b>Сообщение от администратора:</b>\n\n{html.escape(draft['text'])}"
             ok_cnt = 0
             fail_cnt = 0
             for cid_i, _cn in draft["targets"]:
-                r_bc = self.tg.send_message(cid_i, body, reply_markup=del_kb)
+                cli_bc_kb = {"inline_keyboard": [[
+                    {"text": "↩️ Ответить админу", "callback_data": f"me:msg:{_cn}"},
+                    {"text": "🗑 Удалить", "callback_data": "ep:del"},
+                ]]}
+                r_bc = self.tg.send_message(cid_i, body, reply_markup=cli_bc_kb)
                 if isinstance(r_bc, dict) and r_bc.get("ok"):
                     ok_cnt += 1
                 else:
@@ -4536,6 +4792,26 @@ class AngumBot:
                 f"✅ <b>Отправка завершена!</b> Доставлено: <b>{ok_cnt}</b>" + (f", ошибок: <b>{fail_cnt}</b>" if fail_cnt else "") + "\n\n" + txt,
                 reply_markup=kb,
             )
+
+        # ---------- Owner: Client <-> Owner Mini-Chat (chat:*) ----------
+        elif data.startswith("chat:"):
+            cparts = data.split(":")
+            cact = cparts[1] if len(cparts) > 1 else ""
+            if cact == "reply" and len(cparts) >= 4 and cparts[2].isdigit():
+                t_uid = int(cparts[2])
+                t_cn = cparts[3]
+                with self._lock:
+                    self.states[uid] = {"step": "owner_chat_reply", "data": {"target_uid": t_uid, "client": t_cn}}
+                self.tg.send_message(
+                    chat_id,
+                    f"↩️ <b>Ответ клиенту <code>{html.escape(t_cn)}</code></b>\n\n"
+                    f"Отправьте текст или фото/скриншот с подписью (или /cancel):",
+                    reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "chat:cancel"}]]},
+                )
+            elif cact == "cancel":
+                with self._lock:
+                    self.states.pop(uid, None)
+                self.tg.edit_message(chat_id, msg_id, "Отправка ответа отменена.", reply_markup=self.ephemeral_kb())
 
         # ---------- Owner: Audit Log (aud:*) ----------
         elif data.startswith("aud:view"):
@@ -4813,9 +5089,13 @@ class AngumBot:
 
         offset = 0
         backoff = 2
+        last_cache_prune = time.time()
         with ThreadPoolExecutor(max_workers=6, thread_name_prefix="angum-bot") as pool:
             while self.running:
                 now_m = time.time()
+                if (now_m - last_cache_prune) >= 3600:
+                    last_cache_prune = now_m
+                    self._prune_runtime_caches(int(now_m))
                 if sync_guides_from_github and (now_m - last_guides_sync) >= 259200:
                     last_guides_sync = now_m
                     pool.submit(_bg_sync_guides)

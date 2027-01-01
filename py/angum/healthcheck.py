@@ -39,8 +39,8 @@ FIX_CATALOG: dict[str, tuple[int, str, str, str]] = {
     "caddy_contract":       (30, "Пересобрать Caddyfile (grace_period 5s, TLS reload)", "seamless", "без разрыва"),
     "naive_rebuild":        (32, "Пересобрать angum-naive (поддержка трекинга IP)",   "restart",  "пересборка 1–3 мин"),
     "xray_tff":             (35, "Включить trustedXForwardedFor в Xray + рестарт Xray", "restart",  "рестарт Xray"),
-    "watchdog_update":      (40, "Обновить Watchdog (v3: Caddy/Xray/Nginx + WARP)",     "seamless", "без разрыва"),
-    "traffic_flush_update": (45, "Обновить traffic_flush.sh (v5 + IP Xray + портал)",       "seamless", "без разрыва"),
+    "watchdog_update":      (40, "Обновить Watchdog (v6: AWG/Bot + внешний WARP)",       "seamless", "без разрыва"),
+    "traffic_flush_update": (45, "Обновить traffic_flush.sh (v8 + IPv4-mapped + портал)", "seamless", "без разрыва"),
     "awg_sync":             (50, "Синхронизировать .conf клиентов AWG 3.1",             "seamless", "без разрыва"),
     "geo_srs":              (55, "Докачать базы GeoIP / Geosite (.srs)",                "seamless", "без разрыва"),
     "decoy_fouc":           (58, "Обновить заглушку Nginx (Anti-FOUC / кэш статики)",   "seamless", "без разрыва"),
@@ -342,10 +342,10 @@ def _check_system(ctx: dict, deep: bool) -> dict:
     nv_svc = ctx["naive_svc"]
     if os.path.isfile(nv_svc):
         txt = _read_text(nv_svc)
-        if "TimeoutStopSec=" in txt and "StartLimitIntervalSec=0" in txt:
-            lb.add("unit_naive", "Юнит angum-naive.service", "ok", "TimeoutStopSec и StartLimitIntervalSec=0 заданы")
+        if "TimeoutStopSec=" in txt and "StartLimitIntervalSec=0" in txt and "GOMEMLIMIT=" in txt:
+            lb.add("unit_naive", "Юнит angum-naive.service", "ok", "TimeoutStopSec, StartLimitIntervalSec=0 и GOMEMLIMIT заданы")
         else:
-            lb.add("unit_naive", "Юнит angum-naive.service", "warn", "нет TimeoutStopSec=10 или StartLimitIntervalSec=0", fix_id="unit_naive")
+            lb.add("unit_naive", "Юнит angum-naive.service", "warn", "нет TimeoutStopSec=10, StartLimitIntervalSec=0 или GOMEMLIMIT", fix_id="unit_naive")
 
     xr_svc = ctx["xray_svc"]
     if os.path.isfile(xr_svc):
@@ -536,7 +536,8 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
         has_connect_blk = bool(re.search(r"^:443\s*\{", c_txt, re.M)) and (
             "import angum_naive_route" in c_txt or "forward_proxy" in c_txt.split(":443 {", 1)[-1]
         )
-        if has_gp and not bad_catchall and has_connect_blk:
+        bad_direct_cap = bool(re.search(r"handle\s+@xray_direct\s*\{\s*request_body\s*\{[^}]*max_size", c_txt, re.S))
+        if has_gp and not bad_catchall and has_connect_blk and not bad_direct_cap:
             lb.add("caddy_contract", "Контракт Caddy (TLS/CONNECT/Grace)", "ok", "grace_period 5s, автопродление TLS и маршрут CONNECT :443 активны")
         else:
             probs = []
@@ -546,6 +547,8 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
                 probs.append("совмещённый :443 блокирует автопродление TLS")
             if not has_connect_blk:
                 probs.append("нет catch-all :443 для NaiveProxy CONNECT (клиенты получат обрыв соединения!)")
+            if bad_direct_cap:
+                probs.append("max_size 2MB на @xray_direct обрывает stream-up/auto")
             st_cc = "fail" if not has_connect_blk else "warn"
             lb.add("caddy_contract", "Контракт Caddy (TLS/CONNECT/Grace)", st_cc, "; ".join(probs), fix_id="caddy_contract")
 
@@ -562,8 +565,15 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
                 isinstance(lst, list) and any(str(x).lower() == "x-real-ip" for x in lst)
                 for lst in tff_lists
             )
-            if has_tff:
-                lb.add("xray_tff", "Xray trustedXForwardedFor", "ok", "X-Real-IP настроен — реальные IP клиентов включены")
+            cdn_inbs = [i for i in vless_inbs if i.get("tag") == "vless-xhttp-cdn"]
+            cdn_cf_ok = all(
+                any(str(x).lower() == "cf-connecting-ip" for x in (((i.get("streamSettings") or {}).get("sockopt") or {}).get("trustedXForwardedFor") or []))
+                for i in cdn_inbs
+            )
+            if has_tff and cdn_cf_ok:
+                lb.add("xray_tff", "Xray trustedXForwardedFor", "ok", "X-Real-IP" + (" + CF-Connecting-IP (CDN)" if cdn_inbs else "") + " настроен")
+            elif has_tff and not cdn_cf_ok:
+                lb.add("xray_tff", "Xray trustedXForwardedFor", "warn", "в vless-xhttp-cdn нет CF-Connecting-IP (риск ложного анти-шеринга)", fix_id="xray_tff")
             else:
                 cur_tff = tff_lists[0] if tff_lists else []
                 det_tff = f'устаревшее значение {cur_tff} — требуется ["X-Real-IP"]' if cur_tff else "не задан — анти-шеринг не видит реальные IP Xray"
@@ -617,16 +627,16 @@ def _check_configs(ctx: dict, deep: bool) -> dict:
     tf_sh = os.path.join(ctx["workdir"], "traffic_flush.sh")
     if os.path.isfile(tf_sh):
         t_txt = _read_text(tf_sh)
-        if "traffic_flush_v6_portal_fix" in t_txt:
-            lb.add("tf_ver", "Скрипт traffic_flush.sh", "ok", "актуален (v6)")
+        if "traffic_flush_v8_ipv4mapped" in t_txt:
+            lb.add("tf_ver", "Скрипт traffic_flush.sh", "ok", "актуален (v8)")
         else:
             lb.add("tf_ver", "Скрипт traffic_flush.sh", "warn", "устаревшая версия (нужно обновление)", fix_id="traffic_flush_update")
 
     wd_sh = ctx["watchdog_script"]
     if os.path.isfile(wd_sh):
         w_txt = _read_text(wd_sh)
-        if "watchdog_v4_sliding_warp" in w_txt:
-            lb.add("wd_ver", "Скрипт watchdog.sh", "ok", "актуален (v4: отдельный лок + окно WARP)")
+        if "watchdog_v6_full_guard" in w_txt:
+            lb.add("wd_ver", "Скрипт watchdog.sh", "ok", "актуален (v6: AWG/Bot + внешний WARP)")
         else:
             lb.add("wd_ver", "Скрипт watchdog.sh", "warn", "устаревшая версия без контроля Caddy/Xray или WARP", fix_id="watchdog_update")
 

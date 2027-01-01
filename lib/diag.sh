@@ -1294,6 +1294,12 @@ _apply_single_fix_id() {
                 sed -i '/^\[Service\]/i StartLimitIntervalSec=0' "$NAIVE_SVC" 2>/dev/null || true
                 _chg=1
             fi
+            if ! grep -q "^Environment=GOMEMLIMIT=" "$NAIVE_SVC" 2>/dev/null; then
+                local _nv_gml
+                _nv_gml=$(_angum_go_memlimit naive)
+                sed -i "/^ExecStart=/i Environment=GOMEMLIMIT=${_nv_gml}" "$NAIVE_SVC" 2>/dev/null || true
+                _chg=1
+            fi
             [ "$_chg" -eq 1 ] && systemctl daemon-reload >/dev/null 2>&1 || true
             ;;
         unit_xray)

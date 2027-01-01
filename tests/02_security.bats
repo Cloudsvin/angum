@@ -151,3 +151,23 @@ setup() {
     grep -q 'GOGC=50' "$ANGUM_ROOT/lib/naive.sh"
     grep -q 'GOTMPDIR=' "$ANGUM_ROOT/lib/openflux.sh"
 }
+
+@test "v4.10.8: _is_safe_tar_archive rejects symlinks/hardlinks/tar-bombs in strict mode while allowing extwg backup symlinks" {
+    mkdir -p "$BATS_TEST_TMPDIR/sym_src"
+    ln -s /etc/passwd "$BATS_TEST_TMPDIR/sym_src/index.html"
+    tar -czf "$BATS_TEST_TMPDIR/evil_sym.tar.gz" -C "$BATS_TEST_TMPDIR/sym_src" index.html
+
+    run _is_safe_tar_archive "$BATS_TEST_TMPDIR/evil_sym.tar.gz" "strict"
+    [ "$status" -ne 0 ]
+    run _is_safe_tar_archive "$BATS_TEST_TMPDIR/evil_sym.tar.gz"
+    [ "$status" -ne 0 ]
+
+    mkdir -p "$BATS_TEST_TMPDIR/bkp_src/etc/wireguard"
+    ln -s /etc/amnezia/amneziawg/extwg1.conf "$BATS_TEST_TMPDIR/bkp_src/etc/wireguard/extwg1.conf"
+    tar -czf "$BATS_TEST_TMPDIR/valid_bkp.tar.gz" -C "$BATS_TEST_TMPDIR/bkp_src" etc/wireguard/extwg1.conf
+
+    run _is_safe_tar_archive "$BATS_TEST_TMPDIR/valid_bkp.tar.gz"
+    [ "$status" -eq 0 ]
+    run _is_safe_tar_archive "$BATS_TEST_TMPDIR/valid_bkp.tar.gz" "strict"
+    [ "$status" -ne 0 ]
+}

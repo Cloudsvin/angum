@@ -24,7 +24,7 @@ _opera_curl_arg() {
 ensure_wg_render_helper() {
     local helper="$WORKDIR/render_wg.sh"
     mkdir -p "$WORKDIR" && chmod 700 "$WORKDIR"
-    if [ -x "$helper" ] && grep -q "angum_extwg1_nat" "$helper" 2>/dev/null; then
+    if [ -x "$helper" ] && grep -q "mangle_postrouting" "$helper" 2>/dev/null; then
         return 0
     fi
 
@@ -68,8 +68,9 @@ BEGIN { IGNORECASE = 1 }
     print "PostUp = ip rule add fwmark " tbl " table " tbl " prio " p_fwm
     print "PostUp = nft \"delete table ip " ntbl "\" 2>/dev/null || true"
     print "PostUp = nft \"add table ip " ntbl "\""
+    print "PostUp = nft \"add chain ip " ntbl " mangle_postrouting { type filter hook postrouting priority mangle; policy accept; }\""
+    print "PostUp = nft \"add rule ip " ntbl " mangle_postrouting oifname %i tcp flags syn / syn,rst tcp option maxseg size set rt mtu\""
     print "PostUp = nft \"add chain ip " ntbl " postrouting { type nat hook postrouting priority 100; policy accept; }\""
-    print "PostUp = nft \"add rule ip " ntbl " postrouting oifname %i tcp flags syn / syn,rst tcp option maxseg size set rt mtu\""
     print "PostUp = nft \"add rule ip " ntbl " postrouting oifname %i masquerade\""
     print "PreDown = nft \"delete table ip " ntbl "\" 2>/dev/null || true"
     print "PreDown = bash -c \"while ip rule del oif %i table " tbl " 2>/dev/null; do :; done; while ip rule del fwmark " tbl " table " tbl " 2>/dev/null; do :; done\""

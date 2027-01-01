@@ -364,18 +364,19 @@ _api_cmd_clients_json() {
     python3 - "$WORKDIR" "$WG_CONF" "$CLIENTS_DIR" "$NAIVE_USERS" "$OPENFLUX_CLIENTS_DIR" \
         "$CLIENT_META" "$WORKDIR/client_traffic.json" "${NAIVE_DOMAIN:-}" "${NAIVE_PORT:-443}" \
         "$single_target" "${ANGUM_ROOT}/py" "${XRAY_CONF:-}" "${XRAY_DOMAIN:-}" "${XRAY_CDN_DOMAIN:-}" \
-        "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "${NODE_LABEL:-${SERVER_COUNTRY:-}}" << 'PY_API_CLIENTS'
+        "${XRAY_PATH:-}" "${XRAY_CDN_PATH:-}" "${XRAY_MODE:-packet-up}" "${XRAY_XMUX:-on}" "${NODE_LABEL:-${SERVER_COUNTRY:-}}" "${XRAY_FP:-chrome}" << 'PY_API_CLIENTS'
 import sys, os, json, time
 
 (workdir, wg_conf, clients_dir, naive_users, of_dir,
  meta_path, traffic_path, domain, nport, single_target,
- angum_py, xray_conf, xr_dom, xr_cdn, xr_path, xr_cdn_path, xr_mode, xr_xmux, node_lbl) = sys.argv[1:20]
+ angum_py, xray_conf, xr_dom, xr_cdn, xr_path, xr_cdn_path, xr_mode, xr_xmux, node_lbl, xr_fp) = sys.argv[1:21]
 if angum_py and angum_py not in sys.path:
     sys.path.insert(0, angum_py)
 try:
-    from angum.subs import make_xray_vless_uri
+    from angum.subs import make_xray_vless_uri, format_node_tag
 except Exception:
     make_xray_vless_uri = None
+    format_node_tag = None
 has_xray_srv = bool(xray_conf and os.path.isfile(xray_conf) and xr_dom and xr_path)
 
 sys.path.insert(0, workdir)
@@ -553,7 +554,8 @@ for c in target_names:
             if parse_and_generate_link:
                 try:
                     raw_c = open(awg_conf_p, "r", encoding="utf-8", errors="ignore").read()
-                    awg_uri = parse_and_generate_link(raw_c, c) or ""
+                    _awg_lbl = format_node_tag("AWG", country=node_lbl, domain=domain) if (format_node_tag and (node_lbl or domain)) else ""
+                    awg_uri = parse_and_generate_link(raw_c, client_name="Client", label=_awg_lbl) or ""
                 except Exception:
                     awg_uri = ""
         else:
@@ -561,7 +563,8 @@ for c in target_names:
         rec["awg_vpn_uri"] = awg_uri
         np = naive_pass.get(c, "")
         import urllib.parse as _up
-        _nv_frag = _up.quote(f"Naive - {node_lbl or domain}", safe="-_.") if domain else ""
+        _nv_lbl = format_node_tag("Naive", country=node_lbl, domain=domain) if format_node_tag else f"Naive - {node_lbl or domain}"
+        _nv_frag = _up.quote(_nv_lbl, safe="-_.") if domain else ""
         rec["naive_uri"] = f"naive+https://{c}:{np}@{domain}:{nport}?padding=true#{_nv_frag}" if (np and domain) else ""
         rec["open_karing_url"] = f"https://{domain}/s/{tok}/open/karing" if (domain and tok) else ""
         rec["open_throne_url"] = f"https://{domain}/s/{tok}/open/throne" if (domain and tok) else ""
@@ -569,11 +572,11 @@ for c in target_names:
         x_uid = str(m.get("xray_uuid", "") or "").strip()
         xmux_b = str(xr_xmux or "on").lower() not in ("off", "0", "false", "no")
         rec["xray_direct_uri"] = (
-            make_xray_vless_uri(c, x_uid, xr_dom, int(nport or 443), xr_path, mode=xr_mode, xmux_on=xmux_b, kind="direct", node_label=node_lbl)
+            make_xray_vless_uri(c, x_uid, xr_dom, int(nport or 443), xr_path, mode=xr_mode, xmux_on=xmux_b, kind="direct", node_label=node_lbl, fp=xr_fp)
             if (has_xray_srv and x_uid and make_xray_vless_uri) else ""
         )
         rec["xray_cdn_uri"] = (
-            make_xray_vless_uri(c, x_uid, xr_cdn, 443, xr_cdn_path, mode="packet-up", xmux_on=xmux_b, kind="cdn", node_label=node_lbl)
+            make_xray_vless_uri(c, x_uid, xr_cdn, 443, xr_cdn_path, mode="packet-up", xmux_on=xmux_b, kind="cdn", node_label=node_lbl, fp=xr_fp)
             if (has_xray_srv and x_uid and xr_cdn and xr_cdn_path and make_xray_vless_uri) else ""
         )
         rec["openflux_uri"] = of_links.get(c, "")
@@ -1158,20 +1161,31 @@ _api_cmd_naive_decoy_archive() {
     tmp_decoy=$(mktemp -d "$SESSION_TMP/decoy-api.XXXXXX") || { _api_json_err "Ошибка создания tmp dir"; return 1; }
 
     if [[ "$src_path" == *.tar.gz || "$src_path" == *.tgz ]]; then
-        if ! _is_safe_tar_archive "$src_path"; then
+        if ! _is_safe_tar_archive "$src_path" "strict"; then
             rm -rf "$tmp_decoy"; _api_json_err "Небезопасный архив (Path Traversal)"; return 1
         fi
         tar -xzf "$src_path" -C "$tmp_decoy" --no-same-owner 2>/dev/null || { rm -rf "$tmp_decoy"; _api_json_err "Ошибка распаковки tar.gz"; return 1; }
     elif [[ "$src_path" == *.zip ]]; then
         python3 - "$src_path" "$tmp_decoy" << 'PY_API_UNZIP' || { rm -rf "$tmp_decoy"; _api_json_err "Небезопасный или поврежденный ZIP"; return 1; }
-import sys, os, zipfile
+import sys, os, stat, zipfile
 zp, dst = sys.argv[1], os.path.realpath(sys.argv[2])
+max_files, max_bytes = 5000, 100 * 1024 * 1024
 with zipfile.ZipFile(zp, "r") as zf:
-    for info in zf.infolist():
-        if info.filename.startswith("/") or ".." in info.filename.split("/"):
+    infos = zf.infolist()
+    if not infos or len(infos) > max_files:
+        sys.exit(2)
+    tot = 0
+    for info in infos:
+        if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
             sys.exit(2)
-        target = os.path.realpath(os.path.join(dst, info.filename))
+        fn = info.filename.replace("\\", "/")
+        if fn.startswith("/") or ".." in fn.split("/"):
+            sys.exit(2)
+        target = os.path.realpath(os.path.join(dst, fn))
         if not (target == dst or target.startswith(dst + os.sep)):
+            sys.exit(2)
+        tot += max(0, int(info.file_size or 0))
+        if tot > max_bytes:
             sys.exit(2)
     zf.extractall(dst)
 PY_API_UNZIP
@@ -2035,9 +2049,15 @@ PY_SP_CLEAN
 }
 
 _api_cmd_sites_domain_add() {
-    local dom="${1:-}"
-    dom=$(echo "$dom" | tr '[:upper:]' '[:lower:]' | sed -E 's|^https?://||; s|/.*$||' | tr -d ' \t\r\n')
-    if [[ ! "$dom" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]]; then
+    local raw_dom="${1:-}"
+    raw_dom=$(printf '%s' "$raw_dom" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    if [ -z "$raw_dom" ] || [[ "$raw_dom" =~ [[:space:]] ]]; then
+        _api_json_err "Некорректный формат домена (пробелы запрещены, пример: rezka.ag)"
+        return 1
+    fi
+    local dom
+    dom=$(printf '%s' "$raw_dom" | tr '[:upper:]' '[:lower:]' | sed -E 's|^https?://||; s|/.*$||')
+    if [[ ! "$dom" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || [[ ! "$dom" =~ \.[a-z]{2,}$ ]]; then
         _api_json_err "Некорректный формат домена (пример: rezka.ag)"
         return 1
     fi
@@ -3063,7 +3083,7 @@ angum_api_dispatch() {
         client-sync)            _api_cmd_client_sync "$@" ;;
         client-routing-update)  _api_cmd_client_routing_update ;;
         clients)                _api_cmd_clients_json "" ;;
-        client-info)            _api_cmd_clients_json "${1:-}" ;;
+        client-info)            [ -n "${1:-}" ] && _api_cmd_clients_json "$1" || { _api_json_err "client name required"; return 1; } ;;
         client-create)          _api_cmd_client_create "$@" ;;
         client-delete)          _api_cmd_client_delete "$@" ;;
         clients-delete-all)     _api_cmd_clients_delete_all ;;

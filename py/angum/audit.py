@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Angum Audit Log (audit.jsonl) helper (v4.10.5)."""
+"""Angum Audit Log (audit.jsonl) helper (v4.10.6)."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ ACTION_LABELS: dict[str, str] = {
     "admin_add": "Добавлен админ",
     "admin_remove": "Удалён админ",
     "client_support_report": "Запрос помощи от клиента",
+    "client_msg_owner": "Сообщение от клиента админу",
+    "owner_msg_client": "Ответ админа клиенту",
 }
 
 

@@ -60,6 +60,19 @@ fi
 handle_cli_args "$@"
 
 # Главный цикл меню
+_tui_hc_proto() {
+    local _pk="$1" _hc_f="${ANGUM_HEALTH_CACHE:-/run/angum-health.cache.json}"
+    [ -f "$_hc_f" ] || return 0
+    python3 - "$_hc_f" "$_pk" << 'PY_TUI_HC' 2>/dev/null || true
+import json, sys, time
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if (time.time() - int(d.get("ts", 0) or 0)) <= 86400:
+    p = (d.get("protocols") or {}).get(sys.argv[2]) or {}
+    if p.get("status") in ("fail", "warn"):
+        print(f"{p['status']}|{p.get('note', '')}")
+PY_TUI_HC
+}
+
 while true; do
     clear
     check_file_permissions
@@ -111,22 +124,9 @@ while true; do
     # Загружаем настройки и собираем метрики для дашборда
     load_settings 2>/dev/null || true
 
-    _tui_hc_proto() {
-        local _pk="$1" _hc_f="${ANGUM_HEALTH_CACHE:-/run/angum-health.cache.json}"
-        [ -f "$_hc_f" ] || return 0
-        python3 - "$_hc_f" "$_pk" << 'PY_TUI_HC' 2>/dev/null || true
-import json, sys, time
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-if (time.time() - int(d.get("ts", 0) or 0)) <= 86400:
-    p = (d.get("protocols") or {}).get(sys.argv[2]) or {}
-    if p.get("status") in ("fail", "warn"):
-        print(f"{p['status']}|{p.get('note', '')}")
-PY_TUI_HC
-    }
-
     if [ "$HAS_AWG" -eq 1 ]; then
         if systemctl is-active --quiet awg-quick@wg0 && [ -d /sys/class/net/wg0 ]; then
-            local _awg_hc=""
+            _awg_hc=""
             _awg_hc=$(_tui_hc_proto "awg")
             if [[ "$_awg_hc" == fail\|* ]]; then
                 AWGSTATUS="${RED}СБОЙ (${_awg_hc#fail|})${NC}"
@@ -144,7 +144,7 @@ PY_TUI_HC
     if [ "$HAS_NAIVE" -eq 1 ]; then
         n_port="${NAIVE_PORT:-443}"
         if systemctl is-active --quiet angum-naive.service 2>/dev/null && ss -tln 2>/dev/null | grep -qE ":${n_port}([[:space:]]|$)"; then
-            local _nv_hc=""
+            _nv_hc=""
             _nv_hc=$(_tui_hc_proto "naive")
             if [[ "$_nv_hc" == fail\|* ]]; then
                 NAIVE_HEADER="${RED}СБОЙ E2E (${NAIVE_DOMAIN}:${n_port})${NC}"
@@ -197,7 +197,7 @@ PY_EOF
         local_cdn_tag=""
         [ -n "${XRAY_CDN_DOMAIN:-}" ] && local_cdn_tag=" + CDN"
         if systemctl is-active --quiet angum-xray.service 2>/dev/null && ss -tln 2>/dev/null | grep -qE ":${XRAY_DIRECT_PORT:-10443}([[:space:]]|$)"; then
-            local _xr_hc=""
+            _xr_hc=""
             _xr_hc=$(_tui_hc_proto "xray")
             if [[ "$_xr_hc" == fail\|* ]]; then
                 XRAY_HEADER="${RED}СБОЙ E2E (${XRAY_DOMAIN:-?}${local_cdn_tag})${NC}"

@@ -111,6 +111,58 @@ def parse_awg_conf(conf_text: str) -> dict:
     }
 
 
+def format_node_tag(
+    proto: str,
+    country: str = "",
+    domain: str = "",
+    fallback_host: str = "",
+    dup_index: int = 0,
+) -> str:
+    """
+    Format server tag in subscriptions:
+      - With domain & country:  "Naive - Latvia - angum.top"
+      - With domain only:       "Naive - angum.top"
+      - Without domain (AWG):   "AWG - Latvia" or "AWG - 9.9.9.9"
+      - Duplicate / multi-node: appends " - 2" (when dup_index >= 2)
+    """
+    c_s = (country or "").strip()
+    d_s = (domain or "").strip()
+    h_s = (fallback_host or "").strip()
+    parts = [proto]
+    if c_s and d_s and c_s.lower() != d_s.lower():
+        parts.extend([c_s, d_s])
+    elif c_s:
+        parts.append(c_s)
+    elif d_s:
+        parts.append(d_s)
+    elif h_s:
+        parts.append(h_s)
+    if dup_index and int(dup_index) >= 2:
+        parts.append(str(int(dup_index)))
+    return " - ".join(parts)
+
+
+def assign_node_dup_indices(nodes: list) -> list:
+    """For multi-node lists where servers share identical (country, domain/host), assign 1-based dup indices (0 if unique, >=1 if duplicated)."""
+    from collections import Counter
+    keys = []
+    for n in nodes:
+        c_s = (n.get("country_label") or "").strip().lower()
+        d_s = (n.get("naive_domain") or n.get("xray_domain") or "").strip().lower()
+        h_s = ((n.get("awg_parsed") or {}).get("endpoint") or "").strip().lower()
+        keys.append((c_s, d_s or h_s))
+    cnts = Counter(keys)
+    seen = Counter()
+    out = []
+    for k in keys:
+        if cnts[k] > 1:
+            seen[k] += 1
+            out.append(seen[k])
+        else:
+            out.append(0)
+    return out
+
+
 def make_xray_vless_uri(
     client_name: str,
     xray_uuid: str,
@@ -159,8 +211,7 @@ def make_xray_vless_uri(
     ]
     q = urllib.parse.urlencode(params, safe="")
     prefix = "XHTTP CDN" if kind == "cdn" else "XHTTP"
-    lbl_host = (node_label or "").strip() or domain
-    lbl = f"{prefix} - {lbl_host}"
+    lbl = format_node_tag(prefix, country=node_label, domain=domain)
     frag = urllib.parse.quote(lbl, safe="-_.")
     return f"vless://{xray_uuid}@{domain}:{int(port or 443)}?{q}#{frag}"
 
@@ -178,6 +229,7 @@ def make_incy_awg_uri(raw_awg_conf: str, label: str) -> str:
 def build_incy_sub_lines(client_name: str, nodes: list) -> list:
     """Build URI lines supported by Incy (VLESS XHTTP Direct/CDN + AmneziaWG 3.1)."""
     lines = []
+    dup_idxs = assign_node_dup_indices(nodes)
     for idx, node in enumerate(nodes):
         if node.get("xray_direct_uri"):
             lines.append(node["xray_direct_uri"])
@@ -187,8 +239,9 @@ def build_incy_sub_lines(client_name: str, nodes: list) -> list:
         if raw_awg:
             awg_ep = ((node.get("awg_parsed") or {}).get("endpoint") or "").strip()
             c_lbl = (node.get("country_label") or "").strip()
-            ep_lbl = c_lbl or awg_ep or node.get("label") or f"node{idx + 1}"
-            lbl = f"AWG - {ep_lbl}"
+            n_dom = (node.get("naive_domain") or node.get("xray_domain") or "").strip()
+            d_idx = dup_idxs[idx] if dup_idxs[idx] >= 2 else 0
+            lbl = format_node_tag("AWG", country=c_lbl, domain=n_dom, fallback_host=awg_ep or f"node{idx + 1}", dup_index=d_idx)
             awg_u = make_incy_awg_uri(raw_awg, lbl)
             if awg_u:
                 lines.append(awg_u)
@@ -628,7 +681,7 @@ def build_subscriptions_for_local_server(
             userinfo_hdr = "; ".join(userinfo_parts)
 
             n_pass = naive_pass.get(c, "")
-            naive_label = f"Naive - {eff_country or domain}"
+            naive_label = format_node_tag("Naive", country=eff_country, domain=domain)
             naive_uri = f"naive+https://{c}:{n_pass}@{domain}:{nport}?padding=true#{urllib.parse.quote(naive_label, safe='-_.')}" if n_pass else ""
 
             xr_active = bool(xray_conf and os.path.isfile(xray_conf) and xray_domain and xray_path)
@@ -655,7 +708,9 @@ def build_subscriptions_for_local_server(
                 os.chmod(os.path.join(c_dir, "awg.conf"), 0o640)
                 if parse_and_generate_link:
                     try:
-                        awg_uri = parse_and_generate_link(raw_awg, eff_country or c) or ""
+                        awg_ep_h = (awg_parsed.get("endpoint") or "").strip()
+                        awg_tag = format_node_tag("AWG", country=eff_country, domain=domain, fallback_host=awg_ep_h)
+                        awg_uri = parse_and_generate_link(raw_awg, client_name="Client", label=awg_tag) or ""
                     except Exception:
                         awg_uri = ""
 
@@ -994,11 +1049,20 @@ setInterval(pollStatus,30000);
                 rf.write(_render_app_redirect_html(app_title, deep_target, portal_url_full, pal))
             os.chmod(rp, 0o640)
 
+        announce_b64 = base64.b64encode(f"Профиль: {c}".encode("utf-8")).decode("ascii")
+        isp_name_enc = urllib.parse.quote(f"Angum - {c}", safe="")
+        _safe_bot_u = re.sub(r"[^A-Za-z0-9_]", "", (bot_username or "").strip().lstrip("@"))
+        _isp_faq_hdr = f'    add_header isp-faq "https://t.me/{_safe_bot_u}" always;\n' if _safe_bot_u else ""
         common_hdrs = (
             f"{rl_dir}"
             f"    add_header Profile-Title \"base64:{title_b64}\" always;\n"
             f"    add_header Profile-Update-Interval \"12\" always;\n"
             f"    add_header Subscription-Userinfo \"{userinfo_hdr}\" always;\n"
+            f"    add_header Announce \"base64:{announce_b64}\" always;\n"
+            f"    add_header Announce-Url \"{portal_url_full}\" always;\n"
+            f"    add_header isp-name \"{isp_name_enc}\" always;\n"
+            f"    add_header isp-url \"{portal_url_full}\" always;\n"
+            f"{_isp_faq_hdr}"
             f"    add_header routing \"{routing_hdr}\" always;\n"
             f"    add_header Cache-Control \"no-store\" always;\n"
         )
